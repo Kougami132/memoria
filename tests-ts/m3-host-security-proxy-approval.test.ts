@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
+import { createProxyTunnelSocket } from "../src/host/proxy.ts";
 import { createApp } from "../src/server/app.ts";
 
 describe("M3: Controlled Hosts, AES-GCM Encryption, Proxy Tunneling & pi-durable Approval Flow", () => {
@@ -131,6 +132,84 @@ describe("M3: Controlled Hosts, AES-GCM Encryption, Proxy Tunneling & pi-durable
       expect(res2.message).toContain("代理认证失败");
     } finally {
       proxyServer.close();
+    }
+  });
+
+  it("addresses IPv6 proxy targets correctly (HTTP CONNECT brackets, SOCKS5 ATYP 0x04)", async () => {
+    const connectLines: string[] = [];
+    const httpProxy = net.createServer((socket) => {
+      socket.once("data", (d) => {
+        connectLines.push(d.toString("latin1").split("\r\n")[0]);
+        socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      });
+    });
+    await new Promise<void>((resolve) => httpProxy.listen(0, "127.0.0.1", resolve));
+    const httpPort = (httpProxy.address() as net.AddressInfo).port;
+
+    const socksRequests: Buffer[] = [];
+    const socksProxy = net.createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      let stage = 0;
+      socket.on("data", (d) => {
+        buf = Buffer.concat([buf, d]);
+        if (stage === 0) {
+          if (buf.length < 2 || buf.length < 2 + buf[1]) return;
+          buf = buf.subarray(2 + buf[1]);
+          stage = 1;
+          socket.write(Buffer.from([0x05, 0x00]));
+        }
+        if (stage === 1) {
+          if (buf.length < 4) return;
+          const atyp = buf[3];
+          const addrLen = atyp === 0x01 ? 4 : atyp === 0x04 ? 16 : 1 + buf[4];
+          if (buf.length < 4 + addrLen + 2) return;
+          socksRequests.push(Buffer.from(buf.subarray(0, 4 + addrLen + 2)));
+          buf = buf.subarray(4 + addrLen + 2);
+          stage = 2;
+          socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => socksProxy.listen(0, "127.0.0.1", resolve));
+    const socksPort = (socksProxy.address() as net.AddressInfo).port;
+
+    try {
+      // HTTP CONNECT: IPv6 literals must be bracketed, everything else untouched.
+      for (const target of ["2001:db8::1", "[::1]", "192.168.1.5", "server.example.com"]) {
+        await expect(
+          createProxyTunnelSocket(`http://127.0.0.1:${httpPort}`, target, 22, 2000),
+        ).rejects.toThrow("502");
+      }
+      expect(connectLines).toEqual([
+        "CONNECT [2001:db8::1]:22 HTTP/1.1",
+        "CONNECT [::1]:22 HTTP/1.1",
+        "CONNECT 192.168.1.5:22 HTTP/1.1",
+        "CONNECT server.example.com:22 HTTP/1.1",
+      ]);
+
+      // SOCKS5: IPv6 -> ATYP 0x04, IPv4 -> 0x01, hostname -> 0x03.
+      const socks = await createProxyTunnelSocket(`socks5://127.0.0.1:${socksPort}`, "2001:db8::1", 22, 2000);
+      socks.destroy();
+      const socks4 = await createProxyTunnelSocket(`socks5://127.0.0.1:${socksPort}`, "10.0.0.1", 22, 2000);
+      socks4.destroy();
+      const socks6 = await createProxyTunnelSocket(`socks5://127.0.0.1:${socksPort}`, "server.example.com", 22, 2000);
+      socks6.destroy();
+
+      expect(socksRequests[0][3]).toBe(0x04);
+      expect(socksRequests[0].subarray(4, 20).toString("hex")).toBe(
+        "20010db8000000000000000000000001",
+      );
+      expect(socksRequests[0].readUInt16BE(20)).toBe(22);
+      expect(socksRequests[1][3]).toBe(0x01);
+      expect(socksRequests[1].subarray(4, 8).toString("hex")).toBe("0a000001");
+      expect(socksRequests[2][3]).toBe(0x03);
+      const nameLen = socksRequests[2][4];
+      expect(socksRequests[2].subarray(5, 5 + nameLen).toString("utf8")).toBe(
+        "server.example.com",
+      );
+    } finally {
+      httpProxy.close();
+      socksProxy.close();
     }
   });
 

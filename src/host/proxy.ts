@@ -119,6 +119,37 @@ export function mergeProxyUrl(newUrl?: string | null, oldUrl?: string | null): s
   return validateProxyUrl(trimmed);
 }
 
+/**
+ * Expand a textual IPv6 address into its 16 raw bytes (RFC 1928 ATYP = 0x04).
+ */
+function ipv6ToBytes(ip: string): Buffer {
+  const expandIpv4Tail = (groups: string[]) => {
+    const last = groups[groups.length - 1];
+    if (!last || !last.includes(".")) return groups;
+    const [a, b, c, d] = last.split(".").map(Number);
+    return [...groups.slice(0, -1), ((a << 8) | b).toString(16), ((c << 8) | d).toString(16)];
+  };
+
+  const [headPart, tailPart] = ip.split("::");
+  const head = expandIpv4Tail(headPart ? headPart.split(":").filter(Boolean) : []);
+  const tail = expandIpv4Tail(tailPart ? tailPart.split(":").filter(Boolean) : []);
+  const groups =
+    tailPart === undefined
+      ? head
+      : [...head, ...Array<string>(8 - head.length - tail.length).fill("0"), ...tail];
+
+  const buf = Buffer.alloc(16);
+  groups.forEach((g, i) => buf.writeUInt16BE(parseInt(g, 16), i * 2));
+  return buf;
+}
+
+/**
+ * Render `host:port` as an HTTP CONNECT authority, bracketing IPv6 literals.
+ */
+function formatAuthority(host: string, port: number): string {
+  return net.isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
 function readSocketChunk(socket: net.Socket, timeoutMs: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -164,6 +195,8 @@ export async function createProxyTunnelSocket(
   if (!proxy) {
     throw new Error("proxy_url cannot be empty");
   }
+  // Accept both `::1` and `[::1]`; brackets are re-added where the wire format needs them.
+  const target = targetHost.replace(/^\[|\]$/g, "");
 
   // Step 1: Connect to the proxy server itself
   const socket = await new Promise<net.Socket>((resolve, reject) => {
@@ -190,7 +223,8 @@ export async function createProxyTunnelSocket(
   try {
     if (proxy.scheme === "http" || proxy.scheme === "https") {
       // HTTP CONNECT handshake
-      let headers = `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n`;
+      const authority = formatAuthority(target, targetPort);
+      let headers = `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n`;
       if (proxy.username !== undefined) {
         const token = Buffer.from(`${proxy.username}:${proxy.password ?? ""}`).toString("base64");
         headers += `Proxy-Authorization: Basic ${token}\r\n`;
@@ -242,15 +276,22 @@ export async function createProxyTunnelSocket(
       }
     }
 
-    // SOCKS5 CONNECT request using ATYP = 0x03 (Remote DNS resolution, rdns = true)
-    const hostBytes = Buffer.from(targetHost, "utf8");
+    // SOCKS5 CONNECT request: hostnames use ATYP = 0x03 (remote DNS, rdns = true), IPv4
+    // literals ATYP = 0x01, IPv6 literals ATYP = 0x04 with the 16 raw address bytes.
     const portBytes = Buffer.alloc(2);
     portBytes.writeUInt16BE(targetPort, 0);
-    const connectReq = Buffer.concat([
-      Buffer.from([0x05, 0x01, 0x00, 0x03, hostBytes.length]),
-      hostBytes,
-      portBytes,
-    ]);
+    const ipFamily = net.isIP(target);
+    let addrField: Buffer;
+    if (ipFamily === 6) {
+      addrField = Buffer.concat([Buffer.from([0x04]), ipv6ToBytes(target)]);
+    } else if (ipFamily === 4) {
+      const v4 = Buffer.from(target.split(".").map(Number));
+      addrField = Buffer.concat([Buffer.from([0x01]), v4]);
+    } else {
+      const hostBytes = Buffer.from(target, "utf8");
+      addrField = Buffer.concat([Buffer.from([0x03, hostBytes.length]), hostBytes]);
+    }
+    const connectReq = Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), addrField, portBytes]);
     socket.write(connectReq);
 
     const connectResp = await readSocketChunk(socket, timeoutMs);
