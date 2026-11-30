@@ -26,12 +26,148 @@ export interface ModelProviderConfig {
   models: ModelConfigItem[];
 }
 
+/**
+ * 历史遗留的三级安全模式枚举，仅作为向后兼容过渡保留。
+ * 新代码请统一使用 `HostSecurityProfile`，并通过 `normalizeSecurityProfile` 归一化。
+ */
 export type HostSecurityMode = "read_only" | "ask_confirmation" | "unrestricted";
+
+/** 主机安全画像：主机可被操作的不可突破最高权限上限（Ceiling）。 */
+export type HostSecurityProfile = "observe_only" | "guarded" | "ops_trusted" | "autonomous";
+
+/** 安全画像的序关系，数值越大权限越高。 */
+export const PROFILE_RANK: Record<HostSecurityProfile, number> = {
+  observe_only: 0,
+  guarded: 1,
+  ops_trusted: 2,
+  autonomous: 3,
+};
+
+/** 指令风险等级（五级语义分类）。 */
+export type OperationRiskTier = "observe" | "sensitive_read" | "operate" | "mutate" | "forbidden";
+
+/** 策略裁决结果。 */
+export type PolicyVerdict = "allow" | "ask" | "deny";
+
+/** 单机自定义安全规则（前缀或 `*` 通配，大小写不敏感）。 */
+export interface HostCustomRule {
+  id: string;
+  pattern: string;
+  action: PolicyVerdict;
+  description?: string;
+}
+
+/** 主机允许接入的通道标识。 */
+export type HostChannelKey = "web" | "qq_private" | "openai_api";
+
+/** 会话动态授权：基于动作签名的会话内同类操作免重复审批许可。 */
+export interface SessionDynamicGrant {
+  id: string;
+  hostId: string;
+  signature: string;
+  createdAt: number;
+}
+
+/** 审批单状态。 */
+export type HostApprovalStatus = "pending" | "approved" | "rejected" | "timeout";
+
+/** 审批决策范围：仅本次或本会话同类。 */
+export type HostApprovalDecisionScope = "once" | "session";
+
+/** 持久化审批单记录（`host_approvals` 表行）。 */
+export interface HostApprovalRecord {
+  id: string;
+  conversation_id: string;
+  child_conversation_id?: string | null;
+  tool_call_id: string;
+  host_id: string;
+  host_name: string;
+  tool_name: string;
+  command: string;
+  risk_tier: OperationRiskTier;
+  action_signature?: string | null;
+  crosses_writable_boundary: boolean;
+  status: HostApprovalStatus;
+  decision_scope?: HostApprovalDecisionScope | null;
+  reject_reason?: string | null;
+  created_at: number;
+  expires_at: number;
+  decided_at?: number | null;
+}
+
+/** 主机审计裁决状态。 */
+export type HostAuditVerdict =
+  | "auto_allowed"
+  | "session_granted"
+  | "approved"
+  | "rejected"
+  | "timeout"
+  | "blocked_policy"
+  | "blocked_forbidden"
+  | "blocked_interactive"
+  | "blocked_channel";
+
+/** 持久化主机审计记录（`host_audit_logs` 表行）。 */
+export interface HostAuditLogItem {
+  id: string;
+  timestamp: string;
+  session_id?: string | null;
+  channel: HostChannelKey;
+  host_id: string;
+  host_name: string;
+  tool_name: string;
+  command: string;
+  risk_tier: OperationRiskTier;
+  effective_profile: HostSecurityProfile;
+  verdict: HostAuditVerdict;
+  approval_id?: string | null;
+  reject_reason?: string | null;
+  exit_code?: number | null;
+  duration_ms: number;
+  output_preview?: string | null;
+}
+
+/** 把历史 `security_mode` / `safe_mode` 归一化为新安全画像。 */
+export function normalizeSecurityProfile(
+  raw?: string | null,
+  legacySafeMode?: boolean,
+): HostSecurityProfile {
+  const value = (raw ?? "").trim().toLowerCase();
+  switch (value) {
+    case "observe_only":
+    case "read_only":
+      return "observe_only";
+    case "ops_trusted":
+      return "ops_trusted";
+    case "autonomous":
+    case "unrestricted":
+      return "autonomous";
+    case "guarded":
+    case "ask_confirmation":
+      return "guarded";
+    default:
+      return legacySafeMode === true ? "observe_only" : "guarded";
+  }
+}
+
+/** 按主机画像上限钳制会话画像，绝不允许向上提权。 */
+export function clampProfileToCeiling(
+  hostProfile: HostSecurityProfile,
+  sessionProfile?: HostSecurityProfile | null,
+): HostSecurityProfile {
+  if (!sessionProfile) return hostProfile;
+  return PROFILE_RANK[sessionProfile] <= PROFILE_RANK[hostProfile] ? sessionProfile : hostProfile;
+}
 
 export interface ConversationScope {
   kbIds: string[];
   hostIds: string[];
+  /** @deprecated 历史字段，读取时应归一化到 `hostSecurityProfiles`。 */
   hostSecurityModes: Record<string, HostSecurityMode>;
+  /** 会话级安全画像收紧（不得高于主机画像上限）。 */
+  hostSecurityProfiles?: Record<string, HostSecurityProfile>;
+  /** 会话动态授权列表。 */
+  hostDynamicGrants?: SessionDynamicGrant[];
   webSearch: boolean;
   subagentEnabled: boolean;
 }
@@ -76,6 +212,7 @@ export interface SettingsMap {
   chunk_overlap: string;
   vault_sync_interval_minutes: string;
   host_dangerous_patterns: string;
+  host_sensitive_paths: string;
   enable_web_search: string;
   web_search_provider: string;
   web_search_api_key: string;

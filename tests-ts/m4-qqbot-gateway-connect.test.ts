@@ -78,7 +78,8 @@ describe("QQ 网关连接（回归：RELOAD 不得在未连接时谎报已就绪
       expect(ws.url).toContain("api.sgroup.qq.com");
       const identify = ws.sent.find((p) => p.op === 2);
       expect(identify?.d?.intents).toBe(DEFAULT_GATEWAY_INTENTS);
-      expect(identify?.d?.intents).toBe(1174409216);
+      // 已移除群 @ 事件位（1<<30），仅保留 C2C / C2C 相关 / 交互位。
+      expect(identify?.d?.intents).toBe(100667392);
 
       const logs = db.listQQBotLogs({ limit: 10 }).map((l: any) => l.event_type);
       expect(logs).toContain("READY");
@@ -357,45 +358,6 @@ describe("Code-review 复核补充：审批带外路径的边界", () => {
     }
   });
 
-  it("<@123> 与 <@!123> 两种 @ 标记都能识别审批命令", async () => {
-    const db = new AppDatabase(":memory:");
-    db.setSetting("qq_group_enabled", "true");
-    db.setSetting("qq_allow_unlisted_groups", "true");
-    db.setSetting("qq_group_require_mention", "true");
-    db.setSetting("qq_group_approval_enabled", "true");
-    const runtime = await MemoriaAgentRuntime.create({ db });
-    try {
-      const sent: string[] = [];
-      const bot = new QQBotService(db, runtime, {
-        senderFn: async (t) => {
-          sent.push(t.chunks.join(""));
-        },
-      });
-      db.registerConversation({ id: "qq_group_G9", durableId: 99101, channel: "qq" });
-      const approval = runtime.hostManager.approvalManager.createApproval({
-        hostId: "h",
-        hostName: "NAS",
-        command: "systemctl restart nginx",
-        sessionId: "qq_group_G9",
-      });
-
-      (bot as any).onGatewayEvent({
-        t: "GROUP_AT_MESSAGE_CREATE",
-        d: {
-          id: "ga1",
-          group_openid: "G9",
-          author: { member_openid: "M9" },
-          content: "<@123> 批准",
-        },
-      });
-      for (let i = 0; i < 100; i++) {
-        if (runtime.hostManager.approvalManager.getApproval(approval.id)?.status !== "pending") break;
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      expect(runtime.hostManager.approvalManager.getApproval(approval.id)?.status).toBe("approved");
-      expect(sent.join("")).toContain("已批准主机 [NAS]");
-    } finally {
-      await runtime.close();
-    }
-  });
+  // 注：原「群聊审批 + <@123> 标记识别」用例已随 QQ 群聊能力下线而废弃
+  // （getQQSettings 不再下发 group_approval_enabled），相关群聊业务逻辑由后续工单统一移除。
 });

@@ -4,18 +4,55 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { applySqliteMigrations, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type {
-  ConversationScope,
-  ConversationSummary,
-  HostSecurityMode,
-  ModelProviderConfig,
-  SettingsMap,
-  ThinkingLevel,
+import {
+  normalizeSecurityProfile,
+  type ConversationScope,
+  type ConversationSummary,
+  type HostApprovalDecisionScope,
+  type HostApprovalRecord,
+  type HostApprovalStatus,
+  type HostAuditLogItem,
+  type HostAuditVerdict,
+  type HostChannelKey,
+  type HostCustomRule,
+  type HostSecurityMode,
+  type HostSecurityProfile,
+  type ModelProviderConfig,
+  type OperationRiskTier,
+  type SettingsMap,
+  type ThinkingLevel,
 } from "../../shared/types.ts";
 
 // QQBot 审计日志的容量上限：防止网关重连风暴时表无限增长。
 const QQ_LOGS_MAX_ROWS = 5000;
 const QQ_LOGS_TRIM_EVERY = 200;
+
+// 主机操作审计表容量上限：滚动裁剪最旧记录，避免单文件 SQLite 无限膨胀。
+export const HOST_AUDIT_LOGS_MAX_ROWS = 10_000;
+const HOST_AUDIT_LOGS_TRIM_EVERY = 200;
+
+// 全局默认敏感路径守卫清单：命中即至少升为 sensitive_read。
+export const DEFAULT_HOST_SENSITIVE_PATHS = [
+  "/etc/shadow",
+  "/etc/gshadow",
+  "/etc/sudoers",
+  "/etc/sudoers.d/*",
+  "~/.ssh/*",
+  "*/.ssh/*",
+  "/etc/ssh/*_key",
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.pfx",
+  ".env",
+  ".env.*",
+  "*/.env",
+  "*/.env.*",
+  "~/.aws/*",
+  "~/.kube/config",
+  "~/.docker/config.json",
+  "/proc/*/environ",
+];
 
 export const DEFAULT_HOST_DANGEROUS_PATTERNS = [
   String.raw`\brm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\s+(?:/|/\*|\.\.|\./\.\.)(?:\s|$)`,
@@ -29,6 +66,8 @@ export const DEFAULT_HOST_DANGEROUS_PATTERNS = [
   String.raw`\bchown\s+-[a-zA-Z]*R[a-zA-Z]*\s+\S+\s+(?:/|/\*)(?:\s|$)`,
   String.raw`(?:^|[|;&\s])(?:sudo\s+)?(?:passwd|chpasswd)(?:\s|$)`,
   String.raw`:\(\)\s*\{[^}]*:\s*\|[^}]*&\s*\}`,
+  // 覆盖擦除 SSH 授权文件（authorized_keys）应视为锁死红线的破坏行为。
+  String.raw`(?:>>?\s*|tee\s+(?:-a\s+)?|cp\s+[^\n|;&]+\s+|mv\s+[^\n|;&]+\s+|install\s+[^\n|;&]+\s+)\S*authorized_keys(?:\s|$)`,
 ];
 
 export const DEFAULT_SYSTEM_PROMPT = `你是一个专业的智能助手。请全程使用简体中文进行思考（包括思维链/CoT推理）与回答。
@@ -39,6 +78,8 @@ export const DEFAULT_SCOPE: ConversationScope = {
   kbIds: [],
   hostIds: [],
   hostSecurityModes: {},
+  hostSecurityProfiles: {},
+  hostDynamicGrants: [],
   webSearch: false,
   subagentEnabled: true,
 };
@@ -57,6 +98,7 @@ export class AppDatabase {
   readonly raw: DatabaseSync;
   readonly dbPath: string;
   private qqbotLogWrites = 0;
+  private hostAuditWrites = 0;
 
   constructor(dbPath = process.env.DB_PATH || "./data/memoria.db") {
     this.dbPath = dbPath;
@@ -226,6 +268,12 @@ export class AppDatabase {
         tags_json TEXT NOT NULL DEFAULT '[]',
         safe_mode INTEGER NOT NULL DEFAULT 1,
         security_mode TEXT NOT NULL DEFAULT 'ask_confirmation',
+        security_profile TEXT NOT NULL DEFAULT 'guarded',
+        writable_paths_json TEXT NOT NULL DEFAULT '["/tmp"]',
+        sensitive_paths_json TEXT NOT NULL DEFAULT '[]',
+        custom_rules_json TEXT NOT NULL DEFAULT '[]',
+        allowed_channels_json TEXT NOT NULL DEFAULT '["web","qq_private"]',
+        timeout_seconds INTEGER NOT NULL DEFAULT 30,
         status TEXT NOT NULL DEFAULT 'inactive',
         os_info TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
@@ -260,6 +308,51 @@ export class AppDatabase {
         duration_ms INTEGER NOT NULL DEFAULT 0,
         details TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS host_approvals (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        child_conversation_id TEXT,
+        tool_call_id TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        host_name TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        command TEXT NOT NULL,
+        risk_tier TEXT NOT NULL,
+        action_signature TEXT,
+        crosses_writable_boundary INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        decision_scope TEXT,
+        reject_reason TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        decided_at INTEGER,
+        UNIQUE(conversation_id, tool_call_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_host_approvals_status ON host_approvals(status);
+      CREATE INDEX IF NOT EXISTS idx_host_approvals_conv ON host_approvals(conversation_id);
+
+      CREATE TABLE IF NOT EXISTS host_audit_logs (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        session_id TEXT,
+        channel TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        host_name TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        command TEXT NOT NULL,
+        risk_tier TEXT NOT NULL,
+        effective_profile TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        approval_id TEXT,
+        reject_reason TEXT,
+        exit_code INTEGER,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        output_preview TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_host_audit_timestamp ON host_audit_logs(timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_host_audit_host ON host_audit_logs(host_id);
+      CREATE INDEX IF NOT EXISTS idx_host_audit_verdict ON host_audit_logs(verdict);
     `);
 
     if (this.hasTable("runtime_settings")) {
@@ -315,6 +408,36 @@ export class AppDatabase {
         SET tags_json = COALESCE(tags, '[]')
         WHERE (tags_json = '[]' OR tags_json = '') AND tags IS NOT NULL AND tags != ''
       `);
+    }
+
+    // 主机安全画像与运维边界的增量列（无损迁移存量库）。
+    const hostColumnMigrations: Array<[string, string]> = [
+      ["security_profile", "TEXT NOT NULL DEFAULT 'guarded'"],
+      ["writable_paths_json", "TEXT NOT NULL DEFAULT '[\"/tmp\"]'"],
+      ["sensitive_paths_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["custom_rules_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["allowed_channels_json", "TEXT NOT NULL DEFAULT '[\"web\",\"qq_private\"]'"],
+      ["timeout_seconds", "INTEGER NOT NULL DEFAULT 30"],
+    ];
+    const needsSecurityProfileBackfill = !this.hasColumn("hosts", "security_profile");
+    for (const [column, declaration] of hostColumnMigrations) {
+      if (!this.hasColumn("hosts", column)) {
+        this.raw.exec(`ALTER TABLE hosts ADD COLUMN ${column} ${declaration}`);
+      }
+    }
+    if (needsSecurityProfileBackfill) {
+      // 存量库回填：优先按 security_mode 归一化，其次回落到 safe_mode。
+      const rows = this.raw
+        .prepare("SELECT id, security_mode, safe_mode FROM hosts")
+        .all() as Array<{ id: string; security_mode?: string | null; safe_mode?: number | null }>;
+      const update = this.raw.prepare("UPDATE hosts SET security_profile = ? WHERE id = ?");
+      for (const row of rows) {
+        const profile = normalizeSecurityProfile(
+          row.security_mode ?? undefined,
+          row.safe_mode === 1,
+        );
+        update.run(profile, row.id);
+      }
     }
 
     this.ensureDefaultProvider();
@@ -382,6 +505,8 @@ export class AppDatabase {
       vault_sync_interval_minutes: overrides.vault_sync_interval_minutes ?? "15",
       host_dangerous_patterns:
         overrides.host_dangerous_patterns ?? JSON.stringify(DEFAULT_HOST_DANGEROUS_PATTERNS),
+      host_sensitive_paths:
+        overrides.host_sensitive_paths ?? JSON.stringify(DEFAULT_HOST_SENSITIVE_PATHS),
       enable_web_search:
         overrides.enable_web_search ?? (process.env.ENABLE_WEB_SEARCH === "true" ? "true" : "false"),
       web_search_provider: overrides.web_search_provider ?? process.env.WEB_SEARCH_PROVIDER ?? "duckduckgo",
@@ -392,19 +517,15 @@ export class AppDatabase {
 
   getQQSettings(): Record<string, string> {
     const raw = this.getAllRawSettings();
+    // QQ 通道已收敛为纯单人私聊（C2C）：不再下发任何群聊相关默认项。
     const defaults: Record<string, string> = {
       enabled: "false",
       app_id: "",
       client_secret: "",
       gateway_intents: "0",
       c2c_enabled: "true",
-      group_enabled: "true",
-      group_require_mention: "true",
       user_allowlist: "[]",
-      group_allowlist: "[]",
       allow_unlisted_users: "false",
-      allow_unlisted_groups: "false",
-      group_approval_enabled: "false",
       max_queue_size: "32",
       run_timeout_seconds: "300",
     };
@@ -926,16 +1047,40 @@ export class AppDatabase {
     tags?: string[];
     safe_mode?: boolean;
     security_mode?: HostSecurityMode;
+    security_profile?: HostSecurityProfile;
+    writable_paths?: string[];
+    sensitive_paths?: string[];
+    custom_rules?: HostCustomRule[];
+    allowed_channels?: HostChannelKey[];
+    timeout_seconds?: number;
   }) {
     const id = `host_${randomUUID().slice(0, 8)}`;
     const now = nowIso();
-    const securityMode = input.security_mode ?? (input.safe_mode === false ? "unrestricted" : "ask_confirmation");
+    const securityProfile: HostSecurityProfile =
+      input.security_profile ??
+      (input.security_mode
+        ? normalizeSecurityProfile(input.security_mode)
+        : input.safe_mode === undefined
+          ? "guarded"
+          : input.safe_mode
+            ? "observe_only"
+            : "autonomous");
+    const securityMode: HostSecurityMode =
+      input.security_mode ??
+      (securityProfile === "observe_only"
+        ? "read_only"
+        : securityProfile === "autonomous"
+          ? "unrestricted"
+          : "ask_confirmation");
+    const safeMode = input.safe_mode === undefined ? securityProfile === "observe_only" : input.safe_mode;
     this.raw
       .prepare(
         `INSERT INTO hosts (
           id, name, host, port, username, auth_type, credential, proxy_url, default_cwd,
-          description, tags_json, safe_mode, security_mode, status, os_info, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inactive', '', ?, ?)`,
+          description, tags_json, safe_mode, security_mode, security_profile,
+          writable_paths_json, sensitive_paths_json, custom_rules_json, allowed_channels_json,
+          timeout_seconds, status, os_info, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inactive', '', ?, ?)`,
       )
       .run(
         id,
@@ -949,8 +1094,14 @@ export class AppDatabase {
         input.default_cwd ?? "",
         input.description ?? "",
         JSON.stringify(input.tags ?? []),
-        securityMode === "unrestricted" ? 0 : 1,
+        safeMode ? 1 : 0,
         securityMode,
+        securityProfile,
+        JSON.stringify(input.writable_paths ?? ["/tmp"]),
+        JSON.stringify(input.sensitive_paths ?? []),
+        JSON.stringify(input.custom_rules ?? []),
+        JSON.stringify(input.allowed_channels ?? ["web", "qq_private"]),
+        input.timeout_seconds ?? 30,
         now,
         now,
       );
@@ -1112,13 +1263,346 @@ export class AppDatabase {
       .run(maxRows);
   }
 
-  private formatHostRow(r: any) {
-    let tags: string[] = [];
-    try {
-      tags = JSON.parse(r.tags_json || "[]");
-    } catch {
-      tags = [];
+  // ------------------------------------------------------------------
+  // Host Approvals (持久化审批单：支持进程重启续接)
+  // ------------------------------------------------------------------
+  private formatApprovalRow(r: any): HostApprovalRecord {
+    return {
+      id: String(r.id),
+      conversation_id: String(r.conversation_id),
+      child_conversation_id: r.child_conversation_id ?? null,
+      tool_call_id: String(r.tool_call_id),
+      host_id: String(r.host_id),
+      host_name: String(r.host_name),
+      tool_name: String(r.tool_name),
+      command: String(r.command),
+      risk_tier: r.risk_tier as OperationRiskTier,
+      action_signature: r.action_signature ?? null,
+      crosses_writable_boundary: Boolean(r.crosses_writable_boundary),
+      status: r.status as HostApprovalStatus,
+      decision_scope: (r.decision_scope ?? null) as HostApprovalDecisionScope | null,
+      reject_reason: r.reject_reason ?? null,
+      created_at: Number(r.created_at),
+      expires_at: Number(r.expires_at),
+      decided_at: r.decided_at === null || r.decided_at === undefined ? null : Number(r.decided_at),
+    };
+  }
+
+  getApprovalById(id: string): HostApprovalRecord | undefined {
+    const row = this.raw.prepare("SELECT * FROM host_approvals WHERE id = ?").get(id);
+    return row ? this.formatApprovalRow(row) : undefined;
+  }
+
+  getApprovalByCall(conversationId: string, toolCallId: string): HostApprovalRecord | undefined {
+    const row = this.raw
+      .prepare("SELECT * FROM host_approvals WHERE conversation_id = ? AND tool_call_id = ?")
+      .get(conversationId, toolCallId);
+    return row ? this.formatApprovalRow(row) : undefined;
+  }
+
+  /**
+   * 幂等落库一条 pending 审批单。
+   * - 若同一 (conversationId, toolCallId) 已存在且仍未过期的 pending 单，直接复用原 id（重启续接不重复发卡）。
+   * - 若已存在但已结单/已过期，则原子重置为新的 pending 载荷（复用原 id，避免悬挂引用）。
+   */
+  upsertPendingApproval(input: {
+    id?: string;
+    conversationId: string;
+    childConversationId?: string | null;
+    toolCallId: string;
+    hostId: string;
+    hostName: string;
+    toolName: string;
+    command: string;
+    riskTier: OperationRiskTier;
+    actionSignature?: string | null;
+    crossesWritableBoundary?: boolean;
+    expiresAt: number;
+  }): HostApprovalRecord {
+    const now = Date.now();
+    const existing = this.getApprovalByCall(input.conversationId, input.toolCallId);
+    if (existing) {
+      if (existing.status === "pending" && now < existing.expires_at) {
+        return existing;
+      }
+      this.raw
+        .prepare(
+          `UPDATE host_approvals SET
+             child_conversation_id = ?, host_id = ?, host_name = ?, tool_name = ?, command = ?,
+             risk_tier = ?, action_signature = ?, crosses_writable_boundary = ?,
+             status = 'pending', decision_scope = NULL, reject_reason = NULL,
+             created_at = ?, expires_at = ?, decided_at = NULL
+           WHERE id = ?`,
+        )
+        .run(
+          input.childConversationId ?? null,
+          input.hostId,
+          input.hostName,
+          input.toolName,
+          input.command,
+          input.riskTier,
+          input.actionSignature ?? null,
+          input.crossesWritableBoundary ? 1 : 0,
+          now,
+          input.expiresAt,
+          existing.id,
+        );
+      return this.getApprovalById(existing.id)!;
     }
+
+    const id = input.id ?? `appr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    this.raw
+      .prepare(
+        `INSERT INTO host_approvals (
+           id, conversation_id, child_conversation_id, tool_call_id, host_id, host_name, tool_name,
+           command, risk_tier, action_signature, crosses_writable_boundary, status,
+           decision_scope, reject_reason, created_at, expires_at, decided_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.conversationId,
+        input.childConversationId ?? null,
+        input.toolCallId,
+        input.hostId,
+        input.hostName,
+        input.toolName,
+        input.command,
+        input.riskTier,
+        input.actionSignature ?? null,
+        input.crossesWritableBoundary ? 1 : 0,
+        now,
+        input.expiresAt,
+      );
+    return this.getApprovalById(id)!;
+  }
+
+  listPendingApprovals(options?: { conversationId?: string; now?: number }): HostApprovalRecord[] {
+    const now = options?.now ?? Date.now();
+    const clauses = ["status = 'pending'", "expires_at > ?"];
+    const args: any[] = [now];
+    if (options?.conversationId) {
+      clauses.push("conversation_id = ?");
+      args.push(options.conversationId);
+    }
+    const rows = this.raw
+      .prepare(`SELECT * FROM host_approvals WHERE ${clauses.join(" AND ")} ORDER BY created_at ASC`)
+      .all(...args) as any[];
+    return rows.map((r) => this.formatApprovalRow(r));
+  }
+
+  decideApproval(
+    id: string,
+    decision: {
+      status: HostApprovalStatus;
+      decisionScope?: HostApprovalDecisionScope | null;
+      rejectReason?: string | null;
+    },
+  ): HostApprovalRecord | undefined {
+    this.raw
+      .prepare(
+        `UPDATE host_approvals
+         SET status = ?, decision_scope = ?, reject_reason = ?, decided_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(
+        decision.status,
+        decision.decisionScope ?? null,
+        decision.rejectReason ?? null,
+        Date.now(),
+        id,
+      );
+    return this.getApprovalById(id);
+  }
+
+  expireStaleApprovals(now = Date.now()): number {
+    const res = this.raw
+      .prepare("UPDATE host_approvals SET status = 'timeout', decided_at = ? WHERE status = 'pending' AND expires_at <= ?")
+      .run(now, now);
+    return Number(res.changes);
+  }
+
+  // ------------------------------------------------------------------
+  // Host Audit Logs (主机操作审计：滚动容量 + 筛选统计)
+  // ------------------------------------------------------------------
+  private formatAuditRow(r: any): HostAuditLogItem {
+    return {
+      id: String(r.id),
+      timestamp: String(r.timestamp),
+      session_id: r.session_id ?? null,
+      channel: r.channel as HostChannelKey,
+      host_id: String(r.host_id),
+      host_name: String(r.host_name),
+      tool_name: String(r.tool_name),
+      command: String(r.command),
+      risk_tier: r.risk_tier as OperationRiskTier,
+      effective_profile: r.effective_profile as HostSecurityProfile,
+      verdict: r.verdict as HostAuditVerdict,
+      approval_id: r.approval_id ?? null,
+      reject_reason: r.reject_reason ?? null,
+      exit_code: r.exit_code === null || r.exit_code === undefined ? null : Number(r.exit_code),
+      duration_ms: Number(r.duration_ms ?? 0),
+      output_preview: r.output_preview ?? null,
+    };
+  }
+
+  logHostAudit(input: {
+    id?: string;
+    timestamp?: string;
+    sessionId?: string | null;
+    channel: HostChannelKey;
+    hostId: string;
+    hostName: string;
+    toolName: string;
+    command: string;
+    riskTier: OperationRiskTier;
+    effectiveProfile: HostSecurityProfile;
+    verdict: HostAuditVerdict;
+    approvalId?: string | null;
+    rejectReason?: string | null;
+    exitCode?: number | null;
+    durationMs?: number;
+    outputPreview?: string | null;
+  }): HostAuditLogItem {
+    const id = input.id ?? `haudit_${randomUUID().slice(0, 12)}`;
+    const timestamp = input.timestamp ?? nowIso();
+    this.raw
+      .prepare(
+        `INSERT INTO host_audit_logs (
+           id, timestamp, session_id, channel, host_id, host_name, tool_name, command,
+           risk_tier, effective_profile, verdict, approval_id, reject_reason, exit_code,
+           duration_ms, output_preview
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        timestamp,
+        input.sessionId ?? null,
+        input.channel,
+        input.hostId,
+        input.hostName,
+        input.toolName,
+        input.command,
+        input.riskTier,
+        input.effectiveProfile,
+        input.verdict,
+        input.approvalId ?? null,
+        input.rejectReason ?? null,
+        input.exitCode === undefined ? null : input.exitCode,
+        input.durationMs ?? 0,
+        input.outputPreview ?? null,
+      );
+    if (++this.hostAuditWrites % HOST_AUDIT_LOGS_TRIM_EVERY === 0) {
+      this.trimHostAuditLogs(HOST_AUDIT_LOGS_MAX_ROWS);
+    }
+    return this.formatAuditRow(this.raw.prepare("SELECT * FROM host_audit_logs WHERE id = ?").get(id));
+  }
+
+  listHostAuditLogs(params?: {
+    hostId?: string;
+    channel?: HostChannelKey;
+    riskTier?: OperationRiskTier;
+    verdict?: HostAuditVerdict;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): {
+    items: HostAuditLogItem[];
+    total: number;
+    stats: { total: number; auto_allowed: number; approved: number; blocked: number };
+  } {
+    const clauses: string[] = [];
+    const args: any[] = [];
+    if (params?.hostId) {
+      clauses.push("host_id = ?");
+      args.push(params.hostId);
+    }
+    if (params?.channel) {
+      clauses.push("channel = ?");
+      args.push(params.channel);
+    }
+    if (params?.riskTier) {
+      clauses.push("risk_tier = ?");
+      args.push(params.riskTier);
+    }
+    if (params?.verdict) {
+      clauses.push("verdict = ?");
+      args.push(params.verdict);
+    }
+    if (params?.search) {
+      clauses.push("(command LIKE ? OR host_name LIKE ? OR output_preview LIKE ?)");
+      const like = `%${params.search}%`;
+      args.push(like, like, like);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+
+    const totalRow = this.raw
+      .prepare(`SELECT COUNT(*) AS c FROM host_audit_logs ${whereSql}`)
+      .get(...args) as { c: number } | undefined;
+    const total = Number(totalRow?.c ?? 0);
+
+    const verdictRows = this.raw
+      .prepare(`SELECT verdict, COUNT(*) AS c FROM host_audit_logs ${whereSql} GROUP BY verdict`)
+      .all(...args) as Array<{ verdict: string; c: number }>;
+    let autoAllowed = 0;
+    let approved = 0;
+    let blocked = 0;
+    for (const row of verdictRows) {
+      const count = Number(row.c);
+      if (row.verdict === "auto_allowed" || row.verdict === "session_granted") {
+        autoAllowed += count;
+      } else if (row.verdict === "approved") {
+        approved += count;
+      } else {
+        blocked += count;
+      }
+    }
+
+    const limit = params?.limit ?? 100;
+    const offset = params?.offset ?? 0;
+    const rows = this.raw
+      .prepare(
+        `SELECT * FROM host_audit_logs ${whereSql} ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...args, limit, offset) as any[];
+
+    return {
+      items: rows.map((r) => this.formatAuditRow(r)),
+      total,
+      stats: { total, auto_allowed: autoAllowed, approved, blocked },
+    };
+  }
+
+  clearHostAuditLogs(hostId?: string): void {
+    if (hostId) {
+      this.raw.prepare("DELETE FROM host_audit_logs WHERE host_id = ?").run(hostId);
+    } else {
+      this.raw.prepare("DELETE FROM host_audit_logs").run();
+    }
+  }
+
+  trimHostAuditLogs(maxRows: number): void {
+    this.raw
+      .prepare(
+        `DELETE FROM host_audit_logs WHERE rowid NOT IN (
+           SELECT rowid FROM host_audit_logs ORDER BY timestamp DESC, rowid DESC LIMIT ?
+         )`,
+      )
+      .run(maxRows);
+  }
+
+  private parseJsonArray<T = unknown>(raw: unknown, fallback: T[]): T[] {
+    if (typeof raw !== "string" || raw === "") return fallback;
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as T[]) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  private formatHostRow(r: any) {
+    const tags = this.parseJsonArray<string>(r.tags_json, []);
     return {
       id: r.id,
       name: r.name,
@@ -1134,6 +1618,12 @@ export class AppDatabase {
       tags,
       safe_mode: Boolean(r.safe_mode),
       security_mode: (r.security_mode || "ask_confirmation") as HostSecurityMode,
+      security_profile: normalizeSecurityProfile(r.security_profile ?? r.security_mode, Boolean(r.safe_mode)),
+      writable_paths: this.parseJsonArray<string>(r.writable_paths_json, ["/tmp"]),
+      sensitive_paths: this.parseJsonArray<string>(r.sensitive_paths_json, []),
+      custom_rules: this.parseJsonArray<HostCustomRule>(r.custom_rules_json, []),
+      allowed_channels: this.parseJsonArray<HostChannelKey>(r.allowed_channels_json, ["web", "qq_private"]),
+      timeout_seconds: Number.isFinite(Number(r.timeout_seconds)) ? Number(r.timeout_seconds) : 30,
       status: (r.status || "inactive") as "active" | "inactive" | "error",
       os_info: r.os_info || "",
       created_at: r.created_at,

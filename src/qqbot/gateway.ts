@@ -1,9 +1,10 @@
 const TOKEN_ENDPOINT = "https://bots.qq.com/app/getAppAccessToken";
 const API_BASE = "https://api.sgroup.qq.com";
 
-// 官方事件订阅：1<<25 C2C、1<<30 群@、1<<12 群/C2C 相关、1<<26 交互。
+// 官方事件订阅：1<<25 C2C 私聊、1<<12 C2C 相关、1<<26 交互。
+// 按产品私密定位彻底移除群聊（1<<30 群@），QQ 通道仅服务单人私聊（C2C）。
 // QQ 拒绝 intents=0（4013），因此默认值必须是真实的事件位集合。
-export const DEFAULT_GATEWAY_INTENTS = (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26);
+export const DEFAULT_GATEWAY_INTENTS = (1 << 25) | (1 << 12) | (1 << 26);
 
 const READY_TIMEOUT_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -269,29 +270,31 @@ export class QQGateway {
     });
   }
 
-  /** 通过官方 REST 接口发送一条消息（自动按 msg_seq 去重）。 */
+  /**
+   * 通过官方 REST 接口发送一条消息（自动按 msg_seq 去重）。
+   * 产品已彻底下线 QQ 群聊：仅保留 C2C 私聊发送，群聊分支与 `/v2/groups/...` 接口已移除。
+   * 为兼容尚未完成收敛的调用方，`contextType` 仍接受 `"group"`，但会被明确拒绝。
+   */
   async sendMessage(params: {
     contextType: "c2c" | "group";
     targetId: string;
     content: string;
     replyTo?: string;
   }): Promise<void> {
+    if (params.contextType !== "c2c") {
+      throw new Error("QQ 群聊通道已下线，仅支持 C2C 私聊消息发送");
+    }
     const send = async (token: string) =>
-      this.fetchImpl(
-        params.contextType === "c2c"
-          ? `${API_BASE}/v2/users/${params.targetId}/messages`
-          : `${API_BASE}/v2/groups/${params.targetId}/messages`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `QQBot ${token}` },
-          body: JSON.stringify({
-            markdown: { content: params.content },
-            msg_type: 2,
-            msg_seq: ++this.msgSeq,
-            ...(params.replyTo ? { msg_id: params.replyTo } : {}),
-          }),
-        },
-      );
+      this.fetchImpl(`${API_BASE}/v2/users/${params.targetId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `QQBot ${token}` },
+        body: JSON.stringify({
+          markdown: { content: params.content },
+          msg_type: 2,
+          msg_seq: ++this.msgSeq,
+          ...(params.replyTo ? { msg_id: params.replyTo } : {}),
+        }),
+      });
 
     let resp = await send(await this.accessToken());
     if (resp.status === 401) {
