@@ -8,7 +8,6 @@ import { Textarea } from '@/components/ui/textarea'
 import { Card, CardContent } from '@/components/ui/card'
 import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
-import { TagInput } from '@/components/ui/tag-input'
 import {
   Server,
   Plus,
@@ -25,12 +24,8 @@ import {
   Loader2,
   Zap,
   Globe,
-  FolderOpen,
   Clock,
   History,
-  ChevronDown,
-  ChevronUp,
-  SlidersHorizontal,
 } from 'lucide-react'
 import * as api from '@/api'
 import type {
@@ -39,8 +34,6 @@ import type {
   HostUpdate,
   HostSecurityProfile,
   HostChannelKey,
-  HostCustomRule,
-  PolicyVerdict,
 } from '@/api'
 import {
   CHANNEL_LABEL,
@@ -49,6 +42,7 @@ import {
   PROFILE_BADGE_CLASS,
   PROFILE_LABEL,
   PROFILE_META,
+  resolveHostProfile,
 } from '@/lib/host-security'
 
 interface ProfileOption {
@@ -64,7 +58,6 @@ interface ProfileOption {
 const PROFILE_ICONS: Record<HostSecurityProfile, React.ComponentType<{ className?: string }>> = {
   observe_only: ShieldCheck,
   guarded: Activity,
-  ops_trusted: SlidersHorizontal,
   autonomous: ShieldAlert,
 }
 
@@ -77,15 +70,6 @@ const SECURITY_PROFILES: ProfileOption[] = HOST_PROFILES.map((key) => ({
   activeClass: PROFILE_META[key].activeClass,
   iconClass: PROFILE_META[key].iconClass,
 }))
-
-function normalizeProfile(initial?: HostType): HostSecurityProfile {
-  if (initial?.security_profile) return initial.security_profile
-  if (initial?.security_mode === 'read_only') return 'observe_only'
-  if (initial?.security_mode === 'unrestricted') return 'autonomous'
-  if (initial?.security_mode === 'ask_confirmation') return 'guarded'
-  if (initial?.safe_mode) return 'observe_only'
-  return 'guarded'
-}
 
 function HostForm({
   initial,
@@ -108,47 +92,18 @@ function HostForm({
   const [proxyUrl, setProxyUrl] = useState(initial?.proxy_url ?? '')
   const [tagsInput, setTagsInput] = useState(initial?.tags?.join(', ') ?? '')
 
-  const [securityProfile, setSecurityProfile] = useState<HostSecurityProfile>(normalizeProfile(initial))
-  const [defaultCwd, setDefaultCwd] = useState(initial?.default_cwd ?? '')
-  const [writablePaths, setWritablePaths] = useState<string[]>(initial?.writable_paths ?? ['/tmp'])
+  const [securityProfile, setSecurityProfile] = useState<HostSecurityProfile>(
+    resolveHostProfile(initial),
+  )
   const [allowedChannels, setAllowedChannels] = useState<HostChannelKey[]>(
     initial?.allowed_channels ?? ['web', 'qq_private'],
   )
   const [timeoutSeconds, setTimeoutSeconds] = useState(String(initial?.timeout_seconds ?? 30))
-  const [sensitivePaths, setSensitivePaths] = useState<string[]>(initial?.sensitive_paths ?? [])
-  const [customRules, setCustomRules] = useState<HostCustomRule[]>(initial?.custom_rules ?? [])
-  const [advancedOpen, setAdvancedOpen] = useState(false)
-
-  const trimmedCwd = defaultCwd.trim()
-  const cwdInWritable = trimmedCwd.length > 0 && writablePaths.includes(trimmedCwd)
-  const toggleCwdWritable = (checked: boolean) => {
-    if (!trimmedCwd) return
-    setWritablePaths((prev) =>
-      checked
-        ? prev.includes(trimmedCwd)
-          ? prev
-          : [...prev, trimmedCwd]
-        : prev.filter((p) => p !== trimmedCwd),
-    )
-  }
 
   const toggleChannel = (key: HostChannelKey) => {
     setAllowedChannels((prev) =>
       prev.includes(key) ? prev.filter((c) => c !== key) : [...prev, key],
     )
-  }
-
-  const updateRule = (idx: number, patch: Partial<HostCustomRule>) => {
-    setCustomRules((prev) => prev.map((rule, i) => (i === idx ? { ...rule, ...patch } : rule)))
-  }
-  const addRule = () => {
-    setCustomRules((prev) => [
-      ...prev,
-      { id: `rule_${Date.now()}_${prev.length}`, pattern: '', action: 'ask', description: '' },
-    ])
-  }
-  const removeRule = (idx: number) => {
-    setCustomRules((prev) => prev.filter((_, i) => i !== idx))
   }
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -169,21 +124,10 @@ function HostForm({
       username: username.trim(),
       auth_type: authType,
       proxy_url: proxyUrl.trim(),
-      default_cwd: defaultCwd.trim(),
       description: description.trim(),
       tags,
       security_profile: securityProfile,
       safe_mode: securityProfile === 'observe_only',
-      writable_paths: writablePaths.map((p) => p.trim()).filter(Boolean),
-      sensitive_paths: sensitivePaths.map((p) => p.trim()).filter(Boolean),
-      custom_rules: customRules
-        .filter((r) => r.pattern.trim())
-        .map((r) => ({
-          id: r.id || `rule_${Math.random().toString(36).slice(2, 8)}`,
-          pattern: r.pattern.trim(),
-          action: r.action,
-          description: r.description?.trim() || undefined,
-        })),
       allowed_channels: allowedChannels,
       timeout_seconds: timeout,
     }
@@ -351,12 +295,12 @@ function HostForm({
         />
       </div>
 
-      {/* Host Security Profile Selector (4 cards) */}
+      {/* Host Security Profile Selector: 3 档并排卡片 */}
       <div className="space-y-2 pt-1">
         <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
           主机安全画像（权限上限 Ceiling）
         </Label>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
           {SECURITY_PROFILES.map((profile) => {
             const active = securityProfile === profile.key
             const Icon = profile.icon
@@ -380,21 +324,11 @@ function HostForm({
         </div>
       </div>
 
-      {/* Runtime boundary: default cwd / writable paths / timeout */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="space-y-1.5">
-          <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-            默认工作目录 (default_cwd)
-          </Label>
-          <Input
-            placeholder="/var/www 或 /srv/app"
-            value={defaultCwd}
-            onChange={(e) => setDefaultCwd(e.target.value)}
-            className="rounded-xl border-border bg-background font-mono text-sm"
-          />
-          <p className="text-[11px] text-muted-foreground">命令的相对路径以此为基准解析。</p>
-        </div>
-
+      {/* Runtime settings: timeout + allowed channels (two columns) */}
+      <div
+        data-testid="host-runtime-grid"
+        className="grid grid-cols-1 md:grid-cols-2 gap-4"
+      >
         <div className="space-y-1.5">
           <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
             命令超时（秒）
@@ -442,116 +376,6 @@ function HostForm({
             })}
           </div>
         </div>
-      </div>
-
-      <div className="space-y-1.5">
-        <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-          允许常规写入目录 (writable_paths)
-        </Label>
-        <TagInput
-          value={writablePaths}
-          onChange={setWritablePaths}
-          placeholder="输入目录后回车，例：/tmp、/var/www"
-        />
-        <label className="flex items-center gap-2 text-[11px] text-muted-foreground cursor-pointer select-none">
-          <input
-            type="checkbox"
-            className="h-3.5 w-3.5 rounded border-border"
-            checked={cwdInWritable}
-            disabled={!trimmedCwd}
-            onChange={(e) => toggleCwdWritable(e.target.checked)}
-          />
-          <span>{trimmedCwd ? `将默认工作目录 ${trimmedCwd} 加入允许写入范围` : '填写默认工作目录后可一键加入写入范围'}</span>
-        </label>
-      </div>
-
-      {/* Advanced collapsible: custom rules + extra sensitive paths */}
-      <div className="rounded-xl border border-border/80 bg-accent/10">
-        <button
-          type="button"
-          onClick={() => setAdvancedOpen((v) => !v)}
-          className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors"
-        >
-          <span className="flex items-center gap-2">
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            高级设置（单机自定义通配规则 · 单机附加敏感路径）
-          </span>
-          {advancedOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-        </button>
-        {advancedOpen && (
-          <div className="border-t border-border/70 p-3.5 space-y-4">
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <Label className="text-xs font-semibold text-muted-foreground">
-                  单机自定义通配规则 (custom_rules)
-                </Label>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={addRule}
-                  className="h-7 rounded-lg text-xs gap-1 border-border"
-                >
-                  <Plus className="w-3 h-3" />
-                  添加规则
-                </Button>
-              </div>
-              {customRules.length === 0 ? (
-                <p className="text-[11px] text-muted-foreground/70 italic">暂无自定义规则，未命中时使用安全画像矩阵裁决。</p>
-              ) : (
-                <div className="space-y-2">
-                  {customRules.map((rule, idx) => (
-                    <div key={rule.id || idx} className="grid grid-cols-12 gap-2 items-center">
-                      <Input
-                        value={rule.pattern}
-                        onChange={(e) => updateRule(idx, { pattern: e.target.value })}
-                        placeholder="前缀或 * 通配，如 systemctl restart *"
-                        className="col-span-5 rounded-lg border-border bg-background font-mono text-xs h-8"
-                      />
-                      <select
-                        value={rule.action}
-                        onChange={(e) => updateRule(idx, { action: e.target.value as PolicyVerdict })}
-                        className="col-span-3 rounded-lg border border-border bg-background text-xs h-8 px-2"
-                      >
-                        <option value="allow">允许 (allow)</option>
-                        <option value="ask">审批 (ask)</option>
-                        <option value="deny">拒绝 (deny)</option>
-                      </select>
-                      <Input
-                        value={rule.description ?? ''}
-                        onChange={(e) => updateRule(idx, { description: e.target.value })}
-                        placeholder="说明(可选)"
-                        className="col-span-3 rounded-lg border-border bg-background text-xs h-8"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => removeRule(idx)}
-                        className="col-span-1 flex items-center justify-center h-8 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
-                        title="删除规则"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <p className="text-[11px] text-muted-foreground/80">
-                自定义规则严格受全局硬拦截红线压制，无法放行命中红线的毁灭性指令。
-              </p>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs font-semibold text-muted-foreground">
-                单机附加敏感路径 (sensitive_paths)
-              </Label>
-              <TagInput
-                value={sensitivePaths}
-                onChange={setSensitivePaths}
-                placeholder="输入额外受限路径通配，如 /srv/secrets/*"
-              />
-            </div>
-          </div>
-        )}
       </div>
 
       <div className="flex gap-2 pt-2">
@@ -668,7 +492,7 @@ export default function Hosts() {
             const isEditing = editingId === hostItem.id
             const isTesting = testingId === hostItem.id
             const currentTestRes = testResult?.id === hostItem.id ? testResult.result : null
-            const profile = normalizeProfile(hostItem)
+            const profile = resolveHostProfile(hostItem)
             const channels = hostItem.allowed_channels ?? ['web', 'qq_private']
 
             return (
@@ -738,15 +562,8 @@ export default function Hosts() {
 
                       <div className="flex items-center gap-3 text-xs text-muted-foreground mt-1.5 flex-wrap">
                         <span className="inline-flex items-center gap-1">
-                          <FolderOpen className="w-3 h-3" />
-                          默认目录: <span className="font-mono text-foreground/80">{hostItem.default_cwd?.trim() || '(未设置)'}</span>
-                        </span>
-                        <span className="inline-flex items-center gap-1">
                           <Clock className="w-3 h-3" />
                           超时: <span className="font-mono text-foreground/80">{hostItem.timeout_seconds ?? 30}s</span>
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          写入目录: <span className="font-mono text-foreground/80">{(hostItem.writable_paths ?? ['/tmp']).join(', ')}</span>
                         </span>
                       </div>
 

@@ -15,6 +15,10 @@ import {
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
+// 重型页面模块在收集阶段加载：共享网络盘上首次 import 要十几秒，
+// 放进用例体内会计入 15s 单测超时，导致用例假失败。
+import * as api from "@/api";
+import { AgenticChat } from "../web/src/pages/AgenticChat.tsx";
 
 declare global {
   // eslint-disable-next-line no-var
@@ -302,9 +306,6 @@ describe("Agent Tracing 完整性回归测试（LLM generation、新工具映射
   });
 
   it("4) 前端 AgenticChat：应正确展示 LLM 推理与决策、新工具中文名称（如 kb_search -> 检索知识库内容）与子智能体内部步骤", async () => {
-    const api = await import("@/api");
-    const { AgenticChat } = await import("../web/src/pages/AgenticChat.tsx");
-
     vi.spyOn(api, "listAgentSessions").mockResolvedValue([
       { id: "s1", title: "测试轨迹显示", thinkingLevel: "medium", scope: undefined } as any,
     ]);

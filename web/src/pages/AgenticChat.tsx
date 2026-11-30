@@ -33,7 +33,6 @@ import {
   Server,
   Terminal,
   MessageSquarePlus,
-  AlertTriangle,
   Shield,
 } from 'lucide-react'
 import * as api from '@/api'
@@ -50,7 +49,8 @@ import {
   HOST_PROFILES as HOST_PROFILE_ORDER,
   PROFILE_BADGE_CLASS as HOST_PROFILE_BADGE,
   PROFILE_LABEL as HOST_PROFILE_LABEL,
-  RISK_TIER_META,
+  resolveHostProfile,
+  riskTierMeta,
 } from '@/lib/host-security'
 
 const mdComponents: Components = {
@@ -183,7 +183,6 @@ interface HostApprovalPrompt {
   command: string
   risk_tier?: OperationRiskTier
   action_signature?: string | null
-  crosses_writable_boundary?: boolean
 }
 
 interface StreamingAssistantState {
@@ -661,7 +660,6 @@ export function AgenticChat() {
                     command: event.command || '',
                     risk_tier: event.risk_tier,
                     action_signature: event.action_signature ?? null,
-                    crosses_writable_boundary: Boolean(event.crosses_writable_boundary),
                   },
                 ],
               }
@@ -1180,7 +1178,7 @@ export function AgenticChat() {
               renderItemExtra={(item) => {
                 const host = hosts.find((h) => h.id === item.id)
                 if (!host) return null
-                const ceiling: HostSecurityProfile = host.security_profile ?? 'guarded'
+                const ceiling: HostSecurityProfile = resolveHostProfile(host)
                 const current: HostSecurityProfile =
                   scope.hostSecurityProfiles?.[host.id] ?? ceiling
                 const options = HOST_PROFILE_ORDER.filter(
@@ -1364,7 +1362,8 @@ function ApprovalCard({
   onRespond: (decision: HostApprovalDecision, reason?: string) => void
 }) {
   const [reason, setReason] = useState('')
-  const riskMeta = approval.risk_tier ? RISK_TIER_META[approval.risk_tier] : null
+  // 历史审批单可能带 `operate` / `sensitive_read` 等已下线等级，统一归一化后再取徽章。
+  const riskMeta = approval.risk_tier ? riskTierMeta(approval.risk_tier) : null
   const signature = approval.action_signature?.trim()
 
   return (
@@ -1387,12 +1386,6 @@ function ApprovalCard({
       <div className="bg-background/80 dark:bg-muted/60 p-2.5 rounded-lg border border-border font-mono text-xs text-foreground select-all break-all">
         {approval.command}
       </div>
-      {approval.crosses_writable_boundary && (
-        <div className="flex items-start gap-2 text-[11px] rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 px-2.5 py-1.5">
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span>跨出工作目录修改系统路径：该命令的写入目标超出允许写入目录范围，请谨慎确认。</span>
-        </div>
-      )}
       <input
         type="text"
         value={reason}

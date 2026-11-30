@@ -9,6 +9,10 @@ import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@ear
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
+// 重型页面模块在收集阶段加载：共享网络盘上首次 import 要十几秒，
+// 放进用例体内会计入 15s 单测超时，导致用例假失败。
+import * as api from "@/api";
+import { AgenticChat } from "../web/src/pages/AgenticChat.tsx";
 
 // 复现用户在会话 170（「查看nas状态」）中遇到的三个问题：
 // 1) 工具调用里同时有好多的「执行中」：已完成并落盘 pi.tool-result 的工具 span 没有 ended_at，
@@ -219,9 +223,6 @@ describe("会话 170 的三个页面问题复现", () => {
   });
 
   it("问题 3：同一轮并发发起两个需审批的 host_exec 时，流式界面不应互相覆盖丢失审批，且逐个批准都能生效", async () => {
-    const api = await import("@/api");
-    const { AgenticChat } = await import("../web/src/pages/AgenticChat.tsx");
-
     const queue: any[] = [];
     let waiter: (() => void) | null = null;
     const push = (ev: any) => {
@@ -334,9 +335,6 @@ describe("会话 170 的三个页面问题复现", () => {
   });
 
   it("问题 4：用户手动往上滚查看历史时，轮询或流式刷新不应强制拉回底部", async () => {
-    const api = await import("@/api");
-    const { AgenticChat } = await import("../web/src/pages/AgenticChat.tsx");
-
     let pollCount = 0;
     vi.spyOn(api, "listAgentSessions").mockResolvedValue([
       { id: "170", title: "查看nas状态", thinkingLevel: "high", scope: undefined } as any,

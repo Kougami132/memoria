@@ -13,17 +13,17 @@ import {
   ArrowRight,
   RotateCcw,
   Shield,
-  Lock,
   Gauge,
 } from 'lucide-react'
 import * as api from '@/api'
 import type { Settings, SettingsUpdate, HostSecurityProfile, OperationRiskTier } from '@/api'
-import { RECOMMENDED_HOST_DANGEROUS_PATTERNS, RECOMMENDED_HOST_SENSITIVE_PATHS } from './constants'
+import { RECOMMENDED_HOST_DANGEROUS_PATTERNS } from './constants'
 import {
   HOST_PROFILES,
   POLICY_VERDICT_META as VERDICT_META,
   PROFILE_META,
   PROFILE_RISK_MATRIX,
+  RISK_TIER_EXAMPLE,
   RISK_TIER_LABEL,
   RISK_TIER_ORDER,
 } from '@/lib/host-security'
@@ -38,7 +38,7 @@ const PROFILE_ROWS: { key: HostSecurityProfile; label: string; note: string }[] 
 
 const RISK_COLS: { key: OperationRiskTier; label: string }[] = RISK_TIER_ORDER.map((key) => ({
   key,
-  label: `${RISK_TIER_LABEL[key]} ${key}`,
+  label: `${RISK_TIER_LABEL[key]} (${key})`,
 }))
 
 function parseListSetting(raw?: string, fallback: string[] = []): string[] {
@@ -58,7 +58,6 @@ export default function HostAgentTab({ settings }: HostAgentTabProps) {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [patternsText, setPatternsText] = useState('')
-  const [sensitiveText, setSensitiveText] = useState('')
   const [saved, setSaved] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const hasInitializedRef = useRef(false)
@@ -69,17 +68,11 @@ export default function HostAgentTab({ settings }: HostAgentTabProps) {
       setPatternsText(
         parseListSetting(settings.host_dangerous_patterns, RECOMMENDED_HOST_DANGEROUS_PATTERNS).join('\n'),
       )
-      setSensitiveText(
-        parseListSetting(settings.host_sensitive_paths, RECOMMENDED_HOST_SENSITIVE_PATHS).join('\n'),
-      )
     }
   }, [settings])
 
   const handleResetPatterns = () => {
     setPatternsText(RECOMMENDED_HOST_DANGEROUS_PATTERNS.join('\n'))
-  }
-  const handleResetSensitive = () => {
-    setSensitiveText(RECOMMENDED_HOST_SENSITIVE_PATHS.join('\n'))
   }
 
   const toLines = (text: string) =>
@@ -93,7 +86,6 @@ export default function HostAgentTab({ settings }: HostAgentTabProps) {
     try {
       const payload: SettingsUpdate = {
         host_dangerous_patterns: toLines(patternsText),
-        host_sensitive_paths: toLines(sensitiveText),
       }
       await api.updateSettings(payload)
       qc.invalidateQueries({ queryKey: ['settings'] })
@@ -111,9 +103,9 @@ export default function HostAgentTab({ settings }: HostAgentTabProps) {
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-xl font-bold tracking-tight">主机运维设置 (HostAgent)</h2>
+          <h2 className="text-xl font-bold tracking-tight">主机安全策略</h2>
           <p className="text-sm text-muted-foreground mt-0.5">
-            配置受控服务器四档安全画像 × 五级语义风险矩阵，以及全局硬拦截红线与敏感路径守卫
+            配置受控服务器三档安全画像 × 三级指令风险裁决矩阵，以及全局防自毁红线黑名单
           </p>
         </div>
         <Button
@@ -126,7 +118,7 @@ export default function HostAgentTab({ settings }: HostAgentTabProps) {
         </Button>
       </div>
 
-      {/* Safety framework: 4x5 matrix + ceiling */}
+      {/* Safety framework: 3x3 staircase matrix + ceiling */}
       <Card className="rounded-2xl border-border bg-card shadow-xs">
         <CardHeader className="pb-3">
           <div className="flex items-center gap-2">
@@ -134,7 +126,7 @@ export default function HostAgentTab({ settings }: HostAgentTabProps) {
             <CardTitle className="text-base font-semibold">安全画像 × 风险等级裁决矩阵</CardTitle>
           </div>
           <CardDescription>
-            每台受控主机在主机管理页选择一档安全画像作为不可突破的权限上限（Ceiling）；系统按五级语义风险给出默认 allow / ask / deny 裁决。
+            每台受控主机在主机管理页选择一档安全画像作为不可突破的权限上限（Ceiling）；系统按三级指令风险给出默认 allow / ask / deny 裁决。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -174,6 +166,18 @@ export default function HostAgentTab({ settings }: HostAgentTabProps) {
                 ))}
               </tbody>
             </table>
+          </div>
+
+          {/* 三级指令风险典型命令范围 */}
+          <div className="rounded-xl border border-border/70 divide-y divide-border/60 text-xs">
+            {RISK_TIER_ORDER.map((tier) => (
+              <div key={tier} className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 px-3 py-2">
+                <span className="font-medium text-foreground whitespace-nowrap">
+                  {RISK_TIER_LABEL[tier]} <span className="font-mono text-[10px] text-muted-foreground">({tier})</span>
+                </span>
+                <span className="text-muted-foreground font-mono text-[11px]">{RISK_TIER_EXAMPLE[tier]}</span>
+              </div>
+            ))}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -246,47 +250,6 @@ export default function HostAgentTab({ settings }: HostAgentTabProps) {
             <span>支持标准正则语法。空行将被自动过滤。</span>
             <Badge variant="secondary" className="font-mono text-[10px]">
               当前规则数: {toLines(patternsText).length} 条
-            </Badge>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Global sensitive paths guard editor */}
-      <Card className="rounded-2xl border-border bg-card shadow-xs">
-        <CardHeader className="pb-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Lock className="w-4 h-4 text-foreground" />
-              <CardTitle className="text-base font-semibold">全局敏感路径守卫清单 (host_sensitive_paths)</CardTitle>
-            </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleResetSensitive}
-              className="gap-1.5 rounded-xl border-border text-xs cursor-pointer"
-              title="恢复系统推荐的敏感路径守卫清单"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              恢复推荐规则
-            </Button>
-          </div>
-          <CardDescription>
-            每行一条路径通配（支持 <code>*</code> 与 <code>~</code>）。读取命中即至少升为敏感读取，写入命中升为变更操作。
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-2">
-          <Textarea
-            value={sensitiveText}
-            onChange={(e) => setSensitiveText(e.target.value)}
-            rows={10}
-            className="rounded-xl border-border bg-background font-mono text-xs leading-relaxed"
-            placeholder={RECOMMENDED_HOST_SENSITIVE_PATHS.join('\n')}
-          />
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>例如 /etc/shadow、~/.ssh/*、*.pem、.env、/proc/*/environ。</span>
-            <Badge variant="secondary" className="font-mono text-[10px]">
-              当前路径数: {toLines(sensitiveText).length} 项
             </Badge>
           </div>
         </CardContent>

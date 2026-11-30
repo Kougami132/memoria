@@ -34,8 +34,12 @@ import {
 } from '../api'
 import {
   CHANNEL_LABEL_LONG as HOST_CHANNEL_LABEL,
-  RISK_TIER_META as HOST_RISK_META,
+  PROFILE_LABEL as HOST_PROFILE_LABEL,
+  RISK_TIER_LABEL as HOST_RISK_LABEL,
+  RISK_TIER_ORDER as HOST_RISK_ORDER,
   VERDICT_META as HOST_VERDICT_META,
+  normalizeSecurityProfile,
+  riskTierMeta as hostRiskTierMeta,
 } from '../lib/host-security'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
@@ -910,11 +914,11 @@ export default function Logs() {
                   className="h-7 text-xs rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-zinc-700 dark:text-zinc-300"
                 >
                   <option value="all">全部风险</option>
-                  <option value="observe">观测</option>
-                  <option value="sensitive_read">敏感读取</option>
-                  <option value="operate">运维操作</option>
-                  <option value="mutate">变更操作</option>
-                  <option value="forbidden">高危禁止</option>
+                  {HOST_RISK_ORDER.map((tier) => (
+                    <option key={tier} value={tier}>
+                      {HOST_RISK_LABEL[tier]} ({tier})
+                    </option>
+                  ))}
                 </select>
 
                 {/* Verdict filter */}
@@ -990,10 +994,8 @@ export default function Logs() {
                   <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/60 font-mono text-zinc-700 dark:text-zinc-300">
                     {hostAudits.map((item) => {
                       const isExpanded = expandedHostAuditId === item.id
-                      const risk = HOST_RISK_META[item.risk_tier] ?? {
-                        label: item.risk_tier,
-                        className: 'bg-zinc-500/10 text-zinc-600 border-zinc-500/30',
-                      }
+                      // 历史记录可能是已下线的 operate / sensitive_read，统一归一化后再取徽章。
+                      const risk = hostRiskTierMeta(item.risk_tier)
                       const verdict = HOST_VERDICT_META[item.verdict] ?? {
                         label: item.verdict,
                         className: 'bg-zinc-500/10 text-zinc-600 border-zinc-500/30',
@@ -1050,7 +1052,10 @@ export default function Logs() {
                                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-500">
                                     <span>审计 ID: {item.id}</span>
                                     {item.session_id && <span>会话: {item.session_id}</span>}
-                                    <span>生效画像: {item.effective_profile}</span>
+                                    <span>
+                                      生效画像:{' '}
+                                      {HOST_PROFILE_LABEL[normalizeSecurityProfile(item.effective_profile)]}
+                                    </span>
                                     {item.approval_id && <span>审批单: {item.approval_id}</span>}
                                     {item.exit_code !== undefined && item.exit_code !== null && (
                                       <span>退出码: {item.exit_code}</span>

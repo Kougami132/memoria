@@ -51,30 +51,21 @@ export interface AvailableModelOption {
 
 export type HostSecurityMode = 'read_only' | 'ask_confirmation' | 'unrestricted'
 
-/** 主机安全画像：主机不可突破的最高权限上限（Ceiling）。 */
-export type HostSecurityProfile = 'observe_only' | 'guarded' | 'ops_trusted' | 'autonomous'
+/** 主机安全画像：主机不可突破的最高权限上限（Ceiling），三档阶梯。 */
+export type HostSecurityProfile = 'observe_only' | 'guarded' | 'autonomous'
 
 /** 安全画像序关系，数值越大权限越高。 */
 export const PROFILE_RANK: Record<HostSecurityProfile, number> = {
   observe_only: 0,
   guarded: 1,
-  ops_trusted: 2,
-  autonomous: 3,
+  autonomous: 2,
 }
 
-/** 指令风险等级（五级语义分类）。 */
-export type OperationRiskTier = 'observe' | 'sensitive_read' | 'operate' | 'mutate' | 'forbidden'
+/** 指令风险等级（三级语义分类）。 */
+export type OperationRiskTier = 'observe' | 'mutate' | 'forbidden'
 
 /** 策略裁决结果。 */
 export type PolicyVerdict = 'allow' | 'ask' | 'deny'
-
-/** 单机自定义安全规则（前缀或 `*` 通配，大小写不敏感）。 */
-export interface HostCustomRule {
-  id: string
-  pattern: string
-  action: PolicyVerdict
-  description?: string
-}
 
 /** 主机允许接入的通道标识。 */
 export type HostChannelKey = 'web' | 'qq_private' | 'openai_api'
@@ -347,7 +338,6 @@ export interface Settings {
   chunk_overlap: string
   vault_sync_interval_minutes: string
   host_dangerous_patterns?: string
-  host_sensitive_paths?: string
   enable_web_search?: string | boolean
   web_search_provider?: string
   web_search_api_key?: string
@@ -372,7 +362,6 @@ export interface SettingsUpdate {
   chunk_overlap?: number
   vault_sync_interval_minutes?: number
   host_dangerous_patterns?: string[]
-  host_sensitive_paths?: string[]
   enable_web_search?: boolean
   web_search_provider?: string
   web_search_api_key?: string
@@ -464,7 +453,6 @@ export interface AgentStreamEvent {
   command?: string
   risk_tier?: OperationRiskTier
   action_signature?: string | null
-  crosses_writable_boundary?: boolean
   tool_name?: string
   tool_agent?: string
   duration_ms?: number
@@ -1062,7 +1050,6 @@ export async function* streamAgentChat(
                     command: t.details.command,
                     risk_tier: t.details.risk_tier,
                     action_signature: t.details.action_signature ?? null,
-                    crosses_writable_boundary: Boolean(t.details.crosses_writable_boundary),
                   }
                 }
               }
@@ -1274,7 +1261,6 @@ export async function* streamAgentChat(
                 command: ev.details.command,
                 risk_tier: ev.details.risk_tier,
                 action_signature: ev.details.action_signature ?? null,
-                crosses_writable_boundary: Boolean(ev.details.crosses_writable_boundary),
               }
             }
           } else if (ev.type === 'tool_execution_end') {
@@ -1561,15 +1547,12 @@ export interface Host {
   credential_set: boolean
   proxy_url?: string
   proxy_url_set?: boolean
-  default_cwd?: string
   description: string
   tags: string[]
   safe_mode: boolean
+  /** @deprecated 历史三级枚举，仅用于兼容存量数据；展示请走 resolveHostProfile。 */
   security_mode?: HostSecurityMode
   security_profile: HostSecurityProfile
-  writable_paths: string[]
-  sensitive_paths: string[]
-  custom_rules: HostCustomRule[]
   allowed_channels: HostChannelKey[]
   timeout_seconds: number
   status: 'active' | 'inactive' | 'error'
@@ -1586,15 +1569,11 @@ export interface HostCreate {
   auth_type?: 'password' | 'key'
   credential?: string
   proxy_url?: string
-  default_cwd?: string
   description?: string
   tags?: string[]
   safe_mode?: boolean
   security_mode?: HostSecurityMode
   security_profile?: HostSecurityProfile
-  writable_paths?: string[]
-  sensitive_paths?: string[]
-  custom_rules?: HostCustomRule[]
   allowed_channels?: HostChannelKey[]
   timeout_seconds?: number
 }
