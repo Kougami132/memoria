@@ -33,9 +33,18 @@ import {
   Server,
   Terminal,
   MessageSquarePlus,
+  AlertTriangle,
+  Shield,
 } from 'lucide-react'
 import * as api from '@/api'
-import type { AgentTraceSpan, Message, Source } from '@/api'
+import type {
+  AgentTraceSpan,
+  Message,
+  Source,
+  HostSecurityProfile,
+  OperationRiskTier,
+  HostApprovalDecision,
+} from '@/api'
 import { ScopeSelectorPopover } from '@/components/ScopeSelectorPopover'
 
 const mdComponents: Components = {
@@ -155,6 +164,33 @@ interface HostApprovalPrompt {
   host_id: string
   host_name: string
   command: string
+  risk_tier?: OperationRiskTier
+  action_signature?: string | null
+  crosses_writable_boundary?: boolean
+}
+
+const HOST_PROFILE_LABEL: Record<HostSecurityProfile, string> = {
+  observe_only: '只读观测',
+  guarded: '标准受控',
+  ops_trusted: '运维免批',
+  autonomous: '沙箱自治',
+}
+
+const HOST_PROFILE_ORDER: HostSecurityProfile[] = ['observe_only', 'guarded', 'ops_trusted', 'autonomous']
+
+const HOST_PROFILE_BADGE: Record<HostSecurityProfile, string> = {
+  observe_only: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
+  guarded: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30',
+  ops_trusted: 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
+  autonomous: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
+}
+
+const RISK_TIER_META: Record<OperationRiskTier, { label: string; className: string }> = {
+  observe: { label: '观测', className: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/30' },
+  sensitive_read: { label: '敏感读取', className: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30' },
+  operate: { label: '运维操作', className: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30' },
+  mutate: { label: '变更操作', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30' },
+  forbidden: { label: '高危禁止', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
 }
 
 interface StreamingAssistantState {
@@ -243,6 +279,8 @@ export function AgenticChat() {
     kbIds: [],
     hostIds: [],
     hostSecurityModes: {},
+    hostSecurityProfiles: {},
+    hostDynamicGrants: [],
     webSearch: false,
     subagentEnabled: true,
   })
@@ -267,7 +305,17 @@ export function AgenticChat() {
     const activeSess = sessions.find((s) => s.id === activeSessionId)
     if (activeSess) {
       if (activeSess.thinkingLevel) setThinkingLevel(activeSess.thinkingLevel)
-      if (activeSess.scope) setScope(activeSess.scope)
+      if (activeSess.scope) {
+        setScope({
+          kbIds: activeSess.scope.kbIds ?? [],
+          hostIds: activeSess.scope.hostIds ?? [],
+          hostSecurityModes: activeSess.scope.hostSecurityModes ?? {},
+          hostSecurityProfiles: activeSess.scope.hostSecurityProfiles ?? {},
+          hostDynamicGrants: activeSess.scope.hostDynamicGrants ?? [],
+          webSearch: activeSess.scope.webSearch ?? false,
+          subagentEnabled: activeSess.scope.subagentEnabled ?? true,
+        })
+      }
     }
   }, [activeSessionId, sessions])
 
@@ -320,6 +368,25 @@ export function AgenticChat() {
       ...scope,
       hostIds,
     }
+    setScope(nextScope)
+    void persistConversationConfig({ scope: nextScope })
+  }
+
+  // 会话内临时收紧某台主机的安全画像（不得超过主机自身画像上限）。
+  const updateHostProfile = (hostId: string, profile: HostSecurityProfile) => {
+    const hostSecurityProfiles = { ...(scope.hostSecurityProfiles ?? {}), [hostId]: profile }
+    const nextScope: api.ConversationScope = {
+      ...scope,
+      hostSecurityProfiles,
+      hostDynamicGrants: scope.hostDynamicGrants ?? [],
+    }
+    setScope(nextScope)
+    void persistConversationConfig({ scope: nextScope })
+  }
+
+  // 一键清空当前会话的全部动态授权。
+  const clearDynamicGrants = () => {
+    const nextScope: api.ConversationScope = { ...scope, hostDynamicGrants: [] }
     setScope(nextScope)
     void persistConversationConfig({ scope: nextScope })
   }
@@ -599,6 +666,9 @@ export function AgenticChat() {
                     host_id: event.host_id || '',
                     host_name: event.host_name || event.host_id || '',
                     command: event.command || '',
+                    risk_tier: event.risk_tier,
+                    action_signature: event.action_signature ?? null,
+                    crosses_writable_boundary: Boolean(event.crosses_writable_boundary),
                   },
                 ],
               }
@@ -829,7 +899,11 @@ export function AgenticChat() {
     }
   }
 
-  const handleRespondApproval = async (approvalId: string, approved: boolean) => {
+  const handleRespondApproval = async (
+    approvalId: string,
+    decision: HostApprovalDecision,
+    reason?: string,
+  ) => {
     if (!approvalId) return
     respondedApprovalIdsRef.current.add(approvalId)
     setActiveStream((prev) =>
@@ -844,13 +918,24 @@ export function AgenticChat() {
         : null,
     )
     try {
-      await api.respondHostApproval(approvalId, approved)
+      // approve_once 保持布尔向后兼容；approve_session / reject 走三态载荷。
+      if (decision === 'approve_once') {
+        await api.respondHostApproval(approvalId, true)
+      } else if (decision === 'approve_session') {
+        await api.respondHostApproval(approvalId, { decision: 'approve_session' })
+      } else {
+        await api.respondHostApproval(approvalId, { decision: 'reject', reason })
+      }
     } catch (err) {
       console.error('Failed to respond to approval:', err)
     }
   }
 
- const handleRespondHistoricalApproval = async (approvalId: string, approved: boolean) => {
+ const handleRespondHistoricalApproval = async (
+   approvalId: string,
+   decision: HostApprovalDecision,
+   reason?: string,
+ ) => {
    respondedApprovalIdsRef.current.add(approvalId)
    setActiveStream((prev) =>
      prev
@@ -865,7 +950,13 @@ export function AgenticChat() {
    )
    setMessages((prev) => sanitizePolledMessages(prev))
    try {
-     await api.respondHostApproval(approvalId, approved)
+     if (decision === 'approve_once') {
+       await api.respondHostApproval(approvalId, true)
+     } else if (decision === 'approve_session') {
+       await api.respondHostApproval(approvalId, { decision: 'approve_session' })
+     } else {
+       await api.respondHostApproval(approvalId, { decision: 'reject', reason })
+     }
       if (activeSessionId) {
         const checkAfterDecision = async () => {
           // 用户可能已经切走，不要把旧会话的消息灌进新会话。
@@ -1105,6 +1196,55 @@ export function AgenticChat() {
               onClearAll={() => setHostIdsScope([])}
               accentType="amber"
               emptyMessage="暂无受控主机，可在「主机管理」中添加"
+              renderItemExtra={(item) => {
+                const host = hosts.find((h) => h.id === item.id)
+                if (!host) return null
+                const ceiling: HostSecurityProfile = host.security_profile ?? 'guarded'
+                const current: HostSecurityProfile =
+                  scope.hostSecurityProfiles?.[host.id] ?? ceiling
+                const options = HOST_PROFILE_ORDER.filter(
+                  (p) => api.PROFILE_RANK[p] <= api.PROFILE_RANK[ceiling],
+                )
+                return (
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-background/60 border border-border/60 px-2 py-1">
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${HOST_PROFILE_BADGE[ceiling]}`}
+                      title="主机安全画像上限（Ceiling）"
+                    >
+                      <Shield className="w-2.5 h-2.5" />
+                      上限 {HOST_PROFILE_LABEL[ceiling]}
+                    </span>
+                    <select
+                      value={current}
+                      onChange={(e) => updateHostProfile(host.id, e.target.value as HostSecurityProfile)}
+                      className="h-6 rounded-md border border-border bg-background text-[10px] px-1.5 text-foreground"
+                      title="仅可在不高于主机上限的范围内收紧当前会话权限"
+                    >
+                      {options.map((p) => (
+                        <option key={p} value={p}>
+                          收紧为 {HOST_PROFILE_LABEL[p]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )
+              }}
+              footer={
+                (scope.hostDynamicGrants?.length ?? 0) > 0 ? (
+                  <div className="flex items-center justify-between text-[11px] px-1">
+                    <span className="text-muted-foreground">
+                      动态授权生效 <span className="font-semibold text-foreground">{scope.hostDynamicGrants!.length}</span> 条
+                    </span>
+                    <button
+                      type="button"
+                      onClick={clearDynamicGrants}
+                      className="text-rose-600 dark:text-rose-400 hover:underline font-medium cursor-pointer"
+                    >
+                      清空动态授权
+                    </button>
+                  </div>
+                ) : undefined
+              }
             />
           </div>
         </div>
@@ -1235,6 +1375,83 @@ export function AgenticChat() {
   )
 }
 
+function ApprovalCard({
+  approval,
+  onRespond,
+}: {
+  approval: HostApprovalPrompt
+  onRespond: (decision: HostApprovalDecision, reason?: string) => void
+}) {
+  const [reason, setReason] = useState('')
+  const riskMeta = approval.risk_tier ? RISK_TIER_META[approval.risk_tier] : null
+  const signature = approval.action_signature?.trim()
+
+  return (
+    <div className="rounded-xl border border-blue-500/40 bg-blue-50/50 dark:bg-blue-950/30 p-4 shadow-sm space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-sm font-semibold text-blue-700 dark:text-blue-300 flex-wrap">
+          <Terminal className="w-4 h-4 text-blue-500" />
+          <span>主机操作执行审批请求</span>
+          {riskMeta && (
+            <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-medium ${riskMeta.className}`}>
+              风险等级：{riskMeta.label}
+            </span>
+          )}
+        </div>
+        <Badge variant="outline" className="text-xs border-blue-400 text-blue-600 dark:text-blue-400">待审批</Badge>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        助手请求在主机 <strong className="text-foreground">{approval.host_name || approval.host_id}</strong> 上执行如下受控命令：
+      </p>
+      <div className="bg-background/80 dark:bg-muted/60 p-2.5 rounded-lg border border-border font-mono text-xs text-foreground select-all break-all">
+        {approval.command}
+      </div>
+      {approval.crosses_writable_boundary && (
+        <div className="flex items-start gap-2 text-[11px] rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 px-2.5 py-1.5">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span>跨出工作目录修改系统路径：该命令的写入目标超出允许写入目录范围，请谨慎确认。</span>
+        </div>
+      )}
+      <input
+        type="text"
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+        placeholder="拒绝执行时可填写原因或替代指示（选填）"
+        className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-primary"
+      />
+      <div className="flex items-center justify-end gap-2 pt-1 flex-wrap">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => onRespond('reject', reason.trim() || undefined)}
+          className="rounded-lg h-8 px-3 text-xs border-destructive/40 text-destructive hover:bg-destructive/10"
+        >
+          拒绝执行
+        </Button>
+        {signature && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onRespond('approve_session')}
+            className="rounded-lg h-8 px-3 text-xs border-blue-400/60 text-blue-700 dark:text-blue-300 hover:bg-blue-500/10"
+            title={`本会话内自动允许同类指令：${signature}`}
+          >
+            本会话允许「{signature}」
+          </Button>
+        )}
+        <Button
+          size="sm"
+          onClick={() => onRespond('approve_once')}
+          className="rounded-lg h-8 px-3 text-xs bg-blue-600 hover:bg-blue-700 text-white gap-1.5 shadow-sm"
+        >
+          <Check className="w-3.5 h-3.5" />
+          允许本次
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 function ChatMessageItem({
   msg,
   isResponding,
@@ -1262,7 +1479,7 @@ function ChatMessageItem({
   onRegenerate: (assistantMsgId: string) => void
   onCopy: (msgId: string, text: string) => void
   isCopied: boolean
-  onRespondApproval?: (approvalId: string, approved: boolean) => void
+  onRespondApproval?: (approvalId: string, decision: HostApprovalDecision, reason?: string) => void
 }) {
   const isUser = msg.role === 'user'
   const [traceExpanded, setTraceExpanded] = useState(false)
@@ -1432,42 +1649,13 @@ function ChatMessageItem({
                   ? [msg.metadata]
                   : []
               ).map((approval: any) => (
-                <div
+                <ApprovalCard
                   key={approval.approval_id}
-                  className="rounded-xl border border-blue-500/40 bg-blue-50/50 dark:bg-blue-950/30 p-4 shadow-sm space-y-3"
-                >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-blue-700 dark:text-blue-300">
-                      <Terminal className="w-4 h-4 text-blue-500" />
-                      <span>主机操作执行审批请求</span>
-                    </div>
-                    <Badge variant="outline" className="text-xs border-blue-400 text-blue-600 dark:text-blue-400">待审批</Badge>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    助手请求在主机 <strong className="text-foreground">{approval.host_name || approval.host_id}</strong> 上执行如下受控命令：
-                  </p>
-                  <div className="bg-background/80 dark:bg-muted/60 p-2.5 rounded-lg border border-border font-mono text-xs text-foreground select-all break-all">
-                    {approval.command}
-                  </div>
-                  <div className="flex items-center justify-end gap-2 pt-1">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => onRespondApproval?.(approval.approval_id, false)}
-                      className="rounded-lg h-8 px-3 text-xs border-destructive/40 text-destructive hover:bg-destructive/10"
-                    >
-                      拒绝执行
-                    </Button>
-                    <Button
-                      size="sm"
-                      onClick={() => onRespondApproval?.(approval.approval_id, true)}
-                      className="rounded-lg h-8 px-3 text-xs bg-blue-600 hover:bg-blue-700 text-white gap-1.5 shadow-sm"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      允许执行
-                    </Button>
-                  </div>
-                </div>
+                  approval={approval}
+                  onRespond={(decision, reason) =>
+                    onRespondApproval?.(approval.approval_id, decision, reason)
+                  }
+                />
               ))}
 
            {/* Answer Content or In-progress Prompt */}
@@ -1544,7 +1732,7 @@ function StreamingMessageItem({
   onRespondApproval,
 }: {
   state: StreamingAssistantState
-  onRespondApproval?: (approvalId: string, approved: boolean) => void
+  onRespondApproval?: (approvalId: string, decision: HostApprovalDecision, reason?: string) => void
 }) {
   const [thoughtExpanded, setThoughtExpanded] = useState(true)
   const [traceExpanded, setTraceExpanded] = useState(true)
@@ -1622,42 +1810,13 @@ function StreamingMessageItem({
 
         {/* Interactive Host Command Approval Cards */}
         {state.pendingApprovals.map((approval) => (
-          <div
+          <ApprovalCard
             key={approval.approval_id}
-            className="rounded-xl border border-blue-500/40 bg-blue-50/50 dark:bg-blue-950/30 p-4 shadow-sm space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-blue-700 dark:text-blue-300">
-                <Terminal className="w-4 h-4 text-blue-500" />
-                <span>主机操作执行审批请求</span>
-              </div>
-              <span className="text-xs text-blue-600/80 dark:text-blue-400/80">等待您的许可</span>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              助手请求在主机 <strong className="text-foreground">{approval.host_name}</strong> 上执行如下受控命令：
-            </p>
-            <div className="bg-background/80 dark:bg-muted/60 p-2.5 rounded-lg border border-border font-mono text-xs text-foreground select-all break-all">
-              {approval.command}
-            </div>
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => onRespondApproval?.(approval.approval_id, false)}
-                className="rounded-lg h-8 px-3 text-xs border-destructive/40 text-destructive hover:bg-destructive/10"
-              >
-                拒绝执行
-              </Button>
-              <Button
-                size="sm"
-                onClick={() => onRespondApproval?.(approval.approval_id, true)}
-                className="rounded-lg h-8 px-3 text-xs bg-blue-600 hover:bg-blue-700 text-white gap-1.5 shadow-sm"
-              >
-                <Check className="w-3.5 h-3.5" />
-                允许执行
-              </Button>
-            </div>
-          </div>
+            approval={approval}
+            onRespond={(decision, reason) =>
+              onRespondApproval?.(approval.approval_id, decision, reason)
+            }
+          />
         ))}
 
       {/* Real-time Answer Output */}

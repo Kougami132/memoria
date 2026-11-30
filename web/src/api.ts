@@ -51,10 +51,90 @@ export interface AvailableModelOption {
 
 export type HostSecurityMode = 'read_only' | 'ask_confirmation' | 'unrestricted'
 
+/** 主机安全画像：主机不可突破的最高权限上限（Ceiling）。 */
+export type HostSecurityProfile = 'observe_only' | 'guarded' | 'ops_trusted' | 'autonomous'
+
+/** 安全画像序关系，数值越大权限越高。 */
+export const PROFILE_RANK: Record<HostSecurityProfile, number> = {
+  observe_only: 0,
+  guarded: 1,
+  ops_trusted: 2,
+  autonomous: 3,
+}
+
+/** 指令风险等级（五级语义分类）。 */
+export type OperationRiskTier = 'observe' | 'sensitive_read' | 'operate' | 'mutate' | 'forbidden'
+
+/** 策略裁决结果。 */
+export type PolicyVerdict = 'allow' | 'ask' | 'deny'
+
+/** 单机自定义安全规则（前缀或 `*` 通配，大小写不敏感）。 */
+export interface HostCustomRule {
+  id: string
+  pattern: string
+  action: PolicyVerdict
+  description?: string
+}
+
+/** 主机允许接入的通道标识。 */
+export type HostChannelKey = 'web' | 'qq_private' | 'openai_api'
+
+/** 会话动态授权：基于动作签名的会话内同类操作免重复审批许可。 */
+export interface SessionDynamicGrant {
+  id: string
+  hostId: string
+  signature: string
+  createdAt: number
+}
+
+/** 主机审计裁决状态。 */
+export type HostAuditVerdict =
+  | 'auto_allowed'
+  | 'session_granted'
+  | 'approved'
+  | 'rejected'
+  | 'timeout'
+  | 'blocked_policy'
+  | 'blocked_forbidden'
+  | 'blocked_interactive'
+  | 'blocked_channel'
+
+/** 持久化主机审计记录（`host_audit_logs` 表行）。 */
+export interface HostAuditLogItem {
+  id: string
+  timestamp: string
+  session_id?: string | null
+  channel: HostChannelKey
+  host_id: string
+  host_name: string
+  tool_name: string
+  command: string
+  risk_tier: OperationRiskTier
+  effective_profile: HostSecurityProfile
+  verdict: HostAuditVerdict
+  approval_id?: string | null
+  reject_reason?: string | null
+  exit_code?: number | null
+  duration_ms: number
+  output_preview?: string | null
+}
+
+export interface HostAuditLogsResponse {
+  items: HostAuditLogItem[]
+  total: number
+  stats: { total: number; auto_allowed: number; approved: number; blocked: number }
+  limit: number
+  offset: number
+}
+
 export interface ConversationScope {
   kbIds: string[]
   hostIds: string[]
   hostSecurityModes: Record<string, HostSecurityMode>
+  /** 会话级安全画像收紧（不得高于主机画像上限）。 */
+  hostSecurityProfiles?: Record<string, HostSecurityProfile>
+  /** 会话动态授权列表。 */
+  hostDynamicGrants?: SessionDynamicGrant[]
   webSearch: boolean
   subagentEnabled: boolean
 }
@@ -267,6 +347,7 @@ export interface Settings {
   chunk_overlap: string
   vault_sync_interval_minutes: string
   host_dangerous_patterns?: string
+  host_sensitive_paths?: string
   enable_web_search?: string | boolean
   web_search_provider?: string
   web_search_api_key?: string
@@ -291,6 +372,7 @@ export interface SettingsUpdate {
   chunk_overlap?: number
   vault_sync_interval_minutes?: number
   host_dangerous_patterns?: string[]
+  host_sensitive_paths?: string[]
   enable_web_search?: boolean
   web_search_provider?: string
   web_search_api_key?: string
@@ -380,6 +462,9 @@ export interface AgentStreamEvent {
   host_id?: string
   host_name?: string
   command?: string
+  risk_tier?: OperationRiskTier
+  action_signature?: string | null
+  crosses_writable_boundary?: boolean
   tool_name?: string
   tool_agent?: string
   duration_ms?: number
@@ -975,6 +1060,9 @@ export async function* streamAgentChat(
                     host_id: t.details.host_id,
                     host_name: t.details.host_name,
                     command: t.details.command,
+                    risk_tier: t.details.risk_tier,
+                    action_signature: t.details.action_signature ?? null,
+                    crosses_writable_boundary: Boolean(t.details.crosses_writable_boundary),
                   }
                 }
               }
@@ -1184,6 +1272,9 @@ export async function* streamAgentChat(
                 host_id: ev.details.host_id,
                 host_name: ev.details.host_name,
                 command: ev.details.command,
+                risk_tier: ev.details.risk_tier,
+                action_signature: ev.details.action_signature ?? null,
+                crosses_writable_boundary: Boolean(ev.details.crosses_writable_boundary),
               }
             }
           } else if (ev.type === 'tool_execution_end') {
@@ -1290,13 +1381,8 @@ export interface QQSettings {
   app_id: string
   client_secret: string
   c2c_enabled: string
-  group_enabled: string
-  group_require_mention: string
   user_allowlist: string
-  group_allowlist: string
   allow_unlisted_users: string
-  allow_unlisted_groups: string
-  group_approval_enabled: string
   max_queue_size: string
   run_timeout_seconds: string
 }
@@ -1306,13 +1392,8 @@ export interface QQSettingsUpdate {
   app_id?: string
   client_secret?: string
   c2c_enabled?: boolean
-  group_enabled?: boolean
-  group_require_mention?: boolean
   user_allowlist?: string[]
-  group_allowlist?: string[]
   allow_unlisted_users?: boolean
-  allow_unlisted_groups?: boolean
-  group_approval_enabled?: boolean
   max_queue_size?: number
   run_timeout_seconds?: number
 }
@@ -1485,6 +1566,12 @@ export interface Host {
   tags: string[]
   safe_mode: boolean
   security_mode?: HostSecurityMode
+  security_profile: HostSecurityProfile
+  writable_paths: string[]
+  sensitive_paths: string[]
+  custom_rules: HostCustomRule[]
+  allowed_channels: HostChannelKey[]
+  timeout_seconds: number
   status: 'active' | 'inactive' | 'error'
   os_info?: string
   created_at: string
@@ -1504,6 +1591,12 @@ export interface HostCreate {
   tags?: string[]
   safe_mode?: boolean
   security_mode?: HostSecurityMode
+  security_profile?: HostSecurityProfile
+  writable_paths?: string[]
+  sensitive_paths?: string[]
+  custom_rules?: HostCustomRule[]
+  allowed_channels?: HostChannelKey[]
+  timeout_seconds?: number
 }
 
 export interface HostUpdate extends Partial<HostCreate> {}
@@ -1526,15 +1619,31 @@ export const testHostConnection = (id: string) =>
 export interface ApprovalRespondResult {
   id: string
   status: 'approved' | 'rejected'
+  decision_scope?: 'once' | 'session' | null
   command: string
   host_id: string
 }
 
-export const respondHostApproval = (approvalId: string, approved: boolean) =>
-  req<ApprovalRespondResult>(`/hosts/approvals/${approvalId}/respond`, {
+export type HostApprovalDecision = 'approve_once' | 'approve_session' | 'reject'
+
+export interface HostApprovalRespondPayload {
+  decision?: HostApprovalDecision
+  approved?: boolean
+  reason?: string
+}
+
+/** 三态审批响应；`payload` 也兼容旧版布尔值 `approved`。 */
+export const respondHostApproval = (
+  approvalId: string,
+  payload: HostApprovalRespondPayload | boolean,
+) => {
+  const body: HostApprovalRespondPayload =
+    typeof payload === 'boolean' ? { approved: payload } : payload
+  return req<ApprovalRespondResult>(`/hosts/approvals/${approvalId}/respond`, {
     method: 'POST',
-    ...json({ approved }),
+    ...json(body),
   })
+}
 
 // ------------------------------------------------------------------
 // Logs
@@ -1548,6 +1657,32 @@ export const logsApi = {
     return req<InvocationLogsResponse>(`/logs/invocations${queryStr}`)
   },
   clearInvocations: () => req<void>('/logs/invocations', { method: 'DELETE' }),
+  listHostAudits: (params?: {
+    host_id?: string
+    channel?: HostChannelKey
+    risk_tier?: OperationRiskTier
+    verdict?: HostAuditVerdict
+    search?: string
+    limit?: number
+    offset?: number
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.host_id) q.set('host_id', params.host_id)
+    if (params?.channel) q.set('channel', params.channel)
+    if (params?.risk_tier) q.set('risk_tier', params.risk_tier)
+    if (params?.verdict) q.set('verdict', params.verdict)
+    if (params?.search) q.set('search', params.search)
+    if (params?.limit) q.set('limit', String(params.limit))
+    if (params?.offset) q.set('offset', String(params.offset))
+    const queryStr = q.toString() ? `?${q.toString()}` : ''
+    return req<HostAuditLogsResponse>(`/logs/hosts${queryStr}`)
+  },
+  clearHostAudits: (hostId?: string) => {
+    const q = new URLSearchParams()
+    if (hostId) q.set('host_id', hostId)
+    const queryStr = q.toString() ? `?${q.toString()}` : ''
+    return req<void>(`/logs/hosts${queryStr}`, { method: 'DELETE' })
+  },
   getQQBotStatus: () => req<QQBotStatusResponse>('/logs/qqbot/status'),
   listQQBotEvents: (params?: { category?: string; level?: string; limit?: number; offset?: number }) => {
     const q = new URLSearchParams()

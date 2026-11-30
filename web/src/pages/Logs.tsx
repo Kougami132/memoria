@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useMemo, useRef, useCallback } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   Activity,
   AlertCircle,
@@ -14,19 +15,53 @@ import {
   Search,
   Server,
   Trash2,
+  ShieldCheck,
+  Globe,
 } from 'lucide-react'
 import {
   logsApi,
+  listHosts,
   type InvocationLog,
   type QQBotLog,
   type QQBotStats,
   type QQBotStatusResponse,
   type SystemLogItem,
+  type HostAuditLogItem,
+  type HostAuditVerdict,
+  type OperationRiskTier,
+  type HostChannelKey,
+  type Host,
 } from '../api'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 
-type TabKey = 'invocations' | 'qqbot' | 'system'
+type TabKey = 'invocations' | 'qqbot' | 'system' | 'hosts'
+
+const HOST_RISK_META: Record<OperationRiskTier, { label: string; className: string }> = {
+  observe: { label: '观测', className: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/30' },
+  sensitive_read: { label: '敏感读取', className: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30' },
+  operate: { label: '运维操作', className: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30' },
+  mutate: { label: '变更操作', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30' },
+  forbidden: { label: '高危禁止', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
+}
+
+const HOST_VERDICT_META: Record<HostAuditVerdict, { label: string; className: string }> = {
+  auto_allowed: { label: '自动放行', className: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30' },
+  session_granted: { label: '会话授权放行', className: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30' },
+  approved: { label: '人工批准', className: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30' },
+  rejected: { label: '人工拒绝', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
+  timeout: { label: '审批超时', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30' },
+  blocked_policy: { label: '策略阻断', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
+  blocked_forbidden: { label: '红线熔断', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
+  blocked_interactive: { label: '交互命令阻断', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30' },
+  blocked_channel: { label: '通道阻断', className: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/30' },
+}
+
+const HOST_CHANNEL_LABEL: Record<HostChannelKey, string> = {
+  web: 'Web 控制台',
+  qq_private: 'QQ 私聊',
+  openai_api: '外部 /v1',
+}
 
 export default function Logs() {
   const [activeTab, setActiveTab] = useState<TabKey>('invocations')
@@ -57,6 +92,25 @@ export default function Logs() {
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true)
   const terminalScrollRef = useRef<HTMLDivElement | null>(null)
   const [stickToBottom, setStickToBottom] = useState<boolean>(true)
+
+  // Host audit state
+  const [searchParams] = useSearchParams()
+  const [hostAudits, setHostAudits] = useState<HostAuditLogItem[]>([])
+  const [hostAuditStats, setHostAuditStats] = useState<{
+    total: number
+    auto_allowed: number
+    approved: number
+    blocked: number
+  } | null>(null)
+  const [hostAuditLoading, setHostAuditLoading] = useState(false)
+  const [hostAuditClearing, setHostAuditClearing] = useState(false)
+  const [hostAuditHostId, setHostAuditHostId] = useState<string>('')
+  const [hostAuditChannel, setHostAuditChannel] = useState<string>('all')
+  const [hostAuditRisk, setHostAuditRisk] = useState<string>('all')
+  const [hostAuditVerdict, setHostAuditVerdict] = useState<string>('all')
+  const [hostAuditSearch, setHostAuditSearch] = useState<string>('')
+  const [expandedHostAuditId, setExpandedHostAuditId] = useState<string | null>(null)
+  const [hostOptions, setHostOptions] = useState<Host[]>([])
 
   const fetchInvocations = useCallback(async () => {
     setInvLoading(true)
@@ -133,6 +187,71 @@ export default function Logs() {
       if (!silent) setSystemLoading(false)
     }
   }, [systemLines, systemLevel, systemSearch])
+
+  const fetchHostAudits = useCallback(async () => {
+    setHostAuditLoading(true)
+    try {
+      const res = await logsApi.listHostAudits({
+        host_id: hostAuditHostId || undefined,
+        channel: hostAuditChannel === 'all' ? undefined : (hostAuditChannel as HostChannelKey),
+        risk_tier: hostAuditRisk === 'all' ? undefined : (hostAuditRisk as OperationRiskTier),
+        verdict: hostAuditVerdict === 'all' ? undefined : (hostAuditVerdict as HostAuditVerdict),
+        search: hostAuditSearch.trim() || undefined,
+        limit: 200,
+      })
+      setHostAudits(res?.items ?? [])
+      setHostAuditStats(res?.stats ?? null)
+    } catch (e) {
+      console.error('Failed to load host audit logs:', e)
+    } finally {
+      setHostAuditLoading(false)
+    }
+  }, [hostAuditHostId, hostAuditChannel, hostAuditRisk, hostAuditVerdict, hostAuditSearch])
+
+  const handleClearHostAudits = async () => {
+    if (
+      !window.confirm(
+        hostAuditHostId
+          ? '确定要清空当前筛选主机的审计记录吗？'
+          : '确定要清空全部主机审计记录吗？',
+      )
+    )
+      return
+    setHostAuditClearing(true)
+    try {
+      await logsApi.clearHostAudits(hostAuditHostId || undefined)
+      await fetchHostAudits()
+    } catch (e) {
+      console.error('Failed to clear host audit logs:', e)
+    } finally {
+      setHostAuditClearing(false)
+    }
+  }
+
+  // 深链接：?tab=hosts&host_id=... 自动定位并预填主机过滤
+  useEffect(() => {
+    const tab = searchParams.get('tab')
+    if (tab === 'invocations' || tab === 'qqbot' || tab === 'system' || tab === 'hosts') {
+      setActiveTab(tab)
+    }
+    const hostId = searchParams.get('host_id')
+    if (hostId) setHostAuditHostId(hostId)
+  }, [searchParams])
+
+  // Host audit tab fetch on tab change / filter change
+  useEffect(() => {
+    if (activeTab === 'hosts') {
+      fetchHostAudits()
+    }
+  }, [activeTab, fetchHostAudits])
+
+  // Load host list for the audit filter dropdown
+  useEffect(() => {
+    if (activeTab !== 'hosts') return
+    listHosts()
+      .then((rows) => setHostOptions(Array.isArray(rows) ? rows : []))
+      .catch(() => setHostOptions([]))
+  }, [activeTab])
 
   // Invocations tab fetch
   useEffect(() => {
@@ -285,6 +404,17 @@ export default function Logs() {
               <Server className="w-3.5 h-3.5" />
               系统日志
             </button>
+            <button
+              onClick={() => setActiveTab('hosts')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-all ${
+                activeTab === 'hosts'
+                  ? 'bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-sm font-semibold'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              主机审计
+            </button>
           </div>
 
           <Button
@@ -293,14 +423,15 @@ export default function Logs() {
             onClick={() => {
               if (activeTab === 'invocations') fetchInvocations()
               else if (activeTab === 'qqbot') fetchQQBotData()
+              else if (activeTab === 'hosts') fetchHostAudits()
               else fetchSystemLogs()
             }}
-            disabled={invLoading || qqbotLoading || systemLoading}
+            disabled={invLoading || qqbotLoading || systemLoading || hostAuditLoading}
             className="h-8 px-2.5 text-xs border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <RefreshCw
               className={`w-3.5 h-3.5 mr-1.5 ${
-                invLoading || qqbotLoading || systemLoading ? 'animate-spin' : ''
+                invLoading || qqbotLoading || systemLoading || hostAuditLoading ? 'animate-spin' : ''
               }`}
             />
             刷新
@@ -312,26 +443,42 @@ export default function Logs() {
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-4">
         <div className="p-3 bg-white dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg shadow-sm">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            {activeTab === 'invocations' ? '调用总次数' : activeTab === 'qqbot' ? 'QQBot 消息总数' : '当前载入行数'}
+            {activeTab === 'invocations'
+              ? '调用总次数'
+              : activeTab === 'qqbot'
+              ? 'QQBot 消息总数'
+              : activeTab === 'hosts'
+              ? '审计总次数'
+              : '当前载入行数'}
           </div>
           <div className="mt-1 text-xl font-mono font-semibold text-zinc-900 dark:text-zinc-100">
             {activeTab === 'invocations'
               ? invocations.length
               : activeTab === 'qqbot'
               ? qqbotStats?.message_count ?? qqbotLogs.filter((l) => l.category === 'message').length
+              : activeTab === 'hosts'
+              ? hostAuditStats?.total ?? hostAudits.length
               : systemLogs.length}
           </div>
         </div>
 
         <div className="p-3 bg-white dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg shadow-sm">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            {activeTab === 'invocations' ? '总 Tokens 消耗' : activeTab === 'qqbot' ? '网关事件数' : '文件大小'}
+            {activeTab === 'invocations'
+              ? '总 Tokens 消耗'
+              : activeTab === 'qqbot'
+              ? '网关事件数'
+              : activeTab === 'hosts'
+              ? '自动 / 动态放行数'
+              : '文件大小'}
           </div>
           <div className="mt-1 text-xl font-mono font-semibold text-zinc-900 dark:text-zinc-100">
             {activeTab === 'invocations'
               ? totalInvocationTokens.toLocaleString()
               : activeTab === 'qqbot'
               ? qqbotStats?.total_events ?? qqbotLogs.length
+              : activeTab === 'hosts'
+              ? hostAuditStats?.auto_allowed ?? 0
               : systemFileSize
               ? `${(systemFileSize / 1024).toFixed(1)} KB`
               : '活跃'}
@@ -340,23 +487,42 @@ export default function Logs() {
 
         <div className="p-3 bg-white dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg shadow-sm">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            {activeTab === 'invocations' ? '平均响应延时' : activeTab === 'qqbot' ? '异常记录数' : '日志等级过滤'}
+            {activeTab === 'invocations'
+              ? '平均响应延时'
+              : activeTab === 'qqbot'
+              ? '异常记录数'
+              : activeTab === 'hosts'
+              ? '人工批准数'
+              : '日志等级过滤'}
           </div>
           <div className="mt-1 text-xl font-mono font-semibold text-zinc-900 dark:text-zinc-100">
             {activeTab === 'invocations'
               ? `${avgInvocationLatency} ms`
               : activeTab === 'qqbot'
               ? qqbotStats?.error_count ?? qqbotLogs.filter((l) => l.level === 'ERROR').length
+              : activeTab === 'hosts'
+              ? hostAuditStats?.approved ?? 0
               : systemLevel}
           </div>
         </div>
 
         <div className="p-3 bg-white dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg shadow-sm flex flex-col justify-between">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            {activeTab === 'invocations' ? '健康状态' : activeTab === 'qqbot' ? '网关连通状态' : '实时监听'}
+            {activeTab === 'invocations'
+              ? '健康状态'
+              : activeTab === 'qqbot'
+              ? '网关连通状态'
+              : activeTab === 'hosts'
+              ? '阻断 / 拒绝数'
+              : '实时监听'}
           </div>
           <div className="mt-1 flex items-center gap-1.5 text-sm font-medium">
-            {activeTab === 'invocations' ? (
+            {activeTab === 'hosts' ? (
+              <span className="flex items-center gap-1.5 font-mono text-xs text-rose-600 dark:text-rose-400">
+                <span className="h-2 w-2 rounded-full bg-rose-500" />
+                {hostAuditStats?.blocked ?? 0} 次被阻断/拒绝
+              </span>
+            ) : activeTab === 'invocations' ? (
               <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-mono text-xs">
                 <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
                 200 OK 正常
@@ -711,6 +877,226 @@ export default function Logs() {
                                       {log.details}
                                     </pre>
                                   )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: HOST AUDIT LOGS */}
+        {activeTab === 'hosts' && (
+          <div className="flex flex-col h-full overflow-hidden">
+            {/* Host audit filters bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                {/* Host filter */}
+                <select
+                  value={hostAuditHostId}
+                  onChange={(e) => setHostAuditHostId(e.target.value)}
+                  className="h-7 text-xs rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-zinc-700 dark:text-zinc-300 max-w-[160px]"
+                  title="按主机过滤"
+                >
+                  <option value="">全部主机</option>
+                  {hostOptions.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {h.name}
+                    </option>
+                  ))}
+                </select>
+
+                {/* Channel filter */}
+                <select
+                  value={hostAuditChannel}
+                  onChange={(e) => setHostAuditChannel(e.target.value)}
+                  className="h-7 text-xs rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-zinc-700 dark:text-zinc-300"
+                >
+                  <option value="all">全部通道</option>
+                  <option value="web">Web 控制台</option>
+                  <option value="qq_private">QQ 私聊</option>
+                  <option value="openai_api">外部 /v1</option>
+                </select>
+
+                {/* Risk tier filter */}
+                <select
+                  value={hostAuditRisk}
+                  onChange={(e) => setHostAuditRisk(e.target.value)}
+                  className="h-7 text-xs rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-zinc-700 dark:text-zinc-300"
+                >
+                  <option value="all">全部风险</option>
+                  <option value="observe">观测</option>
+                  <option value="sensitive_read">敏感读取</option>
+                  <option value="operate">运维操作</option>
+                  <option value="mutate">变更操作</option>
+                  <option value="forbidden">高危禁止</option>
+                </select>
+
+                {/* Verdict filter */}
+                <select
+                  value={hostAuditVerdict}
+                  onChange={(e) => setHostAuditVerdict(e.target.value)}
+                  className="h-7 text-xs rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-zinc-700 dark:text-zinc-300"
+                >
+                  <option value="all">全部裁决</option>
+                  <option value="auto_allowed">自动放行</option>
+                  <option value="session_granted">会话授权放行</option>
+                  <option value="approved">人工批准</option>
+                  <option value="rejected">人工拒绝</option>
+                  <option value="timeout">审批超时</option>
+                  <option value="blocked_policy">策略阻断</option>
+                  <option value="blocked_forbidden">红线熔断</option>
+                  <option value="blocked_interactive">交互命令阻断</option>
+                  <option value="blocked_channel">通道阻断</option>
+                </select>
+
+                {/* Search */}
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 absolute left-2 top-2 text-zinc-400" />
+                  <Input
+                    type="text"
+                    placeholder="搜索命令 / 主机 / 输出..."
+                    value={hostAuditSearch}
+                    onChange={(e) => setHostAuditSearch(e.target.value)}
+                    className="h-7 pl-7 text-xs w-52 bg-white dark:bg-zinc-900 border-zinc-300 dark:border-zinc-700"
+                  />
+                </div>
+              </div>
+
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleClearHostAudits}
+                disabled={hostAuditClearing}
+                className="h-7 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+              >
+                <Trash2 className="w-3.5 h-3.5 mr-1" />
+                {hostAuditHostId ? '清空该主机审计' : '清空主机审计'}
+              </Button>
+            </div>
+
+            {/* Host audit table */}
+            <div className="flex-1 overflow-auto border border-zinc-200 dark:border-zinc-800 rounded-lg bg-white dark:bg-zinc-900 shadow-sm">
+              {hostAudits.length === 0 ? (
+                <div className="flex flex-col items-center justify-center p-16 text-center text-zinc-400">
+                  <ShieldCheck className="w-10 h-10 mb-2 opacity-50 stroke-[1.5]" />
+                  <div className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                    {hostAuditLoading ? '正在加载主机审计记录...' : '暂无主机操作审计记录'}
+                  </div>
+                  <p className="text-xs mt-1 max-w-sm text-zinc-500">
+                    当受控主机执行 host_exec / host_read_log 时，每一次操作的风险等级、裁决结果与脱敏输出都会记录于此。
+                  </p>
+                </div>
+              ) : (
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="sticky top-0 bg-zinc-50 dark:bg-zinc-800/90 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 uppercase font-mono text-[11px] tracking-wider z-10">
+                    <tr>
+                      <th className="py-2.5 px-3">时间</th>
+                      <th className="py-2.5 px-3">主机</th>
+                      <th className="py-2.5 px-3">通道</th>
+                      <th className="py-2.5 px-3">工具</th>
+                      <th className="py-2.5 px-3">命令</th>
+                      <th className="py-2.5 px-3">风险</th>
+                      <th className="py-2.5 px-3">裁决</th>
+                      <th className="py-2.5 px-3">耗时</th>
+                      <th className="py-2.5 px-3 text-right">展开</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/60 font-mono text-zinc-700 dark:text-zinc-300">
+                    {hostAudits.map((item) => {
+                      const isExpanded = expandedHostAuditId === item.id
+                      const risk = HOST_RISK_META[item.risk_tier] ?? {
+                        label: item.risk_tier,
+                        className: 'bg-zinc-500/10 text-zinc-600 border-zinc-500/30',
+                      }
+                      const verdict = HOST_VERDICT_META[item.verdict] ?? {
+                        label: item.verdict,
+                        className: 'bg-zinc-500/10 text-zinc-600 border-zinc-500/30',
+                      }
+                      return (
+                        <React.Fragment key={item.id}>
+                          <tr
+                            onClick={() => setExpandedHostAuditId(isExpanded ? null : item.id)}
+                            className="hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40 cursor-pointer transition-colors"
+                          >
+                            <td className="py-2 px-3 font-sans text-zinc-500 whitespace-nowrap">
+                              {formatTime(item.timestamp)}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap text-zinc-800 dark:text-zinc-200">
+                              {item.host_name || item.host_id}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700/60 text-zinc-600 dark:text-zinc-300">
+                                <Globe className="w-3 h-3" />
+                                {HOST_CHANNEL_LABEL[item.channel] ?? item.channel}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap text-zinc-600 dark:text-zinc-400">
+                              {item.tool_name}
+                            </td>
+                            <td className="py-2 px-3 max-w-[280px] truncate text-zinc-800 dark:text-zinc-200 font-sans" title={item.command}>
+                              {item.command}
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-medium ${risk.className}`}>
+                                {risk.label}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-medium ${verdict.className}`}>
+                                {verdict.label}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 whitespace-nowrap text-zinc-500">
+                              {item.duration_ms > 0 ? `${item.duration_ms} ms` : '-'}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 inline-block text-zinc-400" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 inline-block text-zinc-400" />
+                              )}
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr className="bg-zinc-50 dark:bg-zinc-950/70">
+                              <td colSpan={9} className="p-3 border-y border-zinc-200 dark:border-zinc-800">
+                                <div className="space-y-2 text-[11px] font-mono">
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-500">
+                                    <span>审计 ID: {item.id}</span>
+                                    {item.session_id && <span>会话: {item.session_id}</span>}
+                                    <span>生效画像: {item.effective_profile}</span>
+                                    {item.approval_id && <span>审批单: {item.approval_id}</span>}
+                                    {item.exit_code !== undefined && item.exit_code !== null && (
+                                      <span>退出码: {item.exit_code}</span>
+                                    )}
+                                  </div>
+                                  <div>
+                                    <div className="text-zinc-400 mb-1">完整命令：</div>
+                                    <pre className="p-2 bg-zinc-900 text-zinc-200 rounded border border-zinc-800 whitespace-pre-wrap overflow-auto max-h-32">
+                                      {item.command}
+                                    </pre>
+                                  </div>
+                                  {item.reject_reason && (
+                                    <div>
+                                      <div className="text-rose-500 mb-1">拒绝原因 / 指导意见：</div>
+                                      <pre className="p-2 bg-rose-950/40 text-rose-200 rounded border border-rose-900/60 whitespace-pre-wrap overflow-auto max-h-24">
+                                        {item.reject_reason}
+                                      </pre>
+                                    </div>
+                                  )}
+                                  <div>
+                                    <div className="text-zinc-400 mb-1">脱敏输出预览：</div>
+                                    <pre className="p-2 bg-zinc-900 text-zinc-200 rounded border border-zinc-800 whitespace-pre-wrap overflow-auto max-h-40">
+                                      {item.output_preview || '(无输出记录)'}
+                                    </pre>
+                                  </div>
                                 </div>
                               </td>
                             </tr>

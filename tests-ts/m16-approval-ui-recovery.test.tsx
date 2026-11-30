@@ -119,7 +119,7 @@ describe("审批挂起状态恢复", () => {
     await waitForText("systemctl restart nginx");
 
     await act(async () => {
-      byText("允许执行")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      byText("允许本次")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
 
     expect(h.state.responded).toEqual([{ id: "appr_abc123", approved: true }]);

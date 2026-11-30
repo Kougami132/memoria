@@ -18,6 +18,10 @@ interface ScopeSelectorPopoverProps {
   onClearAll: () => void
   accentType?: 'emerald' | 'amber'
   emptyMessage?: string
+  /** 为每个列表项渲染额外控件（如已选主机的会话收紧选择器）。 */
+  renderItemExtra?: (item: ScopeItem) => React.ReactNode
+  /** 弹层底部附加区域（如动态授权清理入口）。 */
+  footer?: React.ReactNode
 }
 
 export function ScopeSelectorPopover({
@@ -30,6 +34,8 @@ export function ScopeSelectorPopover({
   onClearAll,
   accentType = 'emerald',
   emptyMessage = '暂无可用资源',
+  renderItemExtra,
+  footer,
 }: ScopeSelectorPopoverProps) {
   const [isOpen, setIsOpen] = useState(false)
   const [search, setSearch] = useState('')
@@ -194,42 +200,50 @@ export function ScopeSelectorPopover({
               filteredItems.map((item) => {
                 const isSelected = selectedIds.includes(item.id)
                 return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onToggle(item.id)}
-                    className={cn(
-                      'w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer',
-                      isSelected
-                        ? 'bg-accent/70 text-foreground font-medium'
-                        : 'text-foreground/80 hover:bg-accent/40'
-                    )}
-                  >
-                    {/* Checkbox box */}
-                    <div
+                  <div key={item.id} className="space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => onToggle(item.id)}
                       className={cn(
-                        'w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition-colors',
+                        'w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer',
                         isSelected
-                          ? checkActiveClass
-                          : 'border-muted-foreground/40 bg-background'
+                          ? 'bg-accent/70 text-foreground font-medium'
+                          : 'text-foreground/80 hover:bg-accent/40'
                       )}
                     >
-                      {isSelected && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                    </div>
+                      {/* Checkbox box */}
+                      <div
+                        className={cn(
+                          'w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition-colors',
+                          isSelected
+                            ? checkActiveClass
+                            : 'border-muted-foreground/40 bg-background'
+                        )}
+                      >
+                        {isSelected && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                      </div>
 
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-xs">{item.name}</div>
-                      {item.subtitle && (
-                        <div className="truncate text-[10px] text-muted-foreground">
-                          {item.subtitle}
-                        </div>
-                      )}
-                    </div>
-                  </button>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs">{item.name}</div>
+                        {item.subtitle && (
+                          <div className="truncate text-[10px] text-muted-foreground">
+                            {item.subtitle}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                    {isSelected && renderItemExtra && (
+                      <div className="pl-6 pr-1 pb-1">{renderItemExtra(item)}</div>
+                    )}
+                  </div>
                 )
               })
             )}
           </div>
+
+          {footer && (
+            <div className="pt-1.5 border-t border-border/60">{footer}</div>
+          )}
         </div>
       )}
     </div>

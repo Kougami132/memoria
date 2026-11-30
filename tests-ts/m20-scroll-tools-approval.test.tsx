@@ -313,7 +313,7 @@ describe("会话 170 的三个页面问题复现", () => {
       // 批准第一个后，第二个还应该在界面上，最终两个都能被批准
       const clickApprove = async () => {
         const btn = [...container.querySelectorAll("button")].find((b) =>
-          b.textContent?.includes("允许执行"),
+          b.textContent?.includes("允许本次"),
         );
         expect(btn).toBeTruthy();
         await act(async () => {
