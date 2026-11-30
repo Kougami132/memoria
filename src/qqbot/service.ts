@@ -616,7 +616,7 @@ export class QQBotService {
   }
 
   private async dispatchReply(
-    contextType: "c2c" | "group",
+    contextType: "c2c",
     targetId: string,
     msgId: string,
     chunks: string[],

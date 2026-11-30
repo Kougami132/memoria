@@ -1,13 +1,10 @@
 import { defineDoc } from "@earendil-works/pi-durable";
-import type { ConversationScope, HostChannelKey, HostSecurityProfile } from "../../shared/types.ts";
-
-/** JSON 友好的动态授权载荷（与 `SessionDynamicGrant` 结构一致，供文档持久化）。 */
-export type MemoriaScopeGrant = {
-  id: string;
-  hostId: string;
-  signature: string;
-  createdAt: number;
-};
+import type {
+  ConversationScope,
+  HostChannelKey,
+  HostSecurityProfile,
+  SessionDynamicGrant,
+} from "../../shared/types.ts";
 
 export type MemoriaScopeDocState = {
   kbIds: string[];
@@ -17,7 +14,7 @@ export type MemoriaScopeDocState = {
   /** 会话级安全画像收紧（不得突破主机画像上限）。 */
   hostSecurityProfiles: Record<string, HostSecurityProfile>;
   /** 会话动态授权列表（基于动作签名的同类操作免重复审批）。 */
-  hostDynamicGrants: MemoriaScopeGrant[];
+  hostDynamicGrants: SessionDynamicGrant[];
   /** 根会话 id：子会话通过它把审批冒泡到根父会话。 */
   rootConversationId?: string;
   /** 当前接入通道，用于主机 allowed_channels 过滤。 */

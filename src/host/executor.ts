@@ -3,6 +3,7 @@ import ssh2, { type ConnectConfig } from "ssh2";
 const { Client } = ssh2;
 import {
   normalizeSecurityProfile,
+  profileToLegacyMode,
   type HostChannelKey,
   type HostCustomRule,
   type HostSecurityMode,
@@ -275,17 +276,6 @@ function parseJsonArray<T>(raw: unknown, fallback: T[]): T[] {
   }
 }
 
-function legacyModeForProfile(profile: HostSecurityProfile): HostSecurityMode {
-  switch (profile) {
-    case "observe_only":
-      return "read_only";
-    case "autonomous":
-      return "unrestricted";
-    default:
-      return "ask_confirmation";
-  }
-}
-
 export class HostManager {
   readonly db: AppDatabase;
   readonly approvalManager: HostApprovalManager;
@@ -352,7 +342,7 @@ export class HostManager {
       description: String(row.description || ""),
       tags,
       safe_mode: Boolean(row.safe_mode),
-      security_mode: (row.security_mode || legacyModeForProfile(securityProfile)) as HostSecurityMode,
+      security_mode: (row.security_mode || profileToLegacyMode(securityProfile)) as HostSecurityMode,
       security_profile: securityProfile,
       writable_paths: parseJsonArray<string>(row.writable_paths_json, ["/tmp"]),
       sensitive_paths: parseJsonArray<string>(row.sensitive_paths_json, []),
@@ -436,7 +426,7 @@ export class HostManager {
           : input.safe_mode
             ? "observe_only"
             : "autonomous");
-    const secMode: HostSecurityMode = input.security_mode ?? legacyModeForProfile(profile);
+    const secMode: HostSecurityMode = input.security_mode ?? profileToLegacyMode(profile);
 
     const created = this.db.createHost({
       name: input.name,
@@ -517,7 +507,7 @@ export class HostManager {
         ? patch.safe_mode
           ? "read_only"
           : "ask_confirmation"
-        : legacyModeForProfile(nextProfile));
+        : profileToLegacyMode(nextProfile));
 
     const now = new Date().toISOString();
     this.db.raw

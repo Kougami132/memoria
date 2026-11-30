@@ -61,12 +61,12 @@ export interface HostCustomRule {
 export type HostChannelKey = "web" | "qq_private" | "openai_api";
 
 /** 会话动态授权：基于动作签名的会话内同类操作免重复审批许可。 */
-export interface SessionDynamicGrant {
+export type SessionDynamicGrant = {
   id: string;
   hostId: string;
   signature: string;
   createdAt: number;
-}
+};
 
 /** 审批单状态。 */
 export type HostApprovalStatus = "pending" | "approved" | "rejected" | "timeout";
@@ -93,6 +93,10 @@ export interface HostApprovalRecord {
   created_at: number;
   expires_at: number;
   decided_at?: number | null;
+  /** @deprecated 兼容旧调用方：映射 conversation_id。 */
+  session_id?: string;
+  /** @deprecated 兼容旧调用方：保留字段，历史内存审批单曾携带随机令牌。 */
+  authorization_token?: string;
 }
 
 /** 主机审计裁决状态。 */
@@ -157,6 +161,37 @@ export function clampProfileToCeiling(
 ): HostSecurityProfile {
   if (!sessionProfile) return hostProfile;
   return PROFILE_RANK[sessionProfile] <= PROFILE_RANK[hostProfile] ? sessionProfile : hostProfile;
+}
+
+/**
+ * 把四档安全画像转换为历史三级兼容枚举。
+ * 仅供旧调用方 / 序列化兼容使用，安全判定请使用画像本身。
+ */
+export function profileToLegacyMode(profile: HostSecurityProfile): HostSecurityMode {
+  switch (profile) {
+    case "observe_only":
+      return "read_only";
+    case "autonomous":
+      return "unrestricted";
+    default:
+      return "ask_confirmation";
+  }
+}
+
+/**
+ * 把会话通道（`web` / `qq` / `openai` 或主机通道键）归一化为主机 `allowed_channels` 键。
+ */
+export function channelToHostKey(channel?: string | null): HostChannelKey {
+  switch (String(channel ?? "").trim()) {
+    case "qq":
+    case "qq_private":
+      return "qq_private";
+    case "openai":
+    case "openai_api":
+      return "openai_api";
+    default:
+      return "web";
+  }
 }
 
 export interface ConversationScope {

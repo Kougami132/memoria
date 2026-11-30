@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-durable";
 import {
   clampProfileToCeiling,
+  channelToHostKey,
   normalizeSecurityProfile,
   type ConversationScope,
   type HostAuditVerdict,
@@ -20,33 +21,8 @@ import type { AppDatabase } from "../db/database.ts";
 import { redactHostOutput, type HostManager } from "../host/executor.ts";
 import { CommandGuard, analyzeHostOperation } from "../host/guard.ts";
 import type { HybridRagPipeline } from "../rag/hybrid-retriever.ts";
-import { MemoriaScopeDoc } from "./documents.ts";
+import { MemoriaScopeDoc, type MemoriaScopeDocState } from "./documents.ts";
 import { executeWebSearch, fetchWebPage } from "./web-search.ts";
-
-/** 把会话通道（`web` / `qq` / `openai`）映射为主机 allowed_channels 键。 */
-export function mapChannelToHostKey(channel?: string | null): HostChannelKey {
-  switch (String(channel ?? "").trim()) {
-    case "qq":
-    case "qq_private":
-      return "qq_private";
-    case "openai":
-    case "openai_api":
-      return "openai_api";
-    default:
-      return "web";
-  }
-}
-
-function profileToLegacyMode(profile: HostSecurityProfile): "read_only" | "ask_confirmation" | "unrestricted" {
-  switch (profile) {
-    case "observe_only":
-      return "read_only";
-    case "autonomous":
-      return "unrestricted";
-    default:
-      return "ask_confirmation";
-  }
-}
 
 /** 归一化读取会话级画像：优先 hostSecurityProfiles，兼容旧 hostSecurityModes。 */
 function resolveSessionProfile(
@@ -296,6 +272,27 @@ export function createMemoriaExtensions(
   pipeline: HybridRagPipeline,
   hostManager: HostManager,
 ): MemoriaExtensionsBundle {
+  /**
+   * 解析根会话作用域：子会话通过 `rootConversationId` 把审批与主机配置冒泡到根父会话，
+   * 同时从根会话摘要兜底补全通道 / 主机集 / 画像 / 旧模式。
+   * `runGuardedHostOperation` 与 `controlled_hosts` 共用，避免重复实现。
+   */
+  const resolveHostScopeContext = (
+    scope: MemoriaScopeDocState | undefined,
+    conversationId: string,
+  ) => {
+    const ownSummary = db.getConversation(String(conversationId));
+    const rootId = scope?.rootConversationId ?? ownSummary?.id ?? String(conversationId);
+    const rootSummary = db.getConversation(rootId) ?? ownSummary;
+    const rootScope = rootSummary?.scope;
+    const channel: HostChannelKey =
+      scope?.channel ?? channelToHostKey(rootSummary?.channel ?? ownSummary?.channel ?? "web");
+    const hostIds = rootScope?.hostIds ?? scope?.hostIds ?? [];
+    const profiles = rootScope?.hostSecurityProfiles ?? scope?.hostSecurityProfiles ?? {};
+    const modes = rootScope?.hostSecurityModes ?? scope?.hostSecurityModes ?? {};
+    return { ownSummary, rootId, rootSummary, rootScope, channel, hostIds, profiles, modes };
+  };
+
   const base = defineExtension({
     name: "memoria-base",
     sections: [
@@ -447,15 +444,15 @@ export function createMemoriaExtensions(
   ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> => {
     const started = Date.now();
     const scope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
-    const ownSummary = db.getConversation(String(api.conversationId));
-    const rootId = scope?.rootConversationId ?? ownSummary?.id ?? String(api.conversationId);
-    const rootSummary = db.getConversation(rootId) ?? ownSummary;
-    const rootScope = rootSummary?.scope;
-    const effectiveChannel: HostChannelKey =
-      scope?.channel ?? mapChannelToHostKey(rootSummary?.channel ?? ownSummary?.channel ?? "web");
-    const hostIds = rootScope?.hostIds ?? scope?.hostIds ?? [];
-    const profiles = rootScope?.hostSecurityProfiles ?? scope?.hostSecurityProfiles ?? {};
-    const modes = rootScope?.hostSecurityModes ?? scope?.hostSecurityModes ?? {};
+    const {
+      rootId,
+      rootSummary,
+      rootScope,
+      channel: effectiveChannel,
+      hostIds,
+      profiles,
+      modes,
+    } = resolveHostScopeContext(scope, api.conversationId);
     const grants = (rootScope?.hostDynamicGrants ?? scope?.hostDynamicGrants ?? []) as SessionDynamicGrant[];
     const isChild = rootSummary ? Number(rootSummary.durableId) !== Number(api.conversationId) : false;
     const commandLabel =
@@ -674,15 +671,7 @@ export function createMemoriaExtensions(
     sections: [
       section("controlled_hosts", async (input, context) => {
         const scope = await input.read.snapshot(MemoriaScopeDoc, input.conversationId, context);
-        const ownSummary = db.getConversation(String(input.conversationId));
-        const rootId = scope?.rootConversationId ?? ownSummary?.id ?? String(input.conversationId);
-        const rootSummary = db.getConversation(rootId) ?? ownSummary;
-        const rootScope = rootSummary?.scope;
-        const channel: HostChannelKey =
-          scope?.channel ?? mapChannelToHostKey(rootSummary?.channel ?? ownSummary?.channel ?? "web");
-        const hostIds = rootScope?.hostIds ?? scope?.hostIds ?? [];
-        const profiles = rootScope?.hostSecurityProfiles ?? scope?.hostSecurityProfiles ?? {};
-        const modes = rootScope?.hostSecurityModes ?? scope?.hostSecurityModes ?? {};
+        const { channel, hostIds, profiles, modes } = resolveHostScopeContext(scope, String(input.conversationId));
         if (hostIds.length === 0) return undefined;
         const hosts = hostManager
           .listPublicHosts()
@@ -831,7 +820,7 @@ export function createMemoriaExtensions(
             parentScope?.rootConversationId ?? parentSummary?.id ?? String(api.conversationId);
           const channel: HostChannelKey =
             parentScope?.channel ??
-            mapChannelToHostKey(parentSummary?.channel ?? "web");
+            channelToHostKey(parentSummary?.channel ?? "web");
           const childScopeConfig: ConversationScope = {
             kbIds: [...(parentScope?.kbIds ?? [])],
             hostIds: [...(parentScope?.hostIds ?? [])],

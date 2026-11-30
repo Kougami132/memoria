@@ -444,10 +444,7 @@ describe("QQ 网关底层去群聊化", () => {
 
     await gateway.sendMessage({ contextType: "c2c", targetId: "user_openid_1", content: "hello" });
     expect(paths).toContain("api.sgroup.qq.com/v2/users/user_openid_1/messages");
-
-    await expect(
-      gateway.sendMessage({ contextType: "group", targetId: "group_openid_1", content: "hello" }),
-    ).rejects.toThrow();
+    // 群聊发送接口已彻底移除：`sendMessage` 仅接受 `"c2c"`，不再存在 `/v2/groups/...` 调用路径。
     expect(paths.some((p) => p.includes("/v2/groups/"))).toBe(false);
   });
 });

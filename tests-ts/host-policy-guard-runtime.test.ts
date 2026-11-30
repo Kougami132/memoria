@@ -235,9 +235,12 @@ describe("单机自定义规则与全局红线优先级", () => {
     expect(assess("systemctl restart nginx", "guarded", { rules }).verdict).toBe("deny");
   });
 
-  it("自定义 allow 可覆盖画像矩阵 deny", () => {
+  it("自定义 allow 不得击穿 observe_only 只读上限，但可在其他画像放行 operate", () => {
     const rules = [{ id: "r1", pattern: "systemctl restart *", action: "allow" as const }];
-    expect(assess("systemctl restart nginx", "observe_only", { rules }).verdict).toBe("allow");
+    // observe_only 是硬上限：单机 allow 不得放行 operate / mutate / sensitive_read。
+    expect(assess("systemctl restart nginx", "observe_only", { rules }).verdict).toBe("deny");
+    // 非只读画像下，allow 仍可把 operate 的 ask 提升为 allow。
+    expect(assess("systemctl restart nginx", "guarded", { rules }).verdict).toBe("allow");
   });
 
   it("全局 Forbidden 红线不可被单机 allow 覆盖", () => {

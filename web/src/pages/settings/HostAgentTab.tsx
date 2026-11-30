@@ -17,40 +17,29 @@ import {
   Gauge,
 } from 'lucide-react'
 import * as api from '@/api'
-import type { Settings, SettingsUpdate, HostSecurityProfile, OperationRiskTier, PolicyVerdict } from '@/api'
+import type { Settings, SettingsUpdate, HostSecurityProfile, OperationRiskTier } from '@/api'
 import { RECOMMENDED_HOST_DANGEROUS_PATTERNS, RECOMMENDED_HOST_SENSITIVE_PATHS } from './constants'
+import {
+  HOST_PROFILES,
+  POLICY_VERDICT_META as VERDICT_META,
+  PROFILE_META,
+  PROFILE_RISK_MATRIX,
+  RISK_TIER_LABEL,
+  RISK_TIER_ORDER,
+} from '@/lib/host-security'
 
 interface HostAgentTabProps {
   settings?: Settings
 }
 
-const PROFILE_ROWS: { key: HostSecurityProfile; label: string; note: string }[] = [
-  { key: 'observe_only', label: '只读观测', note: '仅只读可放行' },
-  { key: 'guarded', label: '标准受控 (推荐)', note: '写/变更需审批' },
-  { key: 'ops_trusted', label: '运维免批', note: '常规运维免批' },
-  { key: 'autonomous', label: '沙箱自治', note: '变更自动执行' },
-]
+const PROFILE_ROWS: { key: HostSecurityProfile; label: string; note: string }[] = HOST_PROFILES.map(
+  (key) => ({ key, label: PROFILE_META[key].label, note: PROFILE_META[key].note }),
+)
 
-const RISK_COLS: { key: OperationRiskTier; label: string }[] = [
-  { key: 'observe', label: '观测 observe' },
-  { key: 'sensitive_read', label: '敏感读取 sensitive_read' },
-  { key: 'operate', label: '运维 operate' },
-  { key: 'mutate', label: '变更 mutate' },
-  { key: 'forbidden', label: '高危 forbidden' },
-]
-
-const PROFILE_RISK_MATRIX: Record<HostSecurityProfile, Record<OperationRiskTier, PolicyVerdict>> = {
-  observe_only: { observe: 'allow', sensitive_read: 'deny', operate: 'deny', mutate: 'deny', forbidden: 'deny' },
-  guarded: { observe: 'allow', sensitive_read: 'ask', operate: 'ask', mutate: 'ask', forbidden: 'deny' },
-  ops_trusted: { observe: 'allow', sensitive_read: 'ask', operate: 'allow', mutate: 'ask', forbidden: 'deny' },
-  autonomous: { observe: 'allow', sensitive_read: 'ask', operate: 'allow', mutate: 'allow', forbidden: 'deny' },
-}
-
-const VERDICT_META: Record<PolicyVerdict, { label: string; className: string }> = {
-  allow: { label: '放行', className: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30' },
-  ask: { label: '审批', className: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30' },
-  deny: { label: '拒绝', className: 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30' },
-}
+const RISK_COLS: { key: OperationRiskTier; label: string }[] = RISK_TIER_ORDER.map((key) => ({
+  key,
+  label: `${RISK_TIER_LABEL[key]} ${key}`,
+}))
 
 function parseListSetting(raw?: string, fallback: string[] = []): string[] {
   if (!raw) return fallback

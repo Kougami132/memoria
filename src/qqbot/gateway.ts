@@ -272,18 +272,14 @@ export class QQGateway {
 
   /**
    * 通过官方 REST 接口发送一条消息（自动按 msg_seq 去重）。
-   * 产品已彻底下线 QQ 群聊：仅保留 C2C 私聊发送，群聊分支与 `/v2/groups/...` 接口已移除。
-   * 为兼容尚未完成收敛的调用方，`contextType` 仍接受 `"group"`，但会被明确拒绝。
+   * 产品已彻底下线 QQ 群聊：仅保留 C2C 私聊发送，群聊分支与 `/v2/groups/...` 接口均已移除。
    */
   async sendMessage(params: {
-    contextType: "c2c" | "group";
+    contextType: "c2c";
     targetId: string;
     content: string;
     replyTo?: string;
   }): Promise<void> {
-    if (params.contextType !== "c2c") {
-      throw new Error("QQ 群聊通道已下线，仅支持 C2C 私聊消息发送");
-    }
     const send = async (token: string) =>
       this.fetchImpl(`${API_BASE}/v2/users/${params.targetId}/messages`, {
         method: "POST",

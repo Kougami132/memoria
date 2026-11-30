@@ -32,36 +32,15 @@ import {
   type HostChannelKey,
   type Host,
 } from '../api'
+import {
+  CHANNEL_LABEL_LONG as HOST_CHANNEL_LABEL,
+  RISK_TIER_META as HOST_RISK_META,
+  VERDICT_META as HOST_VERDICT_META,
+} from '../lib/host-security'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 
 type TabKey = 'invocations' | 'qqbot' | 'system' | 'hosts'
-
-const HOST_RISK_META: Record<OperationRiskTier, { label: string; className: string }> = {
-  observe: { label: '观测', className: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/30' },
-  sensitive_read: { label: '敏感读取', className: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30' },
-  operate: { label: '运维操作', className: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30' },
-  mutate: { label: '变更操作', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30' },
-  forbidden: { label: '高危禁止', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
-}
-
-const HOST_VERDICT_META: Record<HostAuditVerdict, { label: string; className: string }> = {
-  auto_allowed: { label: '自动放行', className: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30' },
-  session_granted: { label: '会话授权放行', className: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30' },
-  approved: { label: '人工批准', className: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30' },
-  rejected: { label: '人工拒绝', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
-  timeout: { label: '审批超时', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30' },
-  blocked_policy: { label: '策略阻断', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
-  blocked_forbidden: { label: '红线熔断', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
-  blocked_interactive: { label: '交互命令阻断', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30' },
-  blocked_channel: { label: '通道阻断', className: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/30' },
-}
-
-const HOST_CHANNEL_LABEL: Record<HostChannelKey, string> = {
-  web: 'Web 控制台',
-  qq_private: 'QQ 私聊',
-  openai_api: '外部 /v1',
-}
 
 export default function Logs() {
   const [activeTab, setActiveTab] = useState<TabKey>('invocations')

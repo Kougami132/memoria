@@ -19,7 +19,9 @@ import {
 } from "@earendil-works/pi-durable";
 import {
   clampProfileToCeiling,
+  channelToHostKey,
   normalizeSecurityProfile,
+  profileToLegacyMode,
   PROFILE_RANK,
   type ConversationScope,
   type ConversationSummary,
@@ -195,30 +197,6 @@ export class MemoriaAgentRuntime {
     );
   }
 
-  private channelKeyFor(channel?: "web" | "openai" | "qq"): "web" | "qq_private" | "openai_api" {
-    switch (channel) {
-      case "qq":
-        return "qq_private";
-      case "openai":
-        return "openai_api";
-      default:
-        return "web";
-    }
-  }
-
-  private profileToLegacy(
-    profile: HostSecurityProfile,
-  ): "read_only" | "ask_confirmation" | "unrestricted" {
-    switch (profile) {
-      case "observe_only":
-        return "read_only";
-      case "autonomous":
-        return "unrestricted";
-      default:
-        return "ask_confirmation";
-    }
-  }
-
   private hostCeiling(hostId: string): HostSecurityProfile {
     const host = this.db.getHost(hostId);
     return normalizeSecurityProfile(host?.security_profile);
@@ -262,7 +240,7 @@ export class MemoriaAgentRuntime {
       ...mergedModes,
     };
     for (const [hostId, profile] of Object.entries(clamped)) {
-      legacyModes[hostId] = this.profileToLegacy(profile);
+      legacyModes[hostId] = profileToLegacyMode(profile);
     }
 
     const prevMap = this.collectProfiles(
@@ -332,7 +310,7 @@ export class MemoriaAgentRuntime {
           doc.hostSecurityProfiles = { ...scope.hostSecurityProfiles };
           doc.hostDynamicGrants = [...(scope.hostDynamicGrants ?? [])];
           doc.rootConversationId = params?.id || String(convId);
-          doc.channel = this.channelKeyFor(channel);
+          doc.channel = channelToHostKey(channel);
           doc.webSearch = scope.webSearch;
           doc.subagentEnabled = scope.subagentEnabled;
         },
@@ -406,7 +384,7 @@ export class MemoriaAgentRuntime {
       doc.hostSecurityProfiles = { ...nextScope.hostSecurityProfiles };
       doc.hostDynamicGrants = [...(nextScope.hostDynamicGrants ?? [])];
       doc.rootConversationId = doc.rootConversationId ?? existing.id;
-      doc.channel = doc.channel ?? this.channelKeyFor(existing.channel);
+      doc.channel = doc.channel ?? channelToHostKey(existing.channel);
       doc.webSearch = nextScope.webSearch;
       doc.subagentEnabled = nextScope.subagentEnabled;
       await configure(tx, conv.id, {
@@ -444,6 +422,17 @@ export class MemoriaAgentRuntime {
       context,
       { channel: params.channel },
     );
+
+    // 显式指定通道的提交（如 `/v1/chat/completions` 强制 openai）必须把会话文档的执行通道
+    // 同步为本轮通道。否则复用既有 `web` 会话 id 时，安全评估仍读取创建时的 "web"，
+    // 遇 `ask` 会在 /v1 无交互通道错误挂起 300s，或越权访问仅限 Web 的主机。
+    if (params.channel) {
+      const desiredChannel = channelToHostKey(params.channel);
+      await conversation.commit(async (tx) => {
+        const doc = await tx.doc(MemoriaScopeDoc, conversation.id);
+        if (doc.channel !== desiredChannel) doc.channel = desiredChannel;
+      }, context);
+    }
 
     // 会话不固持模型：未显式指定时每次提交都重新解析当前全局默认，
     // 否则在系统设置里改了默认模型，老会话重发仍会走旧模型。

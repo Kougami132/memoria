@@ -42,6 +42,14 @@ import type {
   HostCustomRule,
   PolicyVerdict,
 } from '@/api'
+import {
+  CHANNEL_LABEL,
+  CHANNEL_OPTIONS,
+  HOST_PROFILES,
+  PROFILE_BADGE_CLASS,
+  PROFILE_LABEL,
+  PROFILE_META,
+} from '@/lib/host-security'
 
 interface ProfileOption {
   key: HostSecurityProfile
@@ -53,71 +61,22 @@ interface ProfileOption {
   iconClass: string
 }
 
-const SECURITY_PROFILES: ProfileOption[] = [
-  {
-    key: 'observe_only',
-    label: '只读观测',
-    tagline: 'observe_only',
-    desc: '仅放行只读观测指令；敏感读取、写与变更操作一律直接拦截。',
-    icon: ShieldCheck,
-    activeClass: 'border-emerald-500 bg-emerald-50/60 dark:bg-emerald-950/20',
-    iconClass: 'text-emerald-600 dark:text-emerald-400',
-  },
-  {
-    key: 'guarded',
-    label: '标准受控',
-    tagline: 'guarded · 推荐',
-    desc: '只读自动放行；敏感读取、运维与变更操作需人工审批后执行。',
-    icon: Activity,
-    activeClass: 'border-blue-500 bg-blue-50/60 dark:bg-blue-950/20',
-    iconClass: 'text-blue-600 dark:text-blue-400',
-  },
-  {
-    key: 'ops_trusted',
-    label: '运维免批',
-    tagline: 'ops_trusted',
-    desc: '只读与常规运维（重启服务等）自动放行；高危变更仍需审批。',
-    icon: SlidersHorizontal,
-    activeClass: 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-950/20',
-    iconClass: 'text-indigo-600 dark:text-indigo-400',
-  },
-  {
-    key: 'autonomous',
-    label: '沙箱自治',
-    tagline: 'autonomous',
-    desc: '常规运维与变更自动执行；仅保留敏感读取审批与全局硬拦截红线。',
-    icon: ShieldAlert,
-    activeClass: 'border-amber-500 bg-amber-50/60 dark:bg-amber-950/20',
-    iconClass: 'text-amber-600 dark:text-amber-400',
-  },
-]
-
-export const PROFILE_LABEL: Record<HostSecurityProfile, string> = {
-  observe_only: '只读观测',
-  guarded: '标准受控',
-  ops_trusted: '运维免批',
-  autonomous: '沙箱自治',
+const PROFILE_ICONS: Record<HostSecurityProfile, React.ComponentType<{ className?: string }>> = {
+  observe_only: ShieldCheck,
+  guarded: Activity,
+  ops_trusted: SlidersHorizontal,
+  autonomous: ShieldAlert,
 }
 
-export const PROFILE_BADGE_CLASS: Record<HostSecurityProfile, string> = {
-  observe_only:
-    'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
-  guarded: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30',
-  ops_trusted: 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
-  autonomous: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
-}
-
-const CHANNEL_OPTIONS: { key: HostChannelKey; label: string; desc: string }[] = [
-  { key: 'web', label: 'Web 控制台', desc: '允许在 Web 对话中调用该主机' },
-  { key: 'qq_private', label: 'QQ 私聊', desc: '允许通过 QQ 私聊通道调用' },
-  { key: 'openai_api', label: '外部 /v1 API', desc: '允许第三方客户端经 /v1 接口调用' },
-]
-
-export const CHANNEL_LABEL: Record<HostChannelKey, string> = {
-  web: 'Web',
-  qq_private: 'QQ 私聊',
-  openai_api: '外部 /v1',
-}
+const SECURITY_PROFILES: ProfileOption[] = HOST_PROFILES.map((key) => ({
+  key,
+  label: PROFILE_META[key].label,
+  tagline: PROFILE_META[key].tagline,
+  desc: PROFILE_META[key].desc,
+  icon: PROFILE_ICONS[key],
+  activeClass: PROFILE_META[key].activeClass,
+  iconClass: PROFILE_META[key].iconClass,
+}))
 
 function normalizeProfile(initial?: HostType): HostSecurityProfile {
   if (initial?.security_profile) return initial.security_profile

@@ -46,6 +46,12 @@ import type {
   HostApprovalDecision,
 } from '@/api'
 import { ScopeSelectorPopover } from '@/components/ScopeSelectorPopover'
+import {
+  HOST_PROFILES as HOST_PROFILE_ORDER,
+  PROFILE_BADGE_CLASS as HOST_PROFILE_BADGE,
+  PROFILE_LABEL as HOST_PROFILE_LABEL,
+  RISK_TIER_META,
+} from '@/lib/host-security'
 
 const mdComponents: Components = {
   p: ({ children }) => <p className="mb-3 leading-7 last:mb-0">{children}</p>,
@@ -158,6 +164,17 @@ function formatDuration(ms?: number | null): string | null {
   return s < 0.1 ? `${s.toFixed(2)}s` : `${s.toFixed(1)}s`
 }
 
+/** 统一构造并提交审批决策请求，消除流式审批与历史审批回调中的三态分支重复。 */
+function submitHostApprovalDecision(
+  approvalId: string,
+  decision: HostApprovalDecision,
+  reason?: string,
+) {
+  if (decision === 'approve_once') return api.respondHostApproval(approvalId, true)
+  if (decision === 'approve_session') return api.respondHostApproval(approvalId, { decision: 'approve_session' })
+  return api.respondHostApproval(approvalId, { decision: 'reject', reason })
+}
+
 interface HostApprovalPrompt {
   approval_id: string
   tool_call_id?: string
@@ -167,30 +184,6 @@ interface HostApprovalPrompt {
   risk_tier?: OperationRiskTier
   action_signature?: string | null
   crosses_writable_boundary?: boolean
-}
-
-const HOST_PROFILE_LABEL: Record<HostSecurityProfile, string> = {
-  observe_only: '只读观测',
-  guarded: '标准受控',
-  ops_trusted: '运维免批',
-  autonomous: '沙箱自治',
-}
-
-const HOST_PROFILE_ORDER: HostSecurityProfile[] = ['observe_only', 'guarded', 'ops_trusted', 'autonomous']
-
-const HOST_PROFILE_BADGE: Record<HostSecurityProfile, string> = {
-  observe_only: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
-  guarded: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30',
-  ops_trusted: 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
-  autonomous: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30',
-}
-
-const RISK_TIER_META: Record<OperationRiskTier, { label: string; className: string }> = {
-  observe: { label: '观测', className: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/30' },
-  sensitive_read: { label: '敏感读取', className: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30' },
-  operate: { label: '运维操作', className: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30' },
-  mutate: { label: '变更操作', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30' },
-  forbidden: { label: '高危禁止', className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30' },
 }
 
 interface StreamingAssistantState {
@@ -919,13 +912,7 @@ export function AgenticChat() {
     )
     try {
       // approve_once 保持布尔向后兼容；approve_session / reject 走三态载荷。
-      if (decision === 'approve_once') {
-        await api.respondHostApproval(approvalId, true)
-      } else if (decision === 'approve_session') {
-        await api.respondHostApproval(approvalId, { decision: 'approve_session' })
-      } else {
-        await api.respondHostApproval(approvalId, { decision: 'reject', reason })
-      }
+      await submitHostApprovalDecision(approvalId, decision, reason)
     } catch (err) {
       console.error('Failed to respond to approval:', err)
     }
@@ -950,13 +937,7 @@ export function AgenticChat() {
    )
    setMessages((prev) => sanitizePolledMessages(prev))
    try {
-     if (decision === 'approve_once') {
-       await api.respondHostApproval(approvalId, true)
-     } else if (decision === 'approve_session') {
-       await api.respondHostApproval(approvalId, { decision: 'approve_session' })
-     } else {
-       await api.respondHostApproval(approvalId, { decision: 'reject', reason })
-     }
+     await submitHostApprovalDecision(approvalId, decision, reason)
       if (activeSessionId) {
         const checkAfterDecision = async () => {
           // 用户可能已经切走，不要把旧会话的消息灌进新会话。
