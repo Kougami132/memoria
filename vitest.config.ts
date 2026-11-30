@@ -25,5 +25,10 @@ export default defineConfig({
   test: {
     // 统一的重定向配置：测试运行期不写真实 data/memoria.log。
     setupFiles: ["tests-ts/setup.ts"],
+    // 本仓库运行在共享网络盘上，单个 jsdom 环境的初始化成本很高；默认按 CPU 核数（16）
+    // 全量并发时，多个重度 JSDOM 套件会互相饿死，导致个别用例偶发超出 15s 超时。
+    // 限制并发即可稳定全绿（实测 3 workers 下 28 个测试文件 / 175 个用例全部通过）。
+    maxWorkers: 3,
+    minWorkers: 1,
   },
 });
