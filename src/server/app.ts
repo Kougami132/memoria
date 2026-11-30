@@ -6,7 +6,10 @@ import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import type {
   ConversationScope,
+  HostAuditLogItem,
+  HostChannelKey,
   HostSecurityMode,
+  HostSecurityProfile,
   ModelProviderConfig,
   ThinkingLevel,
 } from "../../shared/types.ts";
@@ -173,6 +176,13 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     }
     if (Array.isArray(body.host_dangerous_patterns)) {
       db.setSetting("host_dangerous_patterns", JSON.stringify(body.host_dangerous_patterns));
+    } else if (typeof body.host_dangerous_patterns === "string") {
+      db.setSetting("host_dangerous_patterns", body.host_dangerous_patterns);
+    }
+    if (Array.isArray(body.host_sensitive_paths)) {
+      db.setSetting("host_sensitive_paths", JSON.stringify(body.host_sensitive_paths));
+    } else if (typeof body.host_sensitive_paths === "string") {
+      db.setSetting("host_sensitive_paths", body.host_sensitive_paths);
     }
     if (body.enable_web_search !== undefined) {
       db.setSetting("enable_web_search", String(Boolean(body.enable_web_search)));
@@ -592,6 +602,45 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
 
     return streamSSE(c, async (stream) => {
       const { summary, stream: eventStream } = watched;
+      const snap = eventStream.snapshot;
+      const snapshotToolCallIds = new Set<string>(
+        Array.isArray(snap?.tools) ? snap.tools.map((t: any) => String(t?.callId ?? "")) : [],
+      );
+
+      // 兼容 web/src/api.ts 的 `tool_execution_update` 事件结构：
+      // details.approval_id + toolCallId 会驱动前端弹出审批卡片。
+      const writeApprovalEvent = async (record: {
+        id: string;
+        tool_call_id: string;
+        tool_name: string;
+        host_id: string;
+        host_name: string;
+        command: string;
+        risk_tier: string;
+        action_signature?: string | null;
+        crosses_writable_boundary: boolean;
+      }) => {
+        await stream.writeSSE({
+          event: "tool_execution_update",
+          data: JSON.stringify({
+            type: "tool_execution_update",
+            toolCallId: record.tool_call_id,
+            toolName: record.tool_name,
+            details: {
+              approval_id: record.id,
+              tool_call_id: record.tool_call_id,
+              host_id: record.host_id,
+              host_name: record.host_name,
+              command: record.command,
+              risk_tier: record.risk_tier,
+              action_signature: record.action_signature ?? null,
+              crosses_writable_boundary: record.crosses_writable_boundary,
+              status: "pending_approval",
+            },
+          }),
+        });
+      };
+
       // 1. Immediately send initial snapshot + conversation metadata
       await stream.writeSSE({
         event: "snapshot",
@@ -602,8 +651,20 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         }),
       });
 
-      const snap = eventStream.snapshot;
-      if (!snap.run && !snap.generation && (!snap.tools || snap.tools.length === 0)) {
+      // 2. 初始快照阶段合并已在途的 pending 审批（含子会话冒泡到本根会话的审批）。
+      const pending = hostManager.approvalManager.listPendingApprovals(summary.id);
+      for (const record of pending) {
+        // 主会话自身的审批已随 snapshot.tools 下发，避免重复弹卡。
+        if (snapshotToolCallIds.has(record.tool_call_id)) continue;
+        await writeApprovalEvent(record);
+      }
+
+      if (
+        !snap.run &&
+        !snap.generation &&
+        (!snap.tools || snap.tools.length === 0) &&
+        pending.length === 0
+      ) {
         await eventStream.stop();
         return;
       }
@@ -615,6 +676,15 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         void eventStream.stop();
       };
       stream.onAbort(closeStream);
+
+      // 3. 订阅审批创建事件：把归属本根会话的 Subagent 冒泡审批实时推给前端。
+      const unsubscribe = hostManager.approvalManager.onApprovalCreated((record) => {
+        if (closed) return;
+        if (record.conversation_id !== summary.id) return;
+        // 主会话自身审批会由 pi-durable 事件流下发，这里只补子会话冒泡的审批。
+        if (!record.child_conversation_id) return;
+        void writeApprovalEvent(record).catch(() => {});
+      });
 
       eventStream.start(async (events) => {
         if (closed) return;
@@ -636,6 +706,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
           await stream.sleep(200);
         }
       } finally {
+        unsubscribe();
         closeStream();
       }
     });
@@ -707,6 +778,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     const conv = await runtime.harness.conversation(existing.durableId as any, BACKGROUND_CONTEXT);
     if (!conv) return c.json({ detail: "Conversation not found" }, 404);
     await conv.reset(body.handoff, BACKGROUND_CONTEXT);
+    await runtime.clearConversationDynamicGrants(id, BACKGROUND_CONTEXT);
     return c.json({ ok: true });
   });
 
@@ -954,6 +1026,12 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         tags: body.tags,
         safe_mode: body.safe_mode,
         security_mode: body.security_mode as HostSecurityMode | undefined,
+        security_profile: body.security_profile as HostSecurityProfile | undefined,
+        writable_paths: body.writable_paths,
+        sensitive_paths: body.sensitive_paths,
+        custom_rules: body.custom_rules,
+        allowed_channels: body.allowed_channels as HostChannelKey[] | undefined,
+        timeout_seconds: body.timeout_seconds,
       });
       return c.json(host, 201);
     } catch (err: any) {
@@ -984,6 +1062,12 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         tags: body.tags,
         safe_mode: body.safe_mode,
         security_mode: body.security_mode as HostSecurityMode | undefined,
+        security_profile: body.security_profile as HostSecurityProfile | undefined,
+        writable_paths: body.writable_paths,
+        sensitive_paths: body.sensitive_paths,
+        custom_rules: body.custom_rules,
+        allowed_channels: body.allowed_channels as HostChannelKey[] | undefined,
+        timeout_seconds: body.timeout_seconds,
         status: body.status,
         os_info: body.os_info,
       });
@@ -1012,14 +1096,27 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
   app.post("/api/hosts/approvals/:id/respond", async (c) => {
     const approvalId = c.req.param("id");
     const body = await c.req.json().catch(() => ({}));
-    const approved = Boolean(body.approved);
-    const updated = hostManager.approvalManager.respond(approvalId, approved);
+    // 三态决策：完全向后兼容旧版 { approved: boolean }。
+    let decision: "approve_once" | "approve_session" | "reject";
+    if (body?.decision === "approve_session" || body?.decision === "reject" || body?.decision === "approve_once") {
+      decision = body.decision;
+    } else if (body?.approved === false) {
+      decision = "reject";
+    } else {
+      decision = "approve_once";
+    }
+    const updated = await runtime.respondHostApproval(approvalId, {
+      decision,
+      approved: typeof body?.approved === "boolean" ? body.approved : undefined,
+      reason: typeof body?.reason === "string" ? body.reason : undefined,
+    });
     if (!updated) {
       return c.json({ detail: "Approval not found" }, 404);
     }
     return c.json({
       id: updated.id,
       status: updated.status,
+      decision_scope: updated.decision_scope ?? null,
       command: updated.command,
       host_id: updated.host_id,
     });
@@ -1122,6 +1219,31 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     });
   });
 
+  // 主机操作审计日志（host_audit_logs）
+  app.get("/api/logs/hosts", (c) => {
+    const limit = Math.min(1000, Math.max(1, Number(c.req.query("limit") || 100)));
+    const offset = Math.max(0, Number(c.req.query("offset") || 0));
+    const hostId = c.req.query("host_id") || undefined;
+    const channel = (c.req.query("channel") || undefined) as HostChannelKey | undefined;
+    const riskTier = (c.req.query("risk_tier") || undefined) as
+      | "observe"
+      | "sensitive_read"
+      | "operate"
+      | "mutate"
+      | "forbidden"
+      | undefined;
+    const verdict = (c.req.query("verdict") || undefined) as HostAuditLogItem["verdict"] | undefined;
+    const search = c.req.query("search") || undefined;
+    const result = db.listHostAuditLogs({ hostId, channel, riskTier, verdict, search, limit, offset });
+    return c.json({ items: result.items, total: result.total, stats: result.stats, limit, offset });
+  });
+
+  app.delete("/api/logs/hosts", (c) => {
+    const hostId = c.req.query("host_id") || undefined;
+    db.clearHostAuditLogs(hostId);
+    return c.body(null, 204);
+  });
+
   // ------------------------------------------------------------------
   // OpenAI Compatible API (/v1/models & /v1/chat/completions)
   // ------------------------------------------------------------------
@@ -1202,11 +1324,16 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
 
     const sessionId = body.conversation_id || body.session_id || undefined;
     const isExisting = sessionId ? Boolean(db.getConversation(sessionId)) : false;
+    // /v1 无交互通道：新会话默认只挂载显式开放 openai_api 的主机（默认空列表）。
+    const openaiHostIds = hostManager
+      .listPublicHosts()
+      .filter((h) => h.allowed_channels.includes("openai_api"))
+      .map((h) => h.id);
     const defaultScope = isExisting
       ? undefined
       : {
           kbIds: db.listKBs().map((k) => k.id),
-          hostIds: hostManager.listPublicHosts().map((h) => h.id),
+          hostIds: openaiHostIds,
         };
 
     try {
@@ -1216,6 +1343,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         modelProvider,
         modelId,
         scope: defaultScope,
+        channel: "openai",
       });
 
       await submission.wait(BACKGROUND_CONTEXT);

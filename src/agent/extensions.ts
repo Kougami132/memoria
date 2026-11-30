@@ -7,13 +7,66 @@ import {
   section,
   type Extension,
 } from "@earendil-works/pi-durable";
-import type { ConversationScope } from "../../shared/types.ts";
+import {
+  clampProfileToCeiling,
+  normalizeSecurityProfile,
+  type ConversationScope,
+  type HostAuditVerdict,
+  type HostChannelKey,
+  type HostSecurityProfile,
+  type SessionDynamicGrant,
+} from "../../shared/types.ts";
 import type { AppDatabase } from "../db/database.ts";
-import type { HostManager } from "../host/executor.ts";
-import { CommandApprovalRequired, CommandSafetyViolation } from "../host/guard.ts";
+import { redactHostOutput, type HostManager } from "../host/executor.ts";
+import { CommandGuard, analyzeHostOperation } from "../host/guard.ts";
 import type { HybridRagPipeline } from "../rag/hybrid-retriever.ts";
 import { MemoriaScopeDoc } from "./documents.ts";
 import { executeWebSearch, fetchWebPage } from "./web-search.ts";
+
+/** 把会话通道（`web` / `qq` / `openai`）映射为主机 allowed_channels 键。 */
+export function mapChannelToHostKey(channel?: string | null): HostChannelKey {
+  switch (String(channel ?? "").trim()) {
+    case "qq":
+    case "qq_private":
+      return "qq_private";
+    case "openai":
+    case "openai_api":
+      return "openai_api";
+    default:
+      return "web";
+  }
+}
+
+function profileToLegacyMode(profile: HostSecurityProfile): "read_only" | "ask_confirmation" | "unrestricted" {
+  switch (profile) {
+    case "observe_only":
+      return "read_only";
+    case "autonomous":
+      return "unrestricted";
+    default:
+      return "ask_confirmation";
+  }
+}
+
+/** 归一化读取会话级画像：优先 hostSecurityProfiles，兼容旧 hostSecurityModes。 */
+function resolveSessionProfile(
+  hostId: string,
+  profiles: Record<string, HostSecurityProfile> | undefined,
+  modes: Record<string, string> | undefined,
+): HostSecurityProfile | null {
+  const direct = profiles?.[hostId];
+  if (direct) return normalizeSecurityProfile(direct);
+  const legacy = modes?.[hostId];
+  if (legacy) return normalizeSecurityProfile(legacy);
+  return null;
+}
+
+const AUDIT_PREVIEW_CHARS = 500;
+
+function previewOutput(text: string | null | undefined): string {
+  const redacted = redactHostOutput(text ?? "");
+  return redacted.length > AUDIT_PREVIEW_CHARS ? `${redacted.slice(0, AUDIT_PREVIEW_CHARS)}…` : redacted;
+}
 
 export interface MemoriaExtensionsBundle {
   base: Extension;
@@ -379,168 +432,307 @@ export function createMemoriaExtensions(
     ],
   });
 
+  /**
+   * host_exec 与 host_read_log 的统一受控执行入口：
+   * 1) 解析根会话最新作用域（子会话实时感知运行中途授予的动态授权）；
+   * 2) 通道校验（`allowed_channels`），未开放即 `blocked_channel`；
+   * 3) 统一安全评估，`ask` 走审批（`openai_api` 无交互 0ms Fail-Closed）；
+   * 4) 所有出口分支落盘 `host_audit_logs`（含脱敏截断输出预览）。
+   */
+  const runGuardedHostOperation = async (
+    kind: "host_exec" | "host_read_log",
+    args: { host_id: string; command?: string; path?: string; lines?: number },
+    api: any,
+    context: any,
+  ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> => {
+    const started = Date.now();
+    const scope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
+    const ownSummary = db.getConversation(String(api.conversationId));
+    const rootId = scope?.rootConversationId ?? ownSummary?.id ?? String(api.conversationId);
+    const rootSummary = db.getConversation(rootId) ?? ownSummary;
+    const rootScope = rootSummary?.scope;
+    const effectiveChannel: HostChannelKey =
+      scope?.channel ?? mapChannelToHostKey(rootSummary?.channel ?? ownSummary?.channel ?? "web");
+    const hostIds = rootScope?.hostIds ?? scope?.hostIds ?? [];
+    const profiles = rootScope?.hostSecurityProfiles ?? scope?.hostSecurityProfiles ?? {};
+    const modes = rootScope?.hostSecurityModes ?? scope?.hostSecurityModes ?? {};
+    const grants = (rootScope?.hostDynamicGrants ?? scope?.hostDynamicGrants ?? []) as SessionDynamicGrant[];
+    const isChild = rootSummary ? Number(rootSummary.durableId) !== Number(api.conversationId) : false;
+    const commandLabel =
+      kind === "host_read_log"
+        ? `tail -n ${Math.min(500, Math.max(1, args.lines ?? 100))} ${args.path ?? ""}`.trim()
+        : (args.command ?? "");
+
+    const targetHost = hostManager.getDecryptedHost(args.host_id);
+    if (!targetHost) {
+      db.logHostAudit({
+        sessionId: rootId,
+        channel: effectiveChannel,
+        hostId: args.host_id,
+        hostName: args.host_id,
+        toolName: kind,
+        command: commandLabel,
+        riskTier: "observe",
+        effectiveProfile: "guarded",
+        verdict: "blocked_policy",
+        durationMs: Date.now() - started,
+      });
+      return {
+        content: [{ type: "text", text: `主机 ${args.host_id} 不存在。` }],
+        isError: true,
+      };
+    }
+
+    const assessment = analyzeHostOperation({
+      toolName: kind,
+      command: args.command,
+      path: args.path,
+      host: {
+        id: targetHost.id,
+        securityProfile: targetHost.security_profile,
+        defaultCwd: targetHost.default_cwd || "/",
+        writablePaths: targetHost.writable_paths ?? ["/tmp"],
+        sensitivePaths: targetHost.sensitive_paths ?? [],
+        customRules: targetHost.custom_rules ?? [],
+      },
+      sessionProfile: resolveSessionProfile(targetHost.id, profiles, modes),
+      dynamicGrants: grants.filter((g) => g.hostId === targetHost.id),
+      globalDangerousPatterns: hostManager.getDangerousPatterns(),
+      globalSensitivePaths: hostManager.getSensitivePaths(),
+    });
+
+    const auditBase = {
+      sessionId: rootId,
+      channel: effectiveChannel,
+      hostId: targetHost.id,
+      hostName: targetHost.name,
+      toolName: kind,
+      command: commandLabel,
+      riskTier: assessment.riskTier,
+      effectiveProfile: assessment.effectiveProfile,
+    };
+    const deny = (verdict: HostAuditVerdict, text: string) => {
+      db.logHostAudit({ ...auditBase, verdict, durationMs: Date.now() - started });
+      return { content: [{ type: "text" as const, text }], isError: true };
+    };
+
+    if (!targetHost.allowed_channels.includes(effectiveChannel)) {
+      return deny(
+        "blocked_channel",
+        `主机 ${targetHost.name} 未向当前通道（${effectiveChannel}）开放，主机操作已被拒绝。`,
+      );
+    }
+    if (!hostIds.includes(args.host_id)) {
+      return deny("blocked_policy", `主机 ${args.host_id} 未在当前会话启用。`);
+    }
+    if (assessment.verdict === "deny") {
+      if (assessment.reason === "blocked_forbidden") {
+        return deny(
+          "blocked_forbidden",
+          `Command execution blocked: potentially dangerous pattern detected in '${commandLabel}'`,
+        );
+      }
+      if (assessment.reason === "blocked_interactive") {
+        return deny(
+          "blocked_interactive",
+          `Command '${commandLabel}' blocked: ${assessment.interactive?.guidance ?? "交互式命令在非交互 SSH 会话中会挂死"}`,
+        );
+      }
+      return deny(
+        "blocked_policy",
+        `Command execution blocked by host security profile '${assessment.effectiveProfile}': '${commandLabel}' classified as risk '${assessment.riskTier}'${assessment.crossesWritableBoundary ? " (crosses writable boundary)" : ""}`,
+      );
+    }
+
+    let auditVerdict: HostAuditVerdict;
+    let approvalId: string | null = null;
+    let rejectReason: string | null = null;
+
+    if (assessment.verdict === "ask") {
+      // /v1 等无交互通道：绝不允许挂起等待审批，0ms 立即 Fail-Closed。
+      if (effectiveChannel === "openai_api") {
+        return deny(
+          "blocked_channel",
+          `当前 /v1 无交互通道不支持人工审批，命令 '${commandLabel}' 已被策略拒绝（风险等级 ${assessment.riskTier}）。请仅使用当前安全画像允许的只读或可自动执行指令完成回答。`,
+        );
+      }
+      const toolCallId = api.callId ? String(api.callId) : undefined;
+      const approval = hostManager.approvalManager.createApproval({
+        conversationId: rootId,
+        childConversationId: isChild ? String(api.conversationId) : null,
+        toolCallId,
+        hostId: targetHost.id,
+        hostName: targetHost.name,
+        toolName: kind,
+        command: commandLabel,
+        riskTier: assessment.riskTier,
+        actionSignature: assessment.actionSignature,
+        crossesWritableBoundary: assessment.crossesWritableBoundary,
+      });
+      approvalId = approval.id;
+      const pendingDetails = {
+        approval_id: approval.id,
+        tool_call_id: approval.tool_call_id,
+        host_id: targetHost.id,
+        host_name: targetHost.name,
+        command: commandLabel,
+        status: "pending_approval",
+        risk_tier: assessment.riskTier,
+        action_signature: assessment.actionSignature,
+        crosses_writable_boundary: assessment.crossesWritableBoundary,
+      };
+      await api.details(pendingDetails, context);
+      const decision = await hostManager.approvalManager.waitForDecision(approval.id, context.abortSignal);
+      if (decision !== "approved") {
+        const record = hostManager.approvalManager.getApproval(approval.id);
+        rejectReason = record?.reject_reason ?? null;
+        db.logHostAudit({
+          ...auditBase,
+          verdict: decision === "timeout" ? "timeout" : "rejected",
+          approvalId,
+          rejectReason,
+          durationMs: Date.now() - started,
+        });
+        await api.details(
+          {
+            host_id: targetHost.id,
+            host_name: targetHost.name,
+            command: commandLabel,
+            status: decision,
+          },
+          context,
+        );
+        const text =
+          decision === "timeout"
+            ? `命令 '${commandLabel}' 未获批准（审批超时）。`
+            : `命令未获批准（用户拒绝执行${rejectReason ? `，指导意见：${rejectReason}` : ""}）。`;
+        return { content: [{ type: "text" as const, text }], isError: true };
+      }
+      auditVerdict = "approved";
+      // 审批通过后立即把 details 切到 running（清掉 approval_id），避免轮询 /messages 仍看到待审批卡片。
+      await api.details(
+        {
+          host_id: targetHost.id,
+          host_name: targetHost.name,
+          command: commandLabel,
+          status: "running",
+        },
+        context,
+      );
+    } else {
+      auditVerdict = assessment.reason === "session_granted" ? "session_granted" : "auto_allowed";
+    }
+
+    try {
+      const execCommand =
+        kind === "host_read_log"
+          ? `tail -n ${Math.min(500, Math.max(1, args.lines ?? 100))} "${String(args.path ?? "").replace(/(["\\$`])/g, "\\$1")}"`
+          : (args.command ?? "");
+      const res = await hostManager.runOnHost(targetHost.id, execCommand);
+      db.logHostAudit({
+        ...auditBase,
+        verdict: auditVerdict,
+        approvalId,
+        exitCode: res.exitCode,
+        durationMs: Date.now() - started,
+        outputPreview: previewOutput(res.output),
+      });
+      await api.details(
+        {
+          host_id: targetHost.id,
+          host_name: targetHost.name,
+          command: commandLabel,
+          exit_code: res.exitCode,
+          status: "completed",
+        },
+        context,
+      );
+      const truncated = new CommandGuard().truncateOutput(res.output);
+      return {
+        content: [{ type: "text" as const, text: truncated || "(命令执行成功，无标准输出)" }],
+        isError: res.exitCode !== 0,
+      };
+    } catch (err: any) {
+      const message = err?.message || String(err);
+      db.logHostAudit({
+        ...auditBase,
+        verdict: auditVerdict,
+        approvalId,
+        exitCode: 255,
+        durationMs: Date.now() - started,
+        outputPreview: previewOutput(message),
+      });
+      return {
+        content: [{ type: "text" as const, text: `主机命令执行异常: ${message}` }],
+        isError: true,
+      };
+    }
+  };
+
   const host = defineExtension({
     name: "host",
     sections: [
       section("controlled_hosts", async (input, context) => {
         const scope = await input.read.snapshot(MemoriaScopeDoc, input.conversationId, context);
-        const hostIds = scope?.hostIds ?? [];
+        const ownSummary = db.getConversation(String(input.conversationId));
+        const rootId = scope?.rootConversationId ?? ownSummary?.id ?? String(input.conversationId);
+        const rootSummary = db.getConversation(rootId) ?? ownSummary;
+        const rootScope = rootSummary?.scope;
+        const channel: HostChannelKey =
+          scope?.channel ?? mapChannelToHostKey(rootSummary?.channel ?? ownSummary?.channel ?? "web");
+        const hostIds = rootScope?.hostIds ?? scope?.hostIds ?? [];
+        const profiles = rootScope?.hostSecurityProfiles ?? scope?.hostSecurityProfiles ?? {};
+        const modes = rootScope?.hostSecurityModes ?? scope?.hostSecurityModes ?? {};
         if (hostIds.length === 0) return undefined;
-        const hosts = hostManager.listPublicHosts().filter((h) => hostIds.includes(h.id));
+        const hosts = hostManager
+          .listPublicHosts()
+          .filter((h) => hostIds.includes(h.id) && h.allowed_channels.includes(channel));
         if (hosts.length === 0) return undefined;
         const lines = hosts.map((h) => {
-          const mode = scope?.hostSecurityModes?.[h.id] ?? h.security_mode;
-          return `- [${h.id}] ${h.name} (${h.username}@${h.host}:${h.port}, mode=${mode}${h.default_cwd ? `, cwd=${h.default_cwd}` : ""}${h.os_info ? `, os=${h.os_info}` : ""})`;
+          const hostProfile = normalizeSecurityProfile(h.security_profile);
+          const effective = clampProfileToCeiling(
+            hostProfile,
+            resolveSessionProfile(h.id, profiles, modes),
+          );
+          const writable = (h.writable_paths ?? []).join(",") || "/tmp";
+          const interactiveNote = channel === "openai_api" ? "，无交互通道：不得请求人工审批" : "";
+          return `- [${h.id}] ${h.name} (${h.username}@${h.host}:${h.port}, effectiveProfile=${effective}, cwd=${h.default_cwd || "/"}, writable_paths=${writable}${interactiveNote})`;
         });
-        return `当前会话已挂载以下受控主机，可使用 host_exec 与 host_read_log 执行诊断：\n${lines.join("\n")}`;
+        return [
+          `当前会话已挂载以下受控主机（通道=${channel}），可使用 host_exec 与 host_read_log 执行诊断：`,
+          ...lines,
+          "执行准则：禁止使用裸 top/less/ping 等交互式命令，请改用批处理写法（如 top -b -n 1、ping -c 4）；需要人工确认的高危操作会进入审批流。",
+        ].join("\n");
       }),
     ],
     tools: [
       defineTool({
         name: "host_exec",
-        description: "在已授权的受控主机上执行 Shell 命令（受 CommandGuard 三级安全模式与高危命令拦截保护）",
+        description:
+          "在已授权的受控主机上执行 Shell 命令（受四档安全画像 × 五级风险矩阵、路径双守卫与审批流保护）",
         parameters: Type.Object({
           host_id: Type.String({ description: "目标受控主机 ID" }),
           command: Type.String({ description: "要执行的命令" }),
         }),
-        execute: async (args, api, context) => {
-          const scope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
-          if (!scope?.hostIds.includes(args.host_id)) {
-            return {
-              content: [{ type: "text", text: `主机 ${args.host_id} 未在当前会话启用。` }],
-              isError: true,
-            };
-          }
-          const targetHost = hostManager.getDecryptedHost(args.host_id);
-          if (!targetHost) {
-            return {
-              content: [{ type: "text", text: `主机 ${args.host_id} 不存在。` }],
-              isError: true,
-            };
-          }
-
-          const guard = hostManager.createGuardForHost(args.host_id, scope.hostSecurityModes);
-          try {
-            guard.validateCommand(args.command, false);
-          } catch (err) {
-            if (err instanceof CommandSafetyViolation) {
-              return {
-                content: [{ type: "text", text: err.message }],
-                isError: true,
-              };
-            }
-            if (err instanceof CommandApprovalRequired) {
-              const approval = hostManager.approvalManager.createApproval({
-                hostId: args.host_id,
-                hostName: targetHost.name,
-                command: args.command,
-                sessionId: String(api.conversationId),
-              });
-              await api.details(
-                {
-                  approval_id: approval.id,
-                  host_id: args.host_id,
-                  host_name: targetHost.name,
-                  command: args.command,
-                  status: "pending_approval",
-                },
-                context,
-              );
-              const decision = await hostManager.approvalManager.waitForDecision(approval.id, context.abortSignal);
-              if (decision !== "approved") {
-                await api.details(
-                  {
-                    host_id: args.host_id,
-                    host_name: targetHost.name,
-                    command: args.command,
-                    status: decision,
-                  },
-                  context,
-                );
-                return {
-                  content: [
-                    {
-                      type: "text",
-                      text: `命令 '${args.command}' 未获批准 (${decision === "timeout" ? "审批超时" : "用户拒绝执行"})。`,
-                    },
-                  ],
-                  isError: true,
-                };
-              }
-              // 审批通过后立即把 details 切到 running（清掉 approval_id），避免 SSH 执行期间
-              // 轮询 /messages 仍看到 pending_approval 导致已同意的审批卡片反复弹出。
-              await api.details(
-                {
-                  host_id: args.host_id,
-                  host_name: targetHost.name,
-                  command: args.command,
-                  status: "running",
-                },
-                context,
-              );
-            } else {
-              throw err;
-            }
-          }
-
-          try {
-            const res = await hostManager.runOnHost(args.host_id, args.command);
-            const truncated = guard.truncateOutput(res.output);
-            await api.details(
-              {
-                host_id: args.host_id,
-                host_name: targetHost.name,
-                command: args.command,
-                exit_code: res.exitCode,
-                status: "completed",
-              },
-              context,
-            );
-            return {
-              content: [{ type: "text", text: truncated || "(命令执行成功，无标准输出)" }],
-              isError: res.exitCode !== 0,
-            };
-          } catch (err: any) {
-            return {
-              content: [{ type: "text", text: `主机命令执行异常: ${err?.message || err}` }],
-              isError: true,
-            };
-          }
-        },
+        execute: async (args, api, context) =>
+          runGuardedHostOperation("host_exec", { host_id: args.host_id, command: args.command }, api, context),
       }),
       defineTool({
         name: "host_read_log",
-        description: "安全读取受控主机上指定日志文件末尾若干行（强制截断保护）",
+        description: "安全读取受控主机上指定日志文件末尾若干行（统一路径守卫与审批保护）",
         parameters: Type.Object({
           host_id: Type.String({ description: "目标受控主机 ID" }),
           path: Type.String({ description: "日志文件路径" }),
           lines: Type.Optional(Type.Number({ description: "读取末尾行数，默认 100" })),
         }),
         replay: "safe",
-        execute: async (args, api, context) => {
-          const scope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
-          if (!scope?.hostIds.includes(args.host_id)) {
-            return {
-              content: [{ type: "text", text: `主机 ${args.host_id} 未在当前会话启用。` }],
-              isError: true,
-            };
-          }
-          const lines = Math.min(500, Math.max(1, args.lines ?? 100));
-          const safePath = args.path.replace(/(["\\$`])/g, "\\$1");
-          const guard = hostManager.createGuardForHost(args.host_id, scope.hostSecurityModes);
-          try {
-            const res = await hostManager.runOnHost(args.host_id, `tail -n ${lines} "${safePath}"`);
-            return {
-              content: [{ type: "text", text: guard.truncateOutput(res.output) }],
-              isError: res.exitCode !== 0,
-            };
-          } catch (err: any) {
-            return {
-              content: [{ type: "text", text: `读取日志失败: ${err?.message || err}` }],
-              isError: true,
-            };
-          }
-        },
+        execute: async (args, api, context) =>
+          runGuardedHostOperation(
+            "host_read_log",
+            { host_id: args.host_id, path: args.path, lines: args.lines },
+            api,
+            context,
+          ),
       }),
     ],
   });
@@ -634,10 +826,18 @@ export function createMemoriaExtensions(
         execute: async (args, api, context) => {
           const parentScope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
           const parentAgent = await api.agent(context);
+          const parentSummary = db.getConversation(String(api.conversationId));
+          const rootConversationId =
+            parentScope?.rootConversationId ?? parentSummary?.id ?? String(api.conversationId);
+          const channel: HostChannelKey =
+            parentScope?.channel ??
+            mapChannelToHostKey(parentSummary?.channel ?? "web");
           const childScopeConfig: ConversationScope = {
             kbIds: [...(parentScope?.kbIds ?? [])],
             hostIds: [...(parentScope?.hostIds ?? [])],
             hostSecurityModes: { ...(parentScope?.hostSecurityModes ?? {}) },
+            hostSecurityProfiles: { ...(parentScope?.hostSecurityProfiles ?? {}) },
+            hostDynamicGrants: [...(parentScope?.hostDynamicGrants ?? [])],
             webSearch: Boolean(parentScope?.webSearch),
             subagentEnabled: false,
           };
@@ -652,7 +852,14 @@ export function createMemoriaExtensions(
 
           const childId = await api.commit(async (tx) => {
             const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
-            if (existing !== undefined) return existing.id;
+            if (existing !== undefined) {
+              const existingScope = await tx.doc(MemoriaScopeDoc, existing.id);
+              existingScope.rootConversationId = rootConversationId;
+              existingScope.channel = channel;
+              existingScope.hostSecurityProfiles = { ...childScopeConfig.hostSecurityProfiles };
+              existingScope.hostDynamicGrants = [...(childScopeConfig.hostDynamicGrants ?? [])];
+              return existing.id;
+            }
 
             const created = await tx.createConversation({
               ownership: { kind: "task", taskId: api.taskId },
@@ -661,6 +868,10 @@ export function createMemoriaExtensions(
             childScope.kbIds = childScopeConfig.kbIds;
             childScope.hostIds = childScopeConfig.hostIds;
             childScope.hostSecurityModes = childScopeConfig.hostSecurityModes;
+            childScope.hostSecurityProfiles = { ...childScopeConfig.hostSecurityProfiles };
+            childScope.hostDynamicGrants = [...(childScopeConfig.hostDynamicGrants ?? [])];
+            childScope.rootConversationId = rootConversationId;
+            childScope.channel = channel;
             childScope.webSearch = childScopeConfig.webSearch;
             childScope.subagentEnabled = false;
             await configure(tx, created.id, {

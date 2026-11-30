@@ -174,46 +174,82 @@ describe("QQ 审批不得跨会话越权", () => {
     }
   });
 
-  it("群聊审批默认关闭，即使是本群发起的审批也不放行", async () => {
+  it("C2C 三态口令：/approve session 授予动态授权，/reject 保存原因", async () => {
     const db = new AppDatabase(":memory:");
-    db.setSetting("qq_group_enabled", "true");
-    db.setSetting("qq_allow_unlisted_groups", "true");
-    db.setSetting("qq_group_require_mention", "false");
-    db.setSetting("qq_group_approval_enabled", "false");
+    db.setSetting("qq_c2c_enabled", "true");
+    db.setSetting("qq_allow_unlisted_users", "true");
     const runtime = await MemoriaAgentRuntime.create({ db });
     try {
-      const bot = new QQBotService(db, runtime, { senderFn: async () => {} });
-      const convKey = "qq_group_G1";
-      // 让审批归属该群会话
-      db.registerConversation({ id: convKey, durableId: 99001, channel: "qq" });
+      const sent: string[] = [];
+      const bot = new QQBotService(db, runtime, {
+        senderFn: async (t) => {
+          sent.push(t.chunks.join(""));
+        },
+      });
+      const host = runtime.hostManager.createHost({
+        name: "NAS",
+        host: "192.168.10.6",
+        username: "admin",
+        security_profile: "guarded",
+      } as any);
+      const convKey = "qq_c2c_U1";
+      db.registerConversation({ id: convKey, durableId: 99010, channel: "qq" });
       const approval = runtime.hostManager.approvalManager.createApproval({
-        hostId: "h1",
-        hostName: "NAS",
+        hostId: host.id,
+        hostName: host.name,
         command: "systemctl restart nginx",
-        sessionId: convKey,
+        conversationId: convKey,
+        toolCallId: "t1",
+        toolName: "host_exec",
+        riskTier: "operate",
+        actionSignature: "systemctl restart *",
       });
 
       await bot.handleInboundMessage({
-        contextType: "group",
-        userOpenid: "member_1",
-        groupOpenid: "G1",
-        content: "批准",
-        msgId: "m_group_approve",
+        contextType: "c2c",
+        userOpenid: "U1",
+        content: "/approve session",
+        msgId: "m1",
       });
+      const decided = runtime.hostManager.approvalManager.getApproval(approval.id);
+      expect(decided?.status).toBe("approved");
+      expect(decided?.decision_scope).toBe("session");
+      expect(
+        runtime.db
+          .getConversation(convKey)
+          ?.scope.hostDynamicGrants?.some((g) => g.signature === "systemctl restart *"),
+      ).toBe(true);
 
-      expect(runtime.hostManager.approvalManager.getApproval(approval.id)?.status).toBe("pending");
+      const rejected = runtime.hostManager.approvalManager.createApproval({
+        hostId: host.id,
+        hostName: host.name,
+        command: "systemctl stop nginx",
+        conversationId: convKey,
+        toolCallId: "t2",
+        toolName: "host_exec",
+        riskTier: "mutate",
+      });
+      await bot.handleInboundMessage({
+        contextType: "c2c",
+        userOpenid: "U1",
+        content: "/reject 先导出线程栈",
+        msgId: "m2",
+      });
+      const rejectedRecord = runtime.hostManager.approvalManager.getApproval(rejected.id);
+      expect(rejectedRecord?.status).toBe("rejected");
+      expect(rejectedRecord?.reject_reason).toBe("先导出线程栈");
+      expect(sent.join("\n")).toContain("已拒绝主机 [NAS]");
     } finally {
       await runtime.close();
     }
   });
 });
 
-describe("QQ 群 @ 与队列上限设置真正生效", () => {
-  it("group_require_mention 开启时，未 @ 的群消息不进入 Agent", async () => {
+describe("QQ 通道只处理 C2C 私聊事件（群事件一律忽略）", () => {
+  it("GROUP_AT_MESSAGE_CREATE 不进入 Agent，C2C 消息正常处理", async () => {
     const db = new AppDatabase(":memory:");
-    db.setSetting("qq_group_enabled", "true");
-    db.setSetting("qq_allow_unlisted_groups", "true");
-    db.setSetting("qq_group_require_mention", "true");
+    db.setSetting("qq_c2c_enabled", "true");
+    db.setSetting("qq_allow_unlisted_users", "true");
     const runtime = await MemoriaAgentRuntime.create({ db });
     try {
       const bot = new QQBotService(db, runtime, { senderFn: async () => {} });
@@ -225,18 +261,17 @@ describe("QQ 群 @ 与队列上限设置真正生效", () => {
 
       (bot as any).onGatewayEvent({
         t: "GROUP_AT_MESSAGE_CREATE",
-        d: { id: "gmsg1", group_openid: "G1", author: { member_openid: "M1" }, content: "没有 at" },
+        d: { id: "gmsg1", group_openid: "G1", author: { member_openid: "M1" }, content: "<@!123> 你好" },
       });
       await new Promise((r) => setTimeout(r, 30));
       expect(handled).toEqual([]);
 
-      // 带 <@!123> 标记则应通过
       (bot as any).onGatewayEvent({
-        t: "GROUP_AT_MESSAGE_CREATE",
-        d: { id: "gmsg2", group_openid: "G1", author: { member_openid: "M1" }, content: "<@!123> 你好" },
+        t: "C2C_MESSAGE_CREATE",
+        d: { id: "cmsg1", author: { user_openid: "U1" }, content: "你好" },
       });
       await new Promise((r) => setTimeout(r, 30));
-      expect(handled).toEqual(["<@!123> 你好"]);
+      expect(handled).toEqual(["你好"]);
     } finally {
       await runtime.close();
     }
@@ -322,6 +357,10 @@ describe("QQ 审批带外处理（不得与串行队列死锁）", () => {
       }
 
       expect(runtime.hostManager.approvalManager.getApproval(approval.id)?.status).toBe("approved");
+      for (let i = 0; i < 100; i++) {
+        if (sent.join("\n").includes("已批准主机 [NAS]")) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
       expect(sent.join("\n")).toContain("已批准主机 [NAS]");
     } finally {
       await runtime.close();

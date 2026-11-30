@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Provider } from "@earendil-works/pi-ai/models";
+import { randomUUID } from "node:crypto";
 import {
   configure,
   createRegistry,
@@ -16,14 +17,21 @@ import {
   type SubmissionId,
   type Registry,
 } from "@earendil-works/pi-durable";
-import type {
-  ConversationScope,
-  ConversationSummary,
-  ThinkingLevel,
+import {
+  clampProfileToCeiling,
+  normalizeSecurityProfile,
+  PROFILE_RANK,
+  type ConversationScope,
+  type ConversationSummary,
+  type HostApprovalRecord,
+  type HostSecurityProfile,
+  type SessionDynamicGrant,
+  type ThinkingLevel,
 } from "../../shared/types.ts";
 import { createLogger } from "../logging.ts";
 import { AppDatabase, DEFAULT_SCOPE } from "../db/database.ts";
 import { HostManager, type HostTransportRunner } from "../host/executor.ts";
+import type { HostApprovalDecision } from "../host/guard.ts";
 import { QQBotService } from "../qqbot/service.ts";
 import { HybridRagPipeline } from "../rag/hybrid-retriever.ts";
 import { VaultManager } from "../vault/syncer.ts";
@@ -187,6 +195,100 @@ export class MemoriaAgentRuntime {
     );
   }
 
+  private channelKeyFor(channel?: "web" | "openai" | "qq"): "web" | "qq_private" | "openai_api" {
+    switch (channel) {
+      case "qq":
+        return "qq_private";
+      case "openai":
+        return "openai_api";
+      default:
+        return "web";
+    }
+  }
+
+  private profileToLegacy(
+    profile: HostSecurityProfile,
+  ): "read_only" | "ask_confirmation" | "unrestricted" {
+    switch (profile) {
+      case "observe_only":
+        return "read_only";
+      case "autonomous":
+        return "unrestricted";
+      default:
+        return "ask_confirmation";
+    }
+  }
+
+  private hostCeiling(hostId: string): HostSecurityProfile {
+    const host = this.db.getHost(hostId);
+    return normalizeSecurityProfile(host?.security_profile);
+  }
+
+  private collectProfiles(
+    profiles: Record<string, HostSecurityProfile> | undefined,
+    modes: Record<string, string> | undefined,
+  ): Map<string, HostSecurityProfile> {
+    const out = new Map<string, HostSecurityProfile>();
+    for (const [hostId, mode] of Object.entries(modes ?? {})) {
+      out.set(hostId, normalizeSecurityProfile(mode));
+    }
+    for (const [hostId, profile] of Object.entries(profiles ?? {})) {
+      out.set(hostId, normalizeSecurityProfile(profile));
+    }
+    return out;
+  }
+
+  /**
+   * 计算会话作用域：对每台主机的会话画像按 `security_profile` 强制钳制（Ceiling），
+   * 当某台主机的有效画像较变更前收紧时，自动清理对应动态授权。
+   */
+  private computeScope(
+    next: Partial<ConversationScope> | undefined,
+    base: ConversationScope,
+    previous?: ConversationScope,
+  ): ConversationScope {
+    const n = next ?? {};
+    const hostIds = n.hostIds ?? base.hostIds;
+    const mergedModes = n.hostSecurityModes !== undefined ? { ...n.hostSecurityModes } : { ...(base.hostSecurityModes ?? {}) };
+    const mergedProfiles =
+      n.hostSecurityProfiles !== undefined ? { ...n.hostSecurityProfiles } : { ...(base.hostSecurityProfiles ?? {}) };
+
+    const raw = this.collectProfiles(mergedProfiles, mergedModes);
+    const clamped: Record<string, HostSecurityProfile> = {};
+    for (const [hostId, profile] of raw) {
+      clamped[hostId] = clampProfileToCeiling(this.hostCeiling(hostId), profile);
+    }
+    const legacyModes: Record<string, "read_only" | "ask_confirmation" | "unrestricted"> = {
+      ...mergedModes,
+    };
+    for (const [hostId, profile] of Object.entries(clamped)) {
+      legacyModes[hostId] = this.profileToLegacy(profile);
+    }
+
+    const prevMap = this.collectProfiles(
+      previous?.hostSecurityProfiles,
+      previous?.hostSecurityModes,
+    );
+    const grants = [...(n.hostDynamicGrants ?? base.hostDynamicGrants ?? [])];
+    const keptGrants = grants.filter((grant: SessionDynamicGrant) => {
+      if (!hostIds.includes(grant.hostId)) return false;
+      const prev = prevMap.get(grant.hostId) ?? this.hostCeiling(grant.hostId);
+      const now = clamped[grant.hostId] ?? this.hostCeiling(grant.hostId);
+      // 收紧（rank 变小）即失去既有动态授权。
+      return PROFILE_RANK[now] >= PROFILE_RANK[prev];
+    });
+
+    return {
+      kbIds: [...(n.kbIds ?? base.kbIds)],
+      hostIds: [...hostIds],
+      hostSecurityModes: legacyModes,
+      hostSecurityProfiles: clamped,
+      hostDynamicGrants: keptGrants,
+      webSearch: n.webSearch ?? base.webSearch,
+      subagentEnabled: n.subagentEnabled ?? base.subagentEnabled,
+    };
+  }
+
   async createConversation(
     params?: {
       id?: string;
@@ -203,11 +305,13 @@ export class MemoriaAgentRuntime {
     const providerId = params?.modelProvider || eff.default_provider || "default";
     const modelId = params?.modelId || eff.llm_model;
     const thinkingLevel = params?.thinkingLevel || eff.default_thinking_level || "medium";
-    const scope: ConversationScope = {
+    const baseScope: ConversationScope = {
       ...DEFAULT_SCOPE,
       webSearch: eff.enable_web_search === "true",
-      ...params?.scope,
     };
+    // Ceiling 强制钳制：会话入参不得将主机提权到 security_profile 之上。
+    const scope = this.computeScope(params?.scope, baseScope);
+    const channel = params?.channel || "web";
 
     this.modelsManager.ensureModelRegistered(providerId, modelId);
     const selectedExtensions = resolveExtensionsForScope(scope, this.extensionsBundle);
@@ -225,6 +329,10 @@ export class MemoriaAgentRuntime {
           doc.kbIds = [...scope.kbIds];
           doc.hostIds = [...scope.hostIds];
           doc.hostSecurityModes = { ...scope.hostSecurityModes };
+          doc.hostSecurityProfiles = { ...scope.hostSecurityProfiles };
+          doc.hostDynamicGrants = [...(scope.hostDynamicGrants ?? [])];
+          doc.rootConversationId = params?.id || String(convId);
+          doc.channel = this.channelKeyFor(channel);
           doc.webSearch = scope.webSearch;
           doc.subagentEnabled = scope.subagentEnabled;
         },
@@ -236,7 +344,7 @@ export class MemoriaAgentRuntime {
       id: params?.id || String(conv.id),
       durableId: Number(conv.id),
       title: params?.title || "新对话",
-      channel: params?.channel || "web",
+      channel,
       modelProvider: providerId,
       modelId,
       thinkingLevel,
@@ -249,6 +357,7 @@ export class MemoriaAgentRuntime {
   async getOrCreateConversation(
     id?: string,
     context: Context = BACKGROUND_CONTEXT,
+    options?: { channel?: "web" | "openai" | "qq" },
   ): Promise<{ summary: ConversationSummary; conversation: Conversation }> {
     if (id) {
       const existingMeta = this.db.getConversation(id);
@@ -258,9 +367,9 @@ export class MemoriaAgentRuntime {
           return { summary: existingMeta, conversation: conv };
         }
       }
-      return this.createConversation({ id }, context);
+      return this.createConversation({ id, channel: options?.channel }, context);
     }
-    return this.createConversation({}, context);
+    return this.createConversation({ channel: options?.channel }, context);
   }
 
   async configureConversation(
@@ -283,15 +392,8 @@ export class MemoriaAgentRuntime {
     const nextProvider = patch.modelProvider ?? existing.modelProvider;
     const nextModelId = patch.modelId ?? existing.modelId;
     const nextThinking = patch.thinkingLevel ?? existing.thinkingLevel;
-    const nextScope: ConversationScope = patch.scope
-      ? {
-          kbIds: patch.scope.kbIds ?? existing.scope.kbIds,
-          hostIds: patch.scope.hostIds ?? existing.scope.hostIds,
-          hostSecurityModes: patch.scope.hostSecurityModes ?? existing.scope.hostSecurityModes,
-          webSearch: patch.scope.webSearch ?? existing.scope.webSearch,
-          subagentEnabled: patch.scope.subagentEnabled ?? existing.scope.subagentEnabled,
-        }
-      : existing.scope;
+    // 重新钳制会话画像并在收紧时清理对应动态授权。
+    const nextScope: ConversationScope = this.computeScope(patch.scope, existing.scope, existing.scope);
 
     this.modelsManager.ensureModelRegistered(nextProvider, nextModelId);
     const selectedExtensions = resolveExtensionsForScope(nextScope, this.extensionsBundle);
@@ -301,6 +403,10 @@ export class MemoriaAgentRuntime {
       doc.kbIds = [...nextScope.kbIds];
       doc.hostIds = [...nextScope.hostIds];
       doc.hostSecurityModes = { ...nextScope.hostSecurityModes };
+      doc.hostSecurityProfiles = { ...nextScope.hostSecurityProfiles };
+      doc.hostDynamicGrants = [...(nextScope.hostDynamicGrants ?? [])];
+      doc.rootConversationId = doc.rootConversationId ?? existing.id;
+      doc.channel = doc.channel ?? this.channelKeyFor(existing.channel);
       doc.webSearch = nextScope.webSearch;
       doc.subagentEnabled = nextScope.subagentEnabled;
       await configure(tx, conv.id, {
@@ -329,10 +435,15 @@ export class MemoriaAgentRuntime {
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
       scope?: Partial<ConversationScope>;
+      channel?: "web" | "openai" | "qq";
     },
     context: Context = BACKGROUND_CONTEXT,
   ) {
-    const { summary, conversation } = await this.getOrCreateConversation(params.conversationId, context);
+    const { summary, conversation } = await this.getOrCreateConversation(
+      params.conversationId,
+      context,
+      { channel: params.channel },
+    );
 
     // 会话不固持模型：未显式指定时每次提交都重新解析当前全局默认，
     // 否则在系统设置里改了默认模型，老会话重发仍会走旧模型。
@@ -372,6 +483,75 @@ export class MemoriaAgentRuntime {
       conversation,
       submission,
     };
+  }
+
+  /** 三态审批响应：approve_session 时把动作签名持久化为根会话动态授权。 */
+  async respondHostApproval(
+    approvalId: string,
+    decision: HostApprovalDecision,
+    context: Context = BACKGROUND_CONTEXT,
+  ) {
+    const record = this.hostManager.approvalManager.getApproval(approvalId);
+    if (!record) return undefined;
+    const wantsSession =
+      typeof decision === "object" && decision.decision === "approve_session";
+    if (wantsSession && record.action_signature) {
+      // 先落授权再唤醒等待器，确保子会话恢复执行后立即感知。
+      await this.addDynamicGrant(
+        record.conversation_id,
+        record.host_id,
+        record.action_signature,
+        context,
+      );
+    }
+    return this.hostManager.approvalManager.respond(approvalId, decision);
+  }
+
+  private async addDynamicGrant(
+    conversationId: string,
+    hostId: string,
+    signature: string,
+    context: Context,
+  ): Promise<void> {
+    const existing = this.db.getConversation(conversationId);
+    if (!existing) return;
+    const scope: ConversationScope = { ...existing.scope };
+    const grants: SessionDynamicGrant[] = [...(scope.hostDynamicGrants ?? [])];
+    if (!grants.some((g) => g.hostId === hostId && g.signature === signature)) {
+      grants.push({
+        id: `grant_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        hostId,
+        signature,
+        createdAt: Date.now(),
+      });
+    }
+    scope.hostDynamicGrants = grants;
+    const conv = await this.harness.conversation(existing.durableId as ConversationId, context);
+    if (conv) {
+      await conv.commit(async (tx) => {
+        const doc = await tx.doc(MemoriaScopeDoc, conv.id);
+        doc.hostDynamicGrants = grants;
+      }, context);
+    }
+    this.db.updateConversationMeta(existing.id, { scope });
+  }
+
+  /** 清空某会话的全部动态授权（会话重置 / 手动撤销）。 */
+  async clearConversationDynamicGrants(
+    id: string,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const existing = this.db.getConversation(id);
+    if (!existing) return;
+    const scope: ConversationScope = { ...existing.scope, hostDynamicGrants: [] };
+    const conv = await this.harness.conversation(existing.durableId as ConversationId, context);
+    if (conv) {
+      await conv.commit(async (tx) => {
+        const doc = await tx.doc(MemoriaScopeDoc, conv.id);
+        doc.hostDynamicGrants = [];
+      }, context);
+    }
+    this.db.updateConversationMeta(existing.id, { scope });
   }
 
   async watchConversationEvents(
@@ -445,8 +625,10 @@ export class MemoriaAgentRuntime {
     const ctxView = await conv.context(context);
     const live = await this.harness.snapshot(LiveDoc, conv.id, context);
     const usage = await this.harness.snapshot(UsageDoc, conv.id, context);
+    // 审批冒泡：根会话（含其派生的子会话）在途 pending 审批全部并入消息元数据。
+    const pendingApprovals = this.hostManager.approvalManager.listPendingApprovals(existing.id);
 
-    return this.formatTranscriptToMessages(existing.id, ctxView.entries, live, usage);
+    return this.formatTranscriptToMessages(existing.id, ctxView.entries, live, usage, pendingApprovals);
   }
 
   formatTranscriptToMessages(
@@ -454,6 +636,7 @@ export class MemoriaAgentRuntime {
     entries: readonly EntryRecord[],
     live: any,
     _usage: any,
+    pendingApprovals: HostApprovalRecord[] = [],
   ): FormattedMessage[] {
     const messages: FormattedMessage[] = [];
     let currentTurnReasoning: string[] = [];
@@ -823,7 +1006,7 @@ export class MemoriaAgentRuntime {
       // 否则页面只剩「思考与响应中」，用户无从批准，只能等到 5 分钟审批超时。
       // 注意：只有仍处于 pending 的审批才算数；用户点过允许后 SSH 仍在跑的窗口期不能再当成待审批返回。
       // 同一轮可能并发挂起多个工具审批，全部放进 pending_approvals 一并返回，避免审批卡片逐个延迟蹦出。
-      const pendingApprovalTools = Array.isArray(live?.tools)
+      const liveApprovalTools = Array.isArray(live?.tools)
         ? live.tools.filter((t: any) => {
             const approvalId = t?.details?.approval_id;
             if (!approvalId || t?.status === "done") return false;
@@ -832,17 +1015,54 @@ export class MemoriaAgentRuntime {
             return record?.status === "pending";
           })
         : [];
-      const pendingApprovals = pendingApprovalTools.map((t: any) => ({
+      const liveApprovals = liveApprovalTools.map((t: any) => ({
         ...(t.details as Record<string, unknown>),
         tool_call_id: t.callId,
       }));
-      const firstApproval = pendingApprovals[0];
+      const mergedApprovals: Array<Record<string, unknown>> = [...liveApprovals];
+      for (const record of pendingApprovals) {
+        if (mergedApprovals.some((a) => a.approval_id === record.id)) continue;
+        mergedApprovals.push({
+          approval_id: record.id,
+          tool_call_id: record.tool_call_id,
+          host_id: record.host_id,
+          host_name: record.host_name,
+          command: record.command,
+          risk_tier: record.risk_tier,
+          action_signature: record.action_signature ?? null,
+          crosses_writable_boundary: record.crosses_writable_boundary,
+          status: "pending_approval",
+        });
+      }
+      const firstApproval = mergedApprovals[0];
       flushAssistantTurn(
         inFlightId,
         textParts.join("\n"),
         firstApproval ? "pending_approval" : "streaming",
-        firstApproval ? { ...firstApproval, pending_approvals: pendingApprovals } : undefined,
+        firstApproval ? { ...firstApproval, pending_approvals: mergedApprovals } : undefined,
         "inflight_",
+      );
+    } else if (pendingApprovals.length > 0) {
+      // 会话已无在飞轮次，但根会话仍存在 pending 审批（例如子会话挂起后父轮次短暂空闲）：
+      // 追加一条挂起态助手消息，保证刷新/轮询仍能恢复审批卡片。
+      flushPendingError();
+      const mapped: Array<Record<string, unknown>> = pendingApprovals.map((record) => ({
+        approval_id: record.id,
+        tool_call_id: record.tool_call_id,
+        host_id: record.host_id,
+        host_name: record.host_name,
+        command: record.command,
+        risk_tier: record.risk_tier,
+        action_signature: record.action_signature ?? null,
+        crosses_writable_boundary: record.crosses_writable_boundary,
+        status: "pending_approval",
+      }));
+      flushAssistantTurn(
+        0,
+        "",
+        "pending_approval",
+        { ...mapped[0], pending_approvals: mapped },
+        "pending_",
       );
     } else {
       // 重试仍在进行时不要提前宣告失败；只有这一轮彻底结束才落失败消息。
@@ -854,6 +1074,7 @@ export class MemoriaAgentRuntime {
 
   async close(context: Context = BACKGROUND_CONTEXT): Promise<void> {
     await this.qqBot.stop();
+    this.qqBot.dispose();
     await this.harness.close(context);
     this.db.close();
   }

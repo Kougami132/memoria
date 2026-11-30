@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
 import type { AppDatabase } from "../db/database.ts";
+import type { HostApprovalRecord } from "../../shared/types.ts";
 import { DEFAULT_GATEWAY_INTENTS, QQGateway, type QQGatewayDeps } from "./gateway.ts";
 
 export const MAX_QQ_MESSAGE_LENGTH = 4000;
@@ -80,19 +81,17 @@ export function markdownToPlainText(content: string): string {
     .trim();
 }
 
+/**
+ * QQ 通道策略：产品定位为纯单人私聊（C2C），已彻底移除群聊相关配置。
+ */
 export class QQPolicy {
   readonly enabled: boolean;
   readonly appId: string;
   readonly clientSecret: string;
   readonly gatewayIntents: number;
   readonly c2cEnabled: boolean;
-  readonly groupEnabled: boolean;
-  readonly groupRequireMention: boolean;
   readonly userAllowlist: Set<string>;
-  readonly groupAllowlist: Set<string>;
   readonly allowUnlistedUsers: boolean;
-  readonly allowUnlistedGroups: boolean;
-  readonly groupApprovalEnabled: boolean;
   readonly maxQueueSize: number;
   readonly runTimeoutSeconds: number;
 
@@ -116,28 +115,15 @@ export class QQPolicy {
     this.clientSecret = settings.client_secret ?? "";
     this.gatewayIntents = Number(settings.gateway_intents || 0) || 0;
     this.c2cEnabled = bool("c2c_enabled", true);
-    this.groupEnabled = bool("group_enabled", true);
-    this.groupRequireMention = bool("group_require_mention", true);
     this.userAllowlist = parseSet(settings.user_allowlist);
-    this.groupAllowlist = parseSet(settings.group_allowlist);
     this.allowUnlistedUsers = bool("allow_unlisted_users", false);
-    this.allowUnlistedGroups = bool("allow_unlisted_groups", false);
-    this.groupApprovalEnabled = bool("group_approval_enabled", false);
     this.maxQueueSize = Math.max(1, Number(settings.max_queue_size || 32) || 32);
     this.runTimeoutSeconds = Math.max(1, Number(settings.run_timeout_seconds || 300) || 300);
   }
 
-  allows(contextType: "c2c" | "group", userOpenid: string, groupOpenid?: string): boolean {
-    if (contextType === "c2c") {
-      return this.c2cEnabled && (this.allowUnlistedUsers || this.userAllowlist.has(userOpenid));
-    }
-    if (contextType === "group") {
-      return (
-        this.groupEnabled &&
-        (this.allowUnlistedGroups || this.groupAllowlist.has(groupOpenid || ""))
-      );
-    }
-    return false;
+  /** 仅 C2C 私聊授权：按私聊开关与用户白名单判定。 */
+  allowsC2C(userOpenid: string): boolean {
+    return this.c2cEnabled && (this.allowUnlistedUsers || this.userAllowlist.has(userOpenid));
   }
 }
 
@@ -150,17 +136,15 @@ export interface QQInboundEvent {
   msgId: string;
 }
 
-/** 群聊 @ 检测：优先看 mentions 数组，回退到内容里的 <@!xxx> 标记。 */
-export function hasBotMention(data: any, content: string): boolean {
-  const mentions = data?.mentions;
-  if (Array.isArray(mentions) && mentions.length > 0) return true;
-  const text = content ?? String(data?.content ?? "");
-  return /<@!?\d+>/.test(text);
-}
-
 /** 剔除官方 @ 标记（兼容 <@123> 与 <@!123> 两种写法）。 */
 function stripMention(content: string): string {
   return (content ?? "").replace(/<@!?\d+>/g, "").trim();
+}
+
+interface ParsedApprovalCommand {
+  decision: "approve_once" | "approve_session" | "reject";
+  explicitId?: string;
+  reason?: string;
 }
 
 export class QQBotService {
@@ -179,6 +163,7 @@ export class QQBotService {
     chunks: string[];
   }) => Promise<void>;
   private readonly gatewayDeps: QQGatewayDeps;
+  private readonly unsubscribeApproval: () => void;
 
   constructor(
     db: AppDatabase,
@@ -197,6 +182,10 @@ export class QQBotService {
     this.runtime = runtime;
     this.senderFn = options?.senderFn;
     this.gatewayDeps = options?.gatewayDeps ?? {};
+    // 挂起审批瞬间主动推送 QQ 私聊提示（含子会话冒泡到该 C2C 根会话的审批）。
+    this.unsubscribeApproval = this.runtime.hostManager.approvalManager.onApprovalCreated((record) =>
+      this.onHostApprovalCreated(record),
+    );
   }
 
   getPolicy(): QQPolicy {
@@ -288,21 +277,28 @@ export class QQBotService {
     if (this.status !== "disabled") this.status = "stopped";
   }
 
-  /** 网关事件入口：只处理 C2C 与群 @ 消息，其余交回扩展语义。 */
+  /** 释放审批监听（运行时关闭时调用）。 */
+  dispose(): void {
+    try {
+      this.unsubscribeApproval();
+    } catch {
+      // ignore
+    }
+  }
+
+  /** 网关事件入口：仅处理 C2C 私聊消息，任何群事件一律忽略。 */
   private onGatewayEvent(event: any): void {
     const type = String(event?.t ?? "");
-    const data = event?.d ?? {};
-    if (type !== "C2C_MESSAGE_CREATE" && type !== "GROUP_AT_MESSAGE_CREATE") return;
+    if (type !== "C2C_MESSAGE_CREATE") return;
 
+    const data = event?.d ?? {};
     const msgId = String(data.id ?? "");
     const author = data.author ?? {};
-    const isC2C = type === "C2C_MESSAGE_CREATE";
-    const userOpenid = String(isC2C ? author.user_openid ?? "" : author.member_openid ?? author.user_openid ?? "");
-    const groupOpenid = isC2C ? undefined : String(data.group_openid ?? "");
+    const userOpenid = String(author.user_openid ?? author.member_openid ?? "");
     const content = String(data.content ?? "");
 
     // 按 msgId 去重（网关重连可能重放已投递事件）。
-    if (!msgId || !userOpenid || (!isC2C && !groupOpenid)) return;
+    if (!msgId || !userOpenid) return;
     if (this.seenMessages.has(msgId)) return;
     this.seenMessages.add(msgId);
     if (this.seenMessages.size > 1000) {
@@ -310,27 +306,11 @@ export class QQBotService {
     }
 
     const policy = this.getPolicy();
-    const contextType = isC2C ? "c2c" : "group";
-    const targetId = isC2C ? userOpenid : groupOpenid!;
-    const convKey = this.conversationKey(contextType, targetId);
-
-    // 群聊未 @ 机器人时不应响应（对应设置页的「群聊要求 @ 机器人」）。
-    if (!isC2C && policy.groupRequireMention && !hasBotMention(data, content)) {
-      this.db.logQQBotEvent({
-        category: "message",
-        level: "INFO",
-        eventType: "MENTION_SKIPPED",
-        sourceType: "group",
-        sourceId: targetId,
-        summary: "群消息未 @ 机器人，已忽略",
-      });
-      return;
-    }
+    const convKey = this.conversationKey(userOpenid);
 
     const inbound: QQInboundEvent = {
-      contextType,
+      contextType: "c2c",
       userOpenid,
-      groupOpenid,
       userName: userOpenid,
       content,
       msgId,
@@ -339,13 +319,13 @@ export class QQBotService {
     // 审批命令必须带外处理：该会话的串行队列此时正被等待审批的那一轮占着，
     // 若排队会永远等不到。但白名单校验不能因此绕过。
     if (this.parseApprovalCommand(content)) {
-      if (!policy.allows(contextType, userOpenid, groupOpenid)) {
+      if (!policy.allowsC2C(userOpenid)) {
         this.db.logQQBotEvent({
           category: "message",
           level: "WARN",
           eventType: "POLICY_BLOCKED",
-          sourceType: contextType,
-          sourceId: targetId,
+          sourceType: "c2c",
+          sourceId: userOpenid,
           userName: userOpenid,
           summary: `拦截未授权用户的审批命令: ${userOpenid}`,
         });
@@ -357,8 +337,8 @@ export class QQBotService {
           category: "message",
           level: "ERROR",
           eventType: "MSG_ERROR",
-          sourceType: contextType,
-          sourceId: targetId,
+          sourceType: "c2c",
+          sourceId: userOpenid,
           summary: `审批命令处理失败: ${message.slice(0, 120)}`,
           details: message,
         });
@@ -375,27 +355,43 @@ export class QQBotService {
         category: "message",
         level: "WARN",
         eventType: "QUEUE_FULL",
-        sourceType: contextType,
-        sourceId: targetId,
+        sourceType: "c2c",
+        sourceId: userOpenid,
         summary: `QQ 会话队列已满（上限 ${policy.maxQueueSize}），已丢弃消息`,
       });
     }
   }
 
-  private conversationKey(contextType: "c2c" | "group", targetId: string): string {
-    return `qq_${contextType}_${targetId}`;
+  /** 会话键统一收敛为 `qq_c2c_<userOpenid>`。 */
+  private conversationKey(userOpenid: string): string {
+    return `qq_c2c_${userOpenid}`;
   }
 
-  private parseApprovalCommand(content: string): { isApprove: boolean; explicitId?: string } | null {
-    // 官方网关的 @ 标记有 <@!123> 与 <@123> 两种写法，都要剔除。
+  /**
+   * 解析三态审批口令：
+   * - `/approve [id]` / `批准 [id]` -> approve_once
+   * - `/approve session [id]` / `批准同类 [id]` -> approve_session
+   * - `/reject [id] [原因]` / `拒绝 [原因]` -> reject（可带指导原因）
+   */
+  private parseApprovalCommand(content: string): ParsedApprovalCommand | null {
     const cleaned = stripMention(content);
-    const approveMatch = cleaned.match(/^(?:\/approve|批准)\s*(appr_[a-zA-Z0-9]+)?$/i);
-    const rejectMatch = cleaned.match(/^(?:\/reject|拒绝)\s*(appr_[a-zA-Z0-9]+)?$/i);
-    if (!approveMatch && !rejectMatch) return null;
-    return {
-      isApprove: Boolean(approveMatch),
-      explicitId: (approveMatch?.[1] || rejectMatch?.[1])?.trim(),
-    };
+    if (!cleaned) return null;
+
+    let m = /^(?:\/approve\s+session|批准同类)(?:\s+(appr_[A-Za-z0-9]+))?$/i.exec(cleaned);
+    if (m) return { decision: "approve_session", explicitId: m[1]?.trim() };
+
+    m = /^(?:\/approve|批准)(?:\s+(appr_[A-Za-z0-9]+))?$/i.exec(cleaned);
+    if (m) return { decision: "approve_once", explicitId: m[1]?.trim() };
+
+    m = /^(?:\/reject|拒绝)(?:\s+(appr_[A-Za-z0-9]+))?(?:\s+([\s\S]+))?$/i.exec(cleaned);
+    if (m) {
+      return {
+        decision: "reject",
+        explicitId: m[1]?.trim(),
+        reason: m[2]?.trim() || undefined,
+      };
+    }
+    return null;
   }
 
   private async handleApprovalCommand(event: QQInboundEvent): Promise<{
@@ -405,37 +401,40 @@ export class QQBotService {
     const cmd = this.parseApprovalCommand(event.content);
     if (!cmd) return { allowed: true, replies: [] };
 
-    const policy = this.getPolicy();
-    const targetId = event.contextType === "group" ? event.groupOpenid || "" : event.userOpenid;
-    const convKey = this.conversationKey(event.contextType, targetId);
+    const targetId = event.userOpenid;
+    const convKey = this.conversationKey(targetId);
     const manager = this.runtime.hostManager.approvalManager;
     const targetApproval = cmd.explicitId
       ? manager.getApproval(cmd.explicitId)
       : manager.listPendingApprovals().find((a) => this.approvalOwnedBy(a, convKey));
 
     if (!targetApproval || !this.approvalOwnedBy(targetApproval, convKey)) {
-      // 群聊审批关闭要优先告知，否则 /approve <id> 会被误报成“不属于当前会话”。
-      const groupApprovalOff =
-        event.contextType === "group" && !policy.groupApprovalEnabled;
-      const msg = groupApprovalOff
-        ? "群聊审批默认关闭，请在 Web 控制台或私聊中处理该审批。"
-        : targetApproval
-          ? "该审批不属于当前会话，请在发起操作的原会话中确认。"
-          : "当前会话没有待审批的主机指令。";
-      await this.dispatchReply(event.contextType, targetId, event.msgId, [msg]);
+      const msg = targetApproval
+        ? "该审批不属于当前会话，请在发起操作的原会话中确认。"
+        : "当前会话没有待审批的主机指令。";
+      await this.dispatchReply("c2c", targetId, event.msgId, [msg]);
       return { allowed: true, replies: [msg] };
     }
 
-    manager.respond(targetApproval.id, cmd.isApprove);
-    const replyText = cmd.isApprove
-      ? `已批准主机 [${targetApproval.host_name}] 执行指令: \`${targetApproval.command}\``
-      : `已拒绝主机 [${targetApproval.host_name}] 执行指令: \`${targetApproval.command}\``;
-    await this.dispatchReply(event.contextType, targetId, event.msgId, [replyText]);
+    const updated = await this.runtime.respondHostApproval(targetApproval.id, {
+      decision: cmd.decision,
+      reason: cmd.reason,
+    });
+
+    let replyText: string;
+    if (cmd.decision === "reject") {
+      replyText = `已拒绝主机 [${targetApproval.host_name}] 执行指令: \`${targetApproval.command}\`${cmd.reason ? `（原因：${cmd.reason}）` : ""}`;
+    } else if (cmd.decision === "approve_session" && targetApproval.action_signature) {
+      replyText = `已批准主机 [${targetApproval.host_name}] 执行指令: \`${targetApproval.command}\`，并允许本会话同类操作 \`${targetApproval.action_signature}\``;
+    } else {
+      replyText = `已批准主机 [${targetApproval.host_name}] 执行指令: \`${targetApproval.command}\``;
+    }
+    await this.dispatchReply("c2c", targetId, event.msgId, [replyText]);
     this.db.logQQBotEvent({
       category: "message",
       level: "INFO",
-      eventType: cmd.isApprove ? "APPROVAL_ACCEPTED" : "APPROVAL_REJECTED",
-      sourceType: event.contextType,
+      eventType: cmd.decision === "reject" ? "APPROVAL_REJECTED" : "APPROVAL_ACCEPTED",
+      sourceType: "c2c",
       sourceId: targetId,
       userName: event.userName,
       summary: replyText,
@@ -471,13 +470,36 @@ export class QQBotService {
     return true;
   }
 
-  /** 只有发起该审批的同一 QQ 会话才能批准/拒绝它。 */
-  private approvalOwnedBy(approval: { session_id?: string } | undefined, convKey: string): boolean {
-    if (!approval?.session_id) return false;
-    if (this.db.getConversation(approval.session_id)?.id !== convKey) return false;
-    // 群聊审批默认关闭：群成员身份无法可靠绑定到发起人。
-    if (convKey.startsWith("qq_group_") && !this.getPolicy().groupApprovalEnabled) return false;
-    return true;
+  /** 只有发起该审批的同一 QQ 私聊会话才能批准/拒绝它。 */
+  private approvalOwnedBy(approval: { session_id?: string; conversation_id?: string } | undefined, convKey: string): boolean {
+    const conversationId = approval?.conversation_id ?? approval?.session_id;
+    if (!conversationId) return false;
+    return this.db.getConversation(conversationId)?.id === convKey;
+  }
+
+  /** 挂起审批瞬间主动向对应 QQ 私聊用户发送待审批提示。 */
+  private onHostApprovalCreated(record: HostApprovalRecord): void {
+    const conversationId = String(record.conversation_id ?? "");
+    if (!conversationId.startsWith("qq_c2c_")) return;
+    const openid = conversationId.slice("qq_c2c_".length);
+    if (!openid) return;
+    const policy = this.getPolicy();
+    if (!policy.c2cEnabled) return;
+
+    const lines = [
+      "🔐 主机操作待审批",
+      `主机：${record.host_name} (${record.host_id})`,
+      `风险等级：${record.risk_tier}`,
+      `指令：\`${record.command}\``,
+      ...(record.action_signature ? [`同类操作签名：\`${record.action_signature}\``] : []),
+      ...(record.crosses_writable_boundary ? ["⚠️ 该操作跨出允许写入范围，请谨慎确认"] : []),
+      "",
+      "快捷回复：",
+      "· /approve 允许本次",
+      ...(record.action_signature ? ["· /approve session 允许本会话同类操作"] : []),
+      "· /reject 原因说明 拒绝并给出指导意见",
+    ];
+    void this.dispatchReply("c2c", openid, "", [lines.join("\n")]).catch(() => {});
   }
 
   private async waitWithTimeout(promise: Promise<unknown>, seconds: number): Promise<"done" | "timeout"> {
@@ -500,14 +522,14 @@ export class QQBotService {
   }> {
     const start = Date.now();
     const policy = this.getPolicy();
-    const targetId = event.contextType === "group" ? event.groupOpenid || "" : event.userOpenid;
+    const targetId = event.userOpenid;
 
-    if (!policy.allows(event.contextType, event.userOpenid, event.groupOpenid)) {
+    if (!policy.allowsC2C(event.userOpenid)) {
       this.db.logQQBotEvent({
         category: "message",
         level: "WARN",
         eventType: "POLICY_BLOCKED",
-        sourceType: event.contextType,
+        sourceType: "c2c",
         sourceId: targetId,
         userName: event.userName,
         summary: `拦截未在白名单的 QQ 消息: ${event.userOpenid}`,
@@ -515,20 +537,12 @@ export class QQBotService {
       });
       // 白名单默认关闭时用户什么都收不到，会被当成“机器人不在线”。
       // 回一条带 OpenID 的提示，让用户能把标识交给管理员加白。
-      if (event.contextType === "c2c" && policy.c2cEnabled) {
+      if (policy.c2cEnabled) {
         const notice =
           "您暂未获得该 Bot 的访问权限。\n\n" +
           `您的身份标识 (OpenID) 为：\n${event.userOpenid}\n\n` +
           "请将此标识提供给管理员加入白名单后即可对话。";
-        await this.dispatchReply(event.contextType, targetId, event.msgId, [notice]).catch(() => {});
-        return { allowed: false, replies: [notice] };
-      }
-      if (event.contextType === "group" && policy.groupEnabled) {
-        const notice =
-          "本群暂未获得该 Bot 的访问权限。\n\n" +
-          `群标识 (Group OpenID) 为：\n${event.groupOpenid}\n\n` +
-          "请将此标识提供给管理员加入群白名单后即可使用。";
-        await this.dispatchReply(event.contextType, targetId, event.msgId, [notice]).catch(() => {});
+        await this.dispatchReply("c2c", targetId, event.msgId, [notice]).catch(() => {});
         return { allowed: false, replies: [notice] };
       }
       return { allowed: false, replies: [] };
@@ -545,29 +559,34 @@ export class QQBotService {
     }
 
     // Normal Agent turn over pi-durable
-    const convKey = this.conversationKey(event.contextType, targetId);
+    const convKey = this.conversationKey(targetId);
     const allKbIds = this.db.listKBs().map((k) => k.id);
-    const allHostIds = this.runtime.hostManager.listPublicHosts().map((h) => h.id);
+    // QQ 私聊默认仅挂载显式开放 qq_private 通道的主机。
+    const qqHostIds = this.runtime.hostManager
+      .listPublicHosts()
+      .filter((h) => h.allowed_channels.includes("qq_private"))
+      .map((h) => h.id);
 
     const { summary, submission } = await this.runtime.submitMessage({
       conversationId: convKey,
       content: cleanedContent,
       scope: {
         kbIds: allKbIds,
-        hostIds: allHostIds,
+        hostIds: qqHostIds,
       },
+      channel: "qq",
     });
 
     const outcome = await this.waitWithTimeout(submission.wait(BACKGROUND_CONTEXT), policy.runTimeoutSeconds);
     if (outcome === "timeout") {
       await this.runtime.abortConversation(summary.id).catch(() => {});
       const msg = `处理超时（超过 ${policy.runTimeoutSeconds} 秒），任务已中止。可尝试缩小问题范围后重试。`;
-      await this.dispatchReply(event.contextType, targetId, event.msgId, [msg]);
+      await this.dispatchReply("c2c", targetId, event.msgId, [msg]);
       this.db.logQQBotEvent({
         category: "message",
         level: "WARN",
         eventType: "RUN_TIMEOUT",
-        sourceType: event.contextType,
+        sourceType: "c2c",
         sourceId: targetId,
         summary: `QQ 会话执行超时（${policy.runTimeoutSeconds}s）`,
         durationMs: Date.now() - start,
@@ -579,13 +598,13 @@ export class QQBotService {
     const answerText = lastAssistant?.content || "(已完成处理)";
     const chunks = splitMarkdown(answerText);
 
-    await this.dispatchReply(event.contextType, targetId, event.msgId, chunks);
+    await this.dispatchReply("c2c", targetId, event.msgId, chunks);
 
     this.db.logQQBotEvent({
       category: "message",
       level: "INFO",
-      eventType: event.contextType === "group" ? "GROUP_AT_MESSAGE" : "C2C_MESSAGE",
-      sourceType: event.contextType,
+      eventType: "C2C_MESSAGE",
+      sourceType: "c2c",
       sourceId: targetId,
       userName: event.userName || event.userOpenid,
       summary: `已回复 QQ 消息: ${cleanedContent.slice(0, 40)}`,
@@ -624,7 +643,7 @@ export class QQBotService {
         contextType,
         targetId,
         content: chunks[i],
-        replyTo: i === 0 ? msgId : undefined,
+        replyTo: i === 0 && msgId ? msgId : undefined,
       });
     }
   }
