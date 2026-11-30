@@ -329,8 +329,9 @@ describe("动作签名提取与高危原语限制", () => {
     expect(extractActionSignature("docker compose up -d")).toBe("docker compose up *");
     expect(extractActionSignature("docker restart web")).toBe("docker restart *");
     expect(extractActionSignature("pm2 restart all")).toBe("pm2 restart *");
-    expect(extractActionSignature("kubectl get pods")).toBe("kubectl get *");
-    expect(extractActionSignature("git status")).toBe("git status *");
+    // 只读命令无需审批，不产生可授权签名（签名仅来自 mutate 段落）。
+    expect(extractActionSignature("kubectl get pods")).toBeNull();
+    expect(extractActionSignature("git status")).toBeNull();
     expect(extractActionSignature("service nginx restart")).toBe("service * restart");
     expect(extractActionSignature("/opt/app/deploy.sh --now")).toBe("/opt/app/deploy.sh *");
   });
@@ -390,8 +391,8 @@ describe("动作签名提取与高危原语限制", () => {
     expect(extractActionSignature("docker logs app > /tmp/a.log")).toBeNull();
     expect(extractActionSignature("systemctl restart nginx > /tmp/a.log")).toBeNull();
     expect(extractActionSignature("cat /etc/hosts > /etc/hosts.bak")).toBeNull();
-    // 标准流重定向不影响只读签名判定
-    expect(extractActionSignature("docker ps > /dev/null")).toBe("docker ps *");
+    // 标准流重定向不产生写盘风险，但只读命令本身仍不生成可授权签名。
+    expect(extractActionSignature("docker ps > /dev/null")).toBeNull();
   });
 });
 

@@ -401,7 +401,7 @@ function scanWords(input: string): { words: string[]; writes: string[]; reads: s
 }
 
 /** 标准流重定向不视为写盘（`> /dev/null` / `/dev/stdout` / `/dev/stderr`）。 */
-function isDevNullPath(p: string): boolean {
+function isStandardStreamPath(p: string): boolean {
   const t = (p ?? "").trim();
   return t === "/dev/null" || t === "/dev/stdout" || t === "/dev/stderr";
 }
@@ -491,9 +491,21 @@ function stripWrappers(inputWords: string[]): StripResult {
       words = rest.slice(idx);
       continue;
     }
-    if (cmd === "printenv" || cmd === "export" || cmd === "set") {
-      // 环境变量 / shell 变量列举均为只读查询。
+    if (cmd === "printenv") {
+      // 环境变量列举为只读查询。
       words = [];
+      break;
+    }
+    if (cmd === "export") {
+      // 仅裸 `export` / `export -p` 是无副作用的变量列举；带赋值或其它参数会改变 shell 状态。
+      if (words.length === 1 || (words.length === 2 && words[1] === "-p")) {
+        words = [];
+      }
+      break;
+    }
+    if (cmd === "set") {
+      // 仅无参 `set` 是变量列举；带标志或位置参数会改变 shell 状态，交由风险定级处理。
+      if (words.length === 1) words = [];
       break;
     }
     if (cmd === "cd") {
@@ -756,40 +768,17 @@ const GIT_READ_SUBS = new Set([
   "describe",
   "blame",
   "tag",
-  "config",
 ]);
 
 const IP_READ_ACTIONS = new Set(["", "show", "list", "ls", "get"]);
 
-const SUPERVISORCTL_READ_SUBS = new Set(["status", "avail", "tail"]);
-
-const CADDY_READ_SUBS = new Set(["version", "list-modules", "environ", "validate"]);
-
-const PACKAGE_READ_SUBS = new Set([
-  "list",
-  "search",
-  "show",
-  "policy",
-  "depends",
-  "info",
-  "check",
-  "changelog",
-]);
-
-const NPM_READ_SUBS = new Set([
-  "list",
-  "ls",
-  "view",
-  "info",
-  "outdated",
-  "why",
-  "audit",
-  "doctor",
-  "prefix",
-  "root",
-  "bin",
-  "help",
-]);
+/** 保留只读子命令白名单的工具：未命中的子命令一律定级为变更操作。 */
+const READONLY_SUBCOMMANDS: Record<string, ReadonlySet<string>> = {
+  systemctl: SYSTEMCTL_READ_SUBS,
+  pm2: PM2_READ_SUBS,
+  kubectl: KUBECTL_READ_SUBS,
+  git: GIT_READ_SUBS,
+};
 
 function firstNonFlag(args: string[]): string | undefined {
   for (const a of args) {
@@ -933,9 +922,9 @@ function classifyCore(words: string[], state: AssessState, depth: number): void 
     return;
   }
 
-  if (cmd === "systemctl") {
-    const sub = (firstNonFlag(args) ?? "").toLowerCase();
-    if (!SYSTEMCTL_READ_SUBS.has(sub)) bump(state, "mutate");
+  const readonlySubs = READONLY_SUBCOMMANDS[cmd];
+  if (readonlySubs) {
+    if (!readonlySubs.has((firstNonFlag(args) ?? "").toLowerCase())) bump(state, "mutate");
     return;
   }
 
@@ -960,21 +949,6 @@ function classifyCore(words: string[], state: AssessState, depth: number): void 
     return;
   }
 
-  if (cmd === "pm2") {
-    if (!PM2_READ_SUBS.has((firstNonFlag(args) ?? "").toLowerCase())) bump(state, "mutate");
-    return;
-  }
-
-  if (cmd === "kubectl") {
-    if (!KUBECTL_READ_SUBS.has((firstNonFlag(args) ?? "").toLowerCase())) bump(state, "mutate");
-    return;
-  }
-
-  if (cmd === "git") {
-    if (!GIT_READ_SUBS.has((firstNonFlag(args) ?? "").toLowerCase())) bump(state, "mutate");
-    return;
-  }
-
   if (cmd === "ip") {
     const rest = args.filter((a) => !a.startsWith("-"));
     const obj = (rest[0] ?? "").toLowerCase();
@@ -989,13 +963,6 @@ function classifyCore(words: string[], state: AssessState, depth: number): void 
     return;
   }
 
-  if (cmd === "supervisorctl") {
-    if (!SUPERVISORCTL_READ_SUBS.has((firstNonFlag(args) ?? "").toLowerCase())) {
-      bump(state, "mutate");
-    }
-    return;
-  }
-
   if (cmd === "nginx") {
     if (args.includes("-s")) {
       bump(state, "mutate");
@@ -1006,20 +973,8 @@ function classifyCore(words: string[], state: AssessState, depth: number): void 
     return;
   }
 
-  if (cmd === "caddy") {
-    if (!CADDY_READ_SUBS.has((firstNonFlag(args) ?? "").toLowerCase())) bump(state, "mutate");
-    return;
-  }
-
-  if (["apt", "apt-get", "dnf", "yum", "apk"].includes(cmd)) {
-    if (!PACKAGE_READ_SUBS.has((firstNonFlag(args) ?? "").toLowerCase())) bump(state, "mutate");
-    return;
-  }
-
-  if (cmd === "npm" || cmd === "pnpm" || cmd === "yarn") {
-    if (!NPM_READ_SUBS.has((firstNonFlag(args) ?? "").toLowerCase())) bump(state, "mutate");
-    return;
-  }
+  // supervisorctl / caddy / 包管理器等仅在 signatureForWords 中提取动作签名，
+  // 风险定级统一归为变更操作（不提供只读子命令豁免）。
 
   // 未知命令保守定级为变更操作。
   bump(state, "mutate");
@@ -1039,7 +994,7 @@ function assessSegment(segment: string, state: AssessState, depth: number): void
   }
 
   const { words, writes } = scanWords(cleaned);
-  const fileWrites = writes.filter((t) => t && !isDevNullPath(t));
+  const fileWrites = writes.filter((t) => t && !isStandardStreamPath(t));
   if (fileWrites.length > 0) {
     // 文件写重定向一律为变更操作，且严禁凭主命令签名豁免。
     bump(state, "mutate");
@@ -1126,9 +1081,15 @@ const SUBCOMMAND_SIGNATURE_TOOLS = new Set([
   "git",
   "supervisorctl",
   "caddy",
+  "apt",
+  "apt-get",
+  "dnf",
+  "yum",
+  "apk",
+  "npm",
+  "pnpm",
+  "yarn",
 ]);
-
-const PACKAGE_MANAGERS = new Set(["apt", "apt-get", "dnf", "yum", "apk", "npm", "pnpm", "yarn"]);
 
 /** 单命令族（无子动作）签名工具：`mkdir *` / `cp *` / `rsync *` / `tar *`。 */
 const WHOLE_ACTION_TOOLS = new Set(["mkdir", "cp", "rsync", "tar"]);
@@ -1144,10 +1105,6 @@ function signatureForWords(words: string[]): string | null {
   }
 
   if (SUBCOMMAND_SIGNATURE_TOOLS.has(cmd)) {
-    const sub = firstNonFlag(args);
-    return sub ? `${cmd} ${sub} *` : null;
-  }
-  if (PACKAGE_MANAGERS.has(cmd)) {
     const sub = firstNonFlag(args);
     return sub ? `${cmd} ${sub} *` : null;
   }
@@ -1178,22 +1135,21 @@ function signatureForWords(words: string[]): string | null {
 }
 
 /**
- * 提取动作签名。对 `systemctl restart nginx` 这类多子命令工具返回二级通配签名
- * （`systemctl restart *`）；对 `rm`/`chmod`/`sh`/`python` 等高破坏半径原语返回 null，
- * 严禁生成宽泛通配授权；含文件写重定向的命令段同样不生成签名。
+ * 从已计算的风险状态导出唯一动作签名。
+ * 含无法签名的段落（高危原语 / 写盘重定向 / 嵌套执行）或签名不唯一时一律返回 null，
+ * 避免复合命令只取首段而生成过宽授权。
+ */
+export function actionSignatureFromRisk(state: HostCommandRiskResult): string | null {
+  if (state.unsignedNeeded || state.requiredSignatures.size !== 1) return null;
+  return [...state.requiredSignatures][0] ?? null;
+}
+
+/**
+ * 提取动作签名。签名完全派生自 `analyzeCommandRisk` 的风险分析结果：
+ * 仅当命令整体只产生一个可授权签名且不含未签名段落时返回该唯一签名，否则返回 null。
  */
 export function extractActionSignature(command: string): string | null {
-  const segments = splitTopLevel(command ?? "");
-  for (const segment of segments) {
-    const { cleaned } = extractNested(segment);
-    const { words, writes } = scanWords(cleaned);
-    if (writes.some((t) => t && !isDevNullPath(t))) continue;
-    const stripped = stripWrappers(words);
-    if (stripped.words.length === 0) continue;
-    const sig = signatureForWords(stripped.words);
-    if (sig) return sig;
-  }
-  return null;
+  return actionSignatureFromRisk(analyzeCommandRisk(command ?? "", []));
 }
 
 /**

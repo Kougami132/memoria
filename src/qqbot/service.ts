@@ -1,7 +1,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
 import type { AppDatabase } from "../db/database.ts";
-import type { HostApprovalRecord, OperationRiskTier } from "../../shared/types.ts";
+import {
+  normalizeOperationRiskTier,
+  type HostApprovalRecord,
+  type OperationRiskTier,
+} from "../../shared/types.ts";
 import { DEFAULT_GATEWAY_INTENTS, QQGateway, type QQGatewayDeps } from "./gateway.ts";
 
 export const MAX_QQ_MESSAGE_LENGTH = 4000;
@@ -14,7 +18,7 @@ const RISK_TIER_LABELS: Record<OperationRiskTier, string> = {
 };
 
 export function riskTierLabel(tier?: string | null): string {
-  return RISK_TIER_LABELS[tier as OperationRiskTier] ?? "变更操作";
+  return RISK_TIER_LABELS[normalizeOperationRiskTier(tier)];
 }
 
 export function splitMarkdown(content: string, limit = MAX_QQ_MESSAGE_LENGTH): string[] {

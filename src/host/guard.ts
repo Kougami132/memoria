@@ -10,14 +10,15 @@ import {
 } from "../../shared/types.ts";
 import { DEFAULT_HOST_DANGEROUS_PATTERNS } from "../db/database.ts";
 import {
+  actionSignatureFromRisk,
   analyzeCommandRisk,
   analyzeReadPathRisk,
   compilePatterns,
-  extractActionSignature,
 } from "./analyzer.ts";
 
 // 统一对外重导出：保持外部 `import { ... } from "../host/guard.ts"` 零破坏。
 export {
+  actionSignatureFromRisk,
   analyzeCommandRisk,
   analyzeReadPathRisk,
   compilePatterns,
@@ -146,8 +147,9 @@ export function analyzeHostOperation(input: AnalyzeHostOperationInput): HostOper
       : analyzeCommandRisk(input.command ?? "", forbiddenRegexes);
 
   const riskTier = riskState.risk;
+  // 直接复用同一份风险分析结果导出签名，避免二次词法扫描导致复合命令误生成宽泛签名。
   const actionSignature =
-    input.toolName === "host_read_log" ? null : extractActionSignature(input.command ?? "");
+    input.toolName === "host_read_log" ? null : actionSignatureFromRisk(riskState);
 
   let verdict: PolicyVerdict;
   let reason: HostOperationReason;

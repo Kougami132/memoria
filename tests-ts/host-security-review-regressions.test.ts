@@ -326,3 +326,112 @@ describe("修复点3：/v1 复用既有 web 会话 ID 不挂起、不越权", ()
     expect(blocked.items[0].command).toContain("systemctl restart nginx");
   });
 });
+
+// ------------------------------------------------------------------
+// 修复点6：移除越界的 observe 子命令豁免
+// ------------------------------------------------------------------
+describe("修复点6：observe 豁免不得越界到可写子命令", () => {
+  it("git config（含 --global 写入）不再视为只读观测", () => {
+    const a = assess("git config --global core.sshCommand 'ssh -i /tmp/key'", "guarded");
+    expect(a.riskTier).toBe("mutate");
+    expect(a.verdict).toBe("ask");
+    // 只读模式必须硬拦，不能借 observe 穿透。
+    expect(assess("git config --global core.sshCommand x", "observe_only").verdict).toBe("deny");
+  });
+
+  it("包管理器 / supervisorctl / caddy 的写动作一律定级 mutate", () => {
+    for (const cmd of [
+      "npm audit fix",
+      "npm audit",
+      "pnpm update",
+      "yarn add left-pad",
+      "apt-get install -y htop",
+      "dnf upgrade",
+      "yum update",
+      "apk add curl",
+      "supervisorctl tail -f app",
+      "caddy reload",
+    ]) {
+      const a = assess(cmd, "observe_only");
+      expect(a.riskTier).toBe("mutate");
+      expect(a.verdict).toBe("deny");
+    }
+  });
+
+  it("仅裸 export / export -p 与无参 set 是无副作用只读", () => {
+    for (const cmd of ["export", "export -p", "set"]) {
+      expect(assess(cmd, "observe_only").riskTier).toBe("observe");
+    }
+    for (const cmd of ["export FOO=bar", "export -n FOO", "set -e", "set -- a b"]) {
+      const a = assess(cmd, "observe_only");
+      expect(a.riskTier).toBe("mutate");
+      expect(a.verdict).toBe("deny");
+    }
+  });
+});
+
+// ------------------------------------------------------------------
+// 修复点7：复合命令不得误生成动作签名
+// ------------------------------------------------------------------
+describe("修复点7：复合命令 actionSignature 派生自统一风险分析", () => {
+  const composites = [
+    "docker logs app | tee /tmp/a.log",
+    "git status && rm -rf /tmp/x",
+    "mkdir /tmp/$(rm -rf /tmp/x)",
+    "docker logs app > /tmp/a.log",
+  ];
+
+  it("多段 / 写盘 / 嵌套执行的复合命令签名一律为 null", () => {
+    for (const cmd of composites) {
+      expect(extractActionSignature(cmd)).toBeNull();
+      expect(assess(cmd, "guarded").actionSignature).toBeNull();
+    }
+  });
+
+  it("单一 mutate 动作仍生成唯一签名", () => {
+    const a = assess("systemctl restart nginx", "guarded");
+    expect(a.actionSignature).toBe("systemctl restart *");
+    expect(extractActionSignature("systemctl restart nginx")).toBe("systemctl restart *");
+  });
+});
+
+// ------------------------------------------------------------------
+// 修复点8：历史会话 scope_json 存量画像自动降级
+// ------------------------------------------------------------------
+describe("修复点8：会话 scope_json 中存量 ops_trusted 自动降级", () => {
+  it("getConversation / listConversations 读取时归一化历史画像", () => {
+    const db = new AppDatabase(":memory:");
+    try {
+      const created = db.registerConversation({
+        durableId: 1,
+        title: "legacy-scope",
+        scope: {
+          kbIds: [],
+          hostIds: ["h1", "h2"],
+          hostSecurityModes: {},
+          hostSecurityProfiles: { h1: "ops_trusted", h2: "unrestricted" } as any,
+          webSearch: false,
+          subagentEnabled: true,
+        },
+      });
+      expect(created.scope.hostSecurityProfiles).toEqual({
+        h1: "guarded",
+        h2: "autonomous",
+      });
+
+      const reloaded = db.getConversation(created.id)!;
+      expect(reloaded.scope.hostSecurityProfiles).toEqual({
+        h1: "guarded",
+        h2: "autonomous",
+      });
+
+      const listed = db.listConversations().find((c) => c.id === created.id)!;
+      expect(listed.scope.hostSecurityProfiles).toEqual({
+        h1: "guarded",
+        h2: "autonomous",
+      });
+    } finally {
+      db.close();
+    }
+  });
+});

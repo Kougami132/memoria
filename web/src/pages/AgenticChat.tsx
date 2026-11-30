@@ -49,6 +49,7 @@ import {
   HOST_PROFILES as HOST_PROFILE_ORDER,
   PROFILE_BADGE_CLASS as HOST_PROFILE_BADGE,
   PROFILE_LABEL as HOST_PROFILE_LABEL,
+  normalizeSecurityProfile,
   resolveHostProfile,
   riskTierMeta,
 } from '@/lib/host-security'
@@ -1179,8 +1180,10 @@ export function AgenticChat() {
                 const host = hosts.find((h) => h.id === item.id)
                 if (!host) return null
                 const ceiling: HostSecurityProfile = resolveHostProfile(host)
-                const current: HostSecurityProfile =
-                  scope.hostSecurityProfiles?.[host.id] ?? ceiling
+                // 历史会话可能仍存 `ops_trusted` 等旧画像值，统一归一化后再作为下拉值。
+                const current: HostSecurityProfile = normalizeSecurityProfile(
+                  scope.hostSecurityProfiles?.[host.id] ?? ceiling,
+                )
                 const options = HOST_PROFILE_ORDER.filter(
                   (p) => api.PROFILE_RANK[p] <= api.PROFILE_RANK[ceiling],
                 )

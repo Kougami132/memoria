@@ -721,6 +721,47 @@ describe("AgenticChat.tsx 受控主机浮层与审批卡片", () => {
     expect(optionLabels).toEqual(["只读观测", "标准受控", "全权自治"]);
   });
 
+  it("历史会话存量 ops_trusted 在挂载下拉框中归一化为标准受控", async () => {
+    h.settings = { llm_model: "faux", default_provider: "faux" };
+    h.hosts = [makeHost({ security_profile: "guarded" })];
+    h.sessions = [
+      makeSession({
+        scope: {
+          kbIds: [],
+          hostIds: ["h1"],
+          hostSecurityModes: {},
+          hostSecurityProfiles: { h1: "ops_trusted" },
+          hostDynamicGrants: [],
+          webSearch: false,
+          subagentEnabled: true,
+        },
+      }),
+    ];
+    h.messages = [];
+    renderAt(
+      <Routes>
+        <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
+      </Routes>,
+      "/agentic-chat/s1",
+    );
+    await flush();
+    await flush();
+
+    const hostTrigger = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("受控主机"),
+    );
+    click(hostTrigger ?? null);
+    await flush();
+
+    const select = [...container.querySelectorAll("select")].find((s) =>
+      [...s.options].some((o) => o.textContent?.includes("收紧为")),
+    ) as HTMLSelectElement;
+    expect(select).toBeTruthy();
+    // 存量 ops_trusted 自动降级为 guarded，绝不能原样回显或提权。
+    expect(select.value).toBe("guarded");
+    expect([...select.options].map((o) => o.value)).toEqual(["observe_only", "guarded"]);
+  });
+
   it("审批卡片展示风险等级 / 三态按钮，拒绝原因正确回传且无跨目录警告条", async () => {
     h.settings = { llm_model: "faux", default_provider: "faux" };
     h.hosts = [makeHost({ security_profile: "guarded" })];
@@ -954,5 +995,22 @@ describe("Logs.tsx 主机审计 Tab 与深链接", () => {
     click(clearBtn ?? null);
     await flush();
     expect(h.clearHostAudits).toContain("h1");
+  });
+});
+
+// ------------------------------------------------------------------
+// QQBot 风险标签历史值归一化
+// ------------------------------------------------------------------
+describe("QQBot riskTierLabel 历史风险归一化", () => {
+  it("sensitive_read / 大写 OBSERVE / 空值映射只读查询，operate 映射变更操作", async () => {
+    const { riskTierLabel } = await import("../src/qqbot/service.ts");
+    expect(riskTierLabel("sensitive_read")).toBe("只读查询");
+    expect(riskTierLabel("OBSERVE")).toBe("只读查询");
+    expect(riskTierLabel("")).toBe("只读查询");
+    expect(riskTierLabel(null)).toBe("只读查询");
+    expect(riskTierLabel(undefined)).toBe("只读查询");
+    expect(riskTierLabel("operate")).toBe("变更操作");
+    expect(riskTierLabel("MUTATE")).toBe("变更操作");
+    expect(riskTierLabel("forbidden")).toBe("红线禁令");
   });
 });

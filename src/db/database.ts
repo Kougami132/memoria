@@ -66,6 +66,20 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+/**
+ * 归一化会话作用域：历史存量 `hostSecurityProfiles`（如 `ops_trusted` / `read_only`）
+ * 在读取时统一降级为三档画像，避免旧会话绕过新的 3×3 安全矩阵。
+ */
+function normalizeConversationScope(raw: unknown): ConversationScope {
+  const parsed =
+    raw && typeof raw === "object" ? (raw as Partial<ConversationScope>) : {};
+  const hostSecurityProfiles: Record<string, HostSecurityProfile> = {};
+  for (const [hostId, profile] of Object.entries(parsed.hostSecurityProfiles ?? {})) {
+    hostSecurityProfiles[hostId] = normalizeSecurityProfile(profile as string);
+  }
+  return { ...DEFAULT_SCOPE, ...parsed, hostSecurityProfiles };
+}
+
 export function maskSecret(value: string): string {
   if (!value) return "";
   if (value.length <= 8) return "******";
@@ -762,12 +776,13 @@ export class AppDatabase {
       | undefined;
 
     if (!row) return undefined;
-    let scope = { ...DEFAULT_SCOPE };
+    let parsedScope: unknown = DEFAULT_SCOPE;
     try {
-      scope = { ...DEFAULT_SCOPE, ...JSON.parse(row.scope_json) };
+      parsedScope = JSON.parse(row.scope_json);
     } catch {
       // ignore invalid JSON
     }
+    const scope = normalizeConversationScope(parsedScope);
     return {
       id: row.id,
       durableId: Number(row.durable_id),
