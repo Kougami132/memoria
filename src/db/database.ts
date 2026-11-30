@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { applySqliteMigrations, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
+  normalizeOperationRiskTier,
   normalizeSecurityProfile,
   type ConversationScope,
   type ConversationSummary,
@@ -14,7 +15,6 @@ import {
   type HostAuditLogItem,
   type HostAuditVerdict,
   type HostChannelKey,
-  type HostCustomRule,
   type HostSecurityMode,
   type HostSecurityProfile,
   type ModelProviderConfig,
@@ -31,29 +31,7 @@ const QQ_LOGS_TRIM_EVERY = 200;
 export const HOST_AUDIT_LOGS_MAX_ROWS = 10_000;
 const HOST_AUDIT_LOGS_TRIM_EVERY = 200;
 
-// 全局默认敏感路径守卫清单：命中即至少升为 sensitive_read。
-export const DEFAULT_HOST_SENSITIVE_PATHS = [
-  "/etc/shadow",
-  "/etc/gshadow",
-  "/etc/sudoers",
-  "/etc/sudoers.d/*",
-  "~/.ssh/*",
-  "*/.ssh/*",
-  "/etc/ssh/*_key",
-  "*.pem",
-  "*.key",
-  "*.p12",
-  "*.pfx",
-  ".env",
-  ".env.*",
-  "*/.env",
-  "*/.env.*",
-  "~/.aws/*",
-  "~/.kube/config",
-  "~/.docker/config.json",
-  "/proc/*/environ",
-];
-
+// 全局默认红线黑名单：命中即定级为 forbidden（红线禁令）。
 export const DEFAULT_HOST_DANGEROUS_PATTERNS = [
   String.raw`\brm\s+-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\s+(?:/|/\*|\.\.|\./\.\.)(?:\s|$)`,
   String.raw`\brm\s+-[a-zA-Z]*\s+(?:/|/\*)(?:\s|$)`,
@@ -440,6 +418,14 @@ export class AppDatabase {
       }
     }
 
+    // 存量 `ops_trusted`（运维免批）一律向安全侧降级为 `guarded`，绝不越权升为 `autonomous`。
+    // 幂等执行：物理旧列保留默认值，不做破坏性重建。
+    this.raw.exec(
+      `UPDATE hosts
+       SET security_profile = 'guarded', security_mode = 'ask_confirmation', safe_mode = 0
+       WHERE security_profile = 'ops_trusted'`,
+    );
+
     this.ensureDefaultProvider();
   }
 
@@ -505,8 +491,6 @@ export class AppDatabase {
       vault_sync_interval_minutes: overrides.vault_sync_interval_minutes ?? "15",
       host_dangerous_patterns:
         overrides.host_dangerous_patterns ?? JSON.stringify(DEFAULT_HOST_DANGEROUS_PATTERNS),
-      host_sensitive_paths:
-        overrides.host_sensitive_paths ?? JSON.stringify(DEFAULT_HOST_SENSITIVE_PATHS),
       enable_web_search:
         overrides.enable_web_search ?? (process.env.ENABLE_WEB_SEARCH === "true" ? "true" : "false"),
       web_search_provider: overrides.web_search_provider ?? process.env.WEB_SEARCH_PROVIDER ?? "duckduckgo",
@@ -1042,15 +1026,11 @@ export class AppDatabase {
     auth_type?: "password" | "key";
     credential?: string;
     proxy_url?: string;
-    default_cwd?: string;
     description?: string;
     tags?: string[];
     safe_mode?: boolean;
     security_mode?: HostSecurityMode;
     security_profile?: HostSecurityProfile;
-    writable_paths?: string[];
-    sensitive_paths?: string[];
-    custom_rules?: HostCustomRule[];
     allowed_channels?: HostChannelKey[];
     timeout_seconds?: number;
   }) {
@@ -1076,11 +1056,10 @@ export class AppDatabase {
     this.raw
       .prepare(
         `INSERT INTO hosts (
-          id, name, host, port, username, auth_type, credential, proxy_url, default_cwd,
+          id, name, host, port, username, auth_type, credential, proxy_url,
           description, tags_json, safe_mode, security_mode, security_profile,
-          writable_paths_json, sensitive_paths_json, custom_rules_json, allowed_channels_json,
-          timeout_seconds, status, os_info, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inactive', '', ?, ?)`,
+          allowed_channels_json, timeout_seconds, status, os_info, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inactive', '', ?, ?)`,
       )
       .run(
         id,
@@ -1091,15 +1070,11 @@ export class AppDatabase {
         input.auth_type ?? "password",
         input.credential ?? "",
         input.proxy_url ?? "",
-        input.default_cwd ?? "",
         input.description ?? "",
         JSON.stringify(input.tags ?? []),
         safeMode ? 1 : 0,
         securityMode,
         securityProfile,
-        JSON.stringify(input.writable_paths ?? ["/tmp"]),
-        JSON.stringify(input.sensitive_paths ?? []),
-        JSON.stringify(input.custom_rules ?? []),
         JSON.stringify(input.allowed_channels ?? ["web", "qq_private"]),
         input.timeout_seconds ?? 30,
         now,
@@ -1276,9 +1251,8 @@ export class AppDatabase {
       host_name: String(r.host_name),
       tool_name: String(r.tool_name),
       command: String(r.command),
-      risk_tier: r.risk_tier as OperationRiskTier,
+      risk_tier: normalizeOperationRiskTier(r.risk_tier),
       action_signature: r.action_signature ?? null,
-      crosses_writable_boundary: Boolean(r.crosses_writable_boundary),
       status: r.status as HostApprovalStatus,
       decision_scope: (r.decision_scope ?? null) as HostApprovalDecisionScope | null,
       reject_reason: r.reject_reason ?? null,
@@ -1316,7 +1290,6 @@ export class AppDatabase {
     command: string;
     riskTier: OperationRiskTier;
     actionSignature?: string | null;
-    crossesWritableBoundary?: boolean;
     expiresAt: number;
   }): HostApprovalRecord {
     const now = Date.now();
@@ -1329,7 +1302,7 @@ export class AppDatabase {
         .prepare(
           `UPDATE host_approvals SET
              child_conversation_id = ?, host_id = ?, host_name = ?, tool_name = ?, command = ?,
-             risk_tier = ?, action_signature = ?, crosses_writable_boundary = ?,
+             risk_tier = ?, action_signature = ?,
              status = 'pending', decision_scope = NULL, reject_reason = NULL,
              created_at = ?, expires_at = ?, decided_at = NULL
            WHERE id = ?`,
@@ -1342,7 +1315,6 @@ export class AppDatabase {
           input.command,
           input.riskTier,
           input.actionSignature ?? null,
-          input.crossesWritableBoundary ? 1 : 0,
           now,
           input.expiresAt,
           existing.id,
@@ -1355,9 +1327,9 @@ export class AppDatabase {
       .prepare(
         `INSERT INTO host_approvals (
            id, conversation_id, child_conversation_id, tool_call_id, host_id, host_name, tool_name,
-           command, risk_tier, action_signature, crosses_writable_boundary, status,
+           command, risk_tier, action_signature, status,
            decision_scope, reject_reason, created_at, expires_at, decided_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, NULL)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, NULL)`,
       )
       .run(
         id,
@@ -1370,7 +1342,6 @@ export class AppDatabase {
         input.command,
         input.riskTier,
         input.actionSignature ?? null,
-        input.crossesWritableBoundary ? 1 : 0,
         now,
         input.expiresAt,
       );
@@ -1435,8 +1406,8 @@ export class AppDatabase {
       host_name: String(r.host_name),
       tool_name: String(r.tool_name),
       command: String(r.command),
-      risk_tier: r.risk_tier as OperationRiskTier,
-      effective_profile: r.effective_profile as HostSecurityProfile,
+      risk_tier: normalizeOperationRiskTier(r.risk_tier),
+      effective_profile: normalizeSecurityProfile(r.effective_profile),
       verdict: r.verdict as HostAuditVerdict,
       approval_id: r.approval_id ?? null,
       reject_reason: r.reject_reason ?? null,
@@ -1522,8 +1493,15 @@ export class AppDatabase {
       args.push(params.channel);
     }
     if (params?.riskTier) {
-      clauses.push("risk_tier = ?");
-      args.push(params.riskTier);
+      // 历史兼容：`operate` 归入 `mutate`，`sensitive_read` 归入 `observe`。
+      const tier = normalizeOperationRiskTier(params.riskTier);
+      if (tier === "mutate") {
+        clauses.push("risk_tier IN ('mutate', 'operate')");
+      } else if (tier === "observe") {
+        clauses.push("risk_tier IN ('observe', 'sensitive_read')");
+      } else {
+        clauses.push("risk_tier = 'forbidden'");
+      }
     }
     if (params?.verdict) {
       clauses.push("verdict = ?");
@@ -1613,15 +1591,11 @@ export class AppDatabase {
       credential_set: Boolean(r.credential),
       proxy_url: r.proxy_url ? r.proxy_url.replace(/:\/\/([^:@]+):([^@]+)@/, "://$1:******@") : "",
       proxy_url_set: Boolean(r.proxy_url),
-      default_cwd: r.default_cwd || "",
       description: r.description || "",
       tags,
       safe_mode: Boolean(r.safe_mode),
       security_mode: (r.security_mode || "ask_confirmation") as HostSecurityMode,
       security_profile: normalizeSecurityProfile(r.security_profile ?? r.security_mode, Boolean(r.safe_mode)),
-      writable_paths: this.parseJsonArray<string>(r.writable_paths_json, ["/tmp"]),
-      sensitive_paths: this.parseJsonArray<string>(r.sensitive_paths_json, []),
-      custom_rules: this.parseJsonArray<HostCustomRule>(r.custom_rules_json, []),
       allowed_channels: this.parseJsonArray<HostChannelKey>(r.allowed_channels_json, ["web", "qq_private"]),
       timeout_seconds: Number.isFinite(Number(r.timeout_seconds)) ? Number(r.timeout_seconds) : 30,
       status: (r.status || "inactive") as "active" | "inactive" | "error",

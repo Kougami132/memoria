@@ -63,7 +63,7 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
       name: "OPS",
       host: "10.0.0.2",
       username: "root",
-      security_profile: "ops_trusted",
+      security_profile: "autonomous",
     });
 
     // 尝试把 observe_only 主机提权到 autonomous：被强制钳制在 observe_only。
@@ -86,7 +86,7 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
     expect(conv.scope.hostSecurityProfiles[host.id]).toBe("observe_only");
     expect(conv.scope.hostSecurityProfiles[opsHost.id]).toBe("observe_only");
 
-    // 用 ops_trusted 主机验证“收紧即清空动态授权”（其上限允许初始 ops_trusted，再降为 observe_only）。
+    // 用 autonomous 主机验证“收紧即清空动态授权”（其上限允许初始 autonomous，再降为 observe_only）。
     const opsConvRes = await app.request("/api/conversations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -96,14 +96,14 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
           kbIds: [],
           hostIds: [opsHost.id],
           hostSecurityModes: {},
-          hostSecurityProfiles: { [opsHost.id]: "ops_trusted" },
+          hostSecurityProfiles: { [opsHost.id]: "autonomous" },
           webSearch: false,
           subagentEnabled: true,
         },
       }),
     });
     const opsConv = (await opsConvRes.json()) as any;
-    expect(opsConv.scope.hostSecurityProfiles[opsHost.id]).toBe("ops_trusted");
+    expect(opsConv.scope.hostSecurityProfiles[opsHost.id]).toBe("autonomous");
 
     const seedGrant = {
       id: "g1",
@@ -151,7 +151,6 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
       name: "APP",
       host: "10.0.0.3",
       username: "ops",
-      default_cwd: "/var/www",
       security_profile: "guarded",
     });
 
@@ -364,7 +363,7 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
       host_name: "NAS-BUBBLE",
       command: "systemctl restart nginx",
     });
-    expect(typeof pendingList[0].crosses_writable_boundary).toBe("boolean");
+    expect(pendingList[0]).not.toHaveProperty("crosses_writable_boundary");
     expect(pendingList[0]).toHaveProperty("action_signature");
 
     // SSE：新连接应在初始快照阶段推送到该审批事件
@@ -496,13 +495,15 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
       conversationId: convKey,
       toolCallId: "qq_t1",
       toolName: "host_exec",
-      riskTier: "operate",
+      riskTier: "mutate",
       actionSignature: "systemctl restart *",
     });
 
     // 主动推送待审批提示
     expect(await waitFor(() => sent.some((s) => s.includes("主机操作待审批")))).toBe(true);
     expect(sent.join("\n")).toContain("systemctl restart nginx");
+    expect(sent.join("\n")).toContain("风险等级：变更操作");
+    expect(sent.join("\n")).not.toContain("跨出允许写入范围");
 
     // /approve session 三态口令
     const approve = await bot.handleInboundMessage({
@@ -559,7 +560,7 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
       hostName: "NAS",
       toolName: "host_exec",
       command: "systemctl restart nginx",
-      riskTier: "operate",
+      riskTier: "mutate",
       effectiveProfile: "guarded",
       verdict: "approved",
     });
@@ -573,6 +574,12 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
       effectiveProfile: "guarded",
       verdict: "blocked_channel",
     });
+    // 模拟历史版本写入的五级风险与四档画像。
+    db.raw
+      .prepare(
+        "UPDATE host_audit_logs SET risk_tier = 'operate', effective_profile = 'ops_trusted' WHERE command = 'systemctl restart nginx'",
+      )
+      .run();
 
     const all = (await (await app.request("/api/logs/hosts")).json()) as any;
     expect(all.total).toBe(3);
@@ -586,6 +593,15 @@ describe("工单03：Ceiling 钳制、Subagent 冒泡、多通道边界与审计
     ).json()) as any;
     expect(filtered.total).toBe(1);
     expect(filtered.items[0].command).toContain("systemctl restart nginx");
+    // 历史 operate 风险在读取时归一化为 mutate，且可按 mutate 筛选命中。
+    expect(filtered.items[0].risk_tier).toBe("mutate");
+    expect(filtered.items[0].effective_profile).toBe("guarded");
+
+    const mutateFiltered = (await (await app.request("/api/logs/hosts?risk_tier=mutate")).json()) as any;
+    expect(mutateFiltered.total).toBe(2);
+
+    const observeFiltered = (await (await app.request("/api/logs/hosts?risk_tier=observe")).json()) as any;
+    expect(observeFiltered.total).toBe(1);
 
     const searched = (await (await app.request("/api/logs/hosts?search=iptables")).json()) as any;
     expect(searched.total).toBe(1);

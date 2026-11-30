@@ -6,13 +6,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   PROFILE_RANK,
   clampProfileToCeiling,
+  normalizeOperationRiskTier,
   normalizeSecurityProfile,
   type HostSecurityProfile,
 } from "../shared/types.ts";
 import {
   AppDatabase,
   DEFAULT_HOST_DANGEROUS_PATTERNS,
-  DEFAULT_HOST_SENSITIVE_PATHS,
   HOST_AUDIT_LOGS_MAX_ROWS,
 } from "../src/db/database.ts";
 import { DEFAULT_GATEWAY_INTENTS, QQGateway } from "../src/qqbot/gateway.ts";
@@ -39,31 +39,46 @@ const LEGACY_HOSTS_SCHEMA = `
   );
 `;
 
-describe("主机安全画像领域类型与钳制工具", () => {
-  it("PROFILE_RANK 给出严格的安全等级序关系", () => {
+describe("主机安全画像与指令风险领域类型", () => {
+  it("PROFILE_RANK 给出严格的三档安全等级序关系", () => {
+    expect(PROFILE_RANK.observe_only).toBe(0);
+    expect(PROFILE_RANK.guarded).toBe(1);
+    expect(PROFILE_RANK.autonomous).toBe(2);
     expect(PROFILE_RANK.observe_only).toBeLessThan(PROFILE_RANK.guarded);
-    expect(PROFILE_RANK.guarded).toBeLessThan(PROFILE_RANK.ops_trusted);
-    expect(PROFILE_RANK.ops_trusted).toBeLessThan(PROFILE_RANK.autonomous);
+    expect(PROFILE_RANK.guarded).toBeLessThan(PROFILE_RANK.autonomous);
   });
 
-  it("normalizeSecurityProfile 将历史三级枚举归一化为四档画像", () => {
+  it("normalizeSecurityProfile 将历史枚举归一化为三档画像，ops_trusted 一律降级为 guarded", () => {
     expect(normalizeSecurityProfile("read_only")).toBe("observe_only");
     expect(normalizeSecurityProfile("ask_confirmation")).toBe("guarded");
     expect(normalizeSecurityProfile("unrestricted")).toBe("autonomous");
+    expect(normalizeSecurityProfile("ops_trusted")).toBe("guarded");
     expect(normalizeSecurityProfile(undefined, true)).toBe("observe_only");
     expect(normalizeSecurityProfile(undefined, false)).toBe("guarded");
     expect(normalizeSecurityProfile(null)).toBe("guarded");
     // 新画像枚举应原样透传（大小写不敏感）
-    expect(normalizeSecurityProfile("OPS_TRUSTED")).toBe("ops_trusted");
-    expect(normalizeSecurityProfile("guarded")).toBe("guarded");
+    expect(normalizeSecurityProfile("GUARDED")).toBe("guarded");
+    expect(normalizeSecurityProfile("observe_only")).toBe("observe_only");
+    expect(normalizeSecurityProfile("autonomous")).toBe("autonomous");
+  });
+
+  it("normalizeOperationRiskTier 将历史五级风险归一化为三级", () => {
+    expect(normalizeOperationRiskTier("forbidden")).toBe("forbidden");
+    expect(normalizeOperationRiskTier("mutate")).toBe("mutate");
+    expect(normalizeOperationRiskTier("operate")).toBe("mutate");
+    expect(normalizeOperationRiskTier("observe")).toBe("observe");
+    expect(normalizeOperationRiskTier("sensitive_read")).toBe("observe");
+    expect(normalizeOperationRiskTier("unknown")).toBe("observe");
+    expect(normalizeOperationRiskTier(undefined)).toBe("observe");
+    expect(normalizeOperationRiskTier(null)).toBe("observe");
   });
 
   it("clampProfileToCeiling 只允许向下收紧、绝不允许越限提权", () => {
     // 低上限主机 + 高会话入参 -> 钳制在主机上限
     expect(clampProfileToCeiling("observe_only", "autonomous")).toBe("observe_only");
-    expect(clampProfileToCeiling("guarded", "ops_trusted")).toBe("guarded");
+    expect(clampProfileToCeiling("guarded", "autonomous")).toBe("guarded");
     // 高上限主机 + 低会话入参 -> 会话收紧生效
-    expect(clampProfileToCeiling("ops_trusted", "observe_only")).toBe("observe_only");
+    expect(clampProfileToCeiling("autonomous", "observe_only")).toBe("observe_only");
     expect(clampProfileToCeiling("autonomous", "guarded")).toBe("guarded");
     // 无会话入参 -> 保持主机画像
     expect(clampProfileToCeiling("guarded", null)).toBe("guarded");
@@ -104,9 +119,11 @@ describe("hosts 增量列自动迁移与存量回填", () => {
       const columns = (db.raw.prepare(`PRAGMA table_info("hosts")`).all() as Array<{ name: string }>).map(
         (c) => c.name,
       );
+      // 物理旧列保留默认值，避免破坏性重建存量单文件数据库。
       expect(columns).toEqual(
         expect.arrayContaining([
           "security_profile",
+          "default_cwd",
           "writable_paths_json",
           "sensitive_paths_json",
           "custom_rules_json",
@@ -119,10 +136,12 @@ describe("hosts 增量列自动迁移与存量回填", () => {
       expect(readOnly.security_profile).toBe("observe_only");
       // 只读兼容字段保留，避免外部脚本断裂
       expect(readOnly.security_mode).toBe("read_only");
-      // 新列默认值
-      expect(readOnly.writable_paths).toEqual(["/tmp"]);
-      expect(readOnly.sensitive_paths).toEqual([]);
-      expect(readOnly.custom_rules).toEqual([]);
+      // 已废弃的单机目录/规则不再对外暴露
+      expect(readOnly).not.toHaveProperty("default_cwd");
+      expect(readOnly).not.toHaveProperty("writable_paths");
+      expect(readOnly).not.toHaveProperty("sensitive_paths");
+      expect(readOnly).not.toHaveProperty("custom_rules");
+      // 保留字段默认值
       expect(readOnly.allowed_channels).toEqual(["web", "qq_private"]);
       expect(readOnly.timeout_seconds).toBe(30);
 
@@ -133,12 +152,51 @@ describe("hosts 增量列自动迁移与存量回填", () => {
     }
   });
 
-  it("新库 createHost 支持写入完整画像与运维边界字段", () => {
+  it("存量 ops_trusted 主机在 initSchema 中幂等降级为 guarded", () => {
+    const dir = mkdtempSync(join(tmpdir(), "memoria-host-opstrusted-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "legacy-ops.db");
+
+    const first = new AppDatabase(dbPath);
+    const seeded = first.createHost({
+      name: "Legacy Ops",
+      host: "10.0.0.9",
+      username: "root",
+      security_profile: "guarded",
+    });
+    // 模拟旧版本写入的 ops_trusted 物理值（旧版本支持四档画像）。
+    first.raw
+      .prepare("UPDATE hosts SET security_profile = 'ops_trusted', security_mode = 'ask_confirmation', safe_mode = 0 WHERE id = ?")
+      .run(seeded.id);
+    first.close();
+
+    const reopened = new AppDatabase(dbPath);
+    try {
+      const row = reopened.raw
+        .prepare("SELECT security_profile, security_mode, safe_mode FROM hosts WHERE id = ?")
+        .get(seeded.id) as { security_profile: string; security_mode: string; safe_mode: number };
+      expect(row.security_profile).toBe("guarded");
+      expect(row.security_mode).toBe("ask_confirmation");
+      expect(Number(row.safe_mode)).toBe(0);
+      expect(reopened.getHost(seeded.id)!.security_profile).toBe("guarded");
+    } finally {
+      reopened.close();
+    }
+
+    // 再次打开保持幂等，不产生额外变化。
+    const again = new AppDatabase(dbPath);
+    try {
+      expect(again.getHost(seeded.id)!.security_profile).toBe("guarded");
+    } finally {
+      again.close();
+    }
+  });
+
+  it("新库 createHost 支持写入三档画像与通道字段，且不再暴露单机目录/规则", () => {
     const db = new AppDatabase(":memory:");
     try {
       const fresh = db.createHost({ name: "Fresh", host: "1.1.1.1", username: "root" });
       expect(fresh.security_profile).toBe("guarded");
-      expect(fresh.writable_paths).toEqual(["/tmp"]);
       expect(fresh.allowed_channels).toEqual(["web", "qq_private"]);
       expect(fresh.timeout_seconds).toBe(30);
 
@@ -146,21 +204,14 @@ describe("hosts 增量列自动迁移与存量回填", () => {
         name: "Ops",
         host: "2.2.2.2",
         username: "ubuntu",
-        security_profile: "ops_trusted",
-        writable_paths: ["/tmp", "/srv/app"],
-        sensitive_paths: ["/etc/acme/*"],
-        custom_rules: [{ id: "r1", pattern: "systemctl restart *", action: "allow" }],
+        security_profile: "autonomous",
         allowed_channels: ["web", "openai_api"],
         timeout_seconds: 120,
       });
-      expect(custom.security_profile).toBe("ops_trusted");
-      expect(custom.writable_paths).toEqual(["/tmp", "/srv/app"]);
-      expect(custom.sensitive_paths).toEqual(["/etc/acme/*"]);
-      expect(custom.custom_rules).toEqual([{ id: "r1", pattern: "systemctl restart *", action: "allow" }]);
+      expect(custom.security_profile).toBe("autonomous");
+      expect(custom.security_mode).toBe("unrestricted");
       expect(custom.allowed_channels).toEqual(["web", "openai_api"]);
       expect(custom.timeout_seconds).toBe(120);
-      // 历史兼容：ops_trusted 无对应旧枚举，回落到 ask_confirmation
-      expect(custom.security_mode).toBe("ask_confirmation");
     } finally {
       db.close();
     }
@@ -178,13 +229,14 @@ describe("host_approvals 幂等落库与重启续接语义", () => {
         hostName: "NAS",
         toolName: "host_exec",
         command: "systemctl restart nginx",
-        riskTier: "operate" as const,
+        riskTier: "mutate" as const,
         actionSignature: "systemctl restart *",
       };
       const expiresAt = Date.now() + 60_000;
       const first = db.upsertPendingApproval({ ...base, expiresAt });
       expect(first.status).toBe("pending");
       expect(first.action_signature).toBe("systemctl restart *");
+      expect(first.risk_tier).toBe("mutate");
 
       // 重复落库（同 call 且在有效期内）应复用原 id，且不覆盖原载荷
       const again = db.upsertPendingApproval({ ...base, command: "ignored change", expiresAt });
@@ -208,6 +260,31 @@ describe("host_approvals 幂等落库与重启续接语义", () => {
       expect(rearmed.status).toBe("pending");
       expect(rearmed.command).toBe("systemctl restart redis");
       expect(rearmed.decision_scope).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("历史 operate / sensitive_read 审批单读取时归一化为 mutate / observe", () => {
+    const db = new AppDatabase(":memory:");
+    try {
+      const seeded = db.upsertPendingApproval({
+        conversationId: "conv_legacy",
+        toolCallId: "call_legacy",
+        hostId: "h1",
+        hostName: "NAS",
+        toolName: "host_exec",
+        command: "systemctl restart nginx",
+        riskTier: "mutate",
+        expiresAt: Date.now() + 60_000,
+      });
+      db.raw
+        .prepare("UPDATE host_approvals SET risk_tier = 'operate' WHERE id = ?")
+        .run(seeded.id);
+
+      expect(db.getApprovalById(seeded.id)!.risk_tier).toBe("mutate");
+      expect(db.getApprovalByCall("conv_legacy", "call_legacy")!.risk_tier).toBe("mutate");
+      expect(db.listPendingApprovals({ conversationId: "conv_legacy" })[0].risk_tier).toBe("mutate");
     } finally {
       db.close();
     }
@@ -264,7 +341,7 @@ describe("host_audit_logs 写入、筛选、统计与容量裁剪", () => {
         ...base,
         channel: "qq_private",
         command: "systemctl restart nginx",
-        riskTier: "operate",
+        riskTier: "mutate",
         verdict: "approved",
       });
       db.logHostAudit({
@@ -279,7 +356,7 @@ describe("host_audit_logs 写入、筛选、统计与容量裁剪", () => {
       db.logHostAudit({
         ...base,
         command: "systemctl restart redis",
-        riskTier: "operate",
+        riskTier: "mutate",
         verdict: "session_granted",
       });
       db.logHostAudit({
@@ -287,7 +364,7 @@ describe("host_audit_logs 写入、筛选、统计与容量裁剪", () => {
         hostId: "h2",
         hostName: "Edge",
         command: "rm -rf /tmp/x",
-        riskTier: "mutate",
+        riskTier: "forbidden",
         verdict: "rejected",
       });
 
@@ -298,7 +375,8 @@ describe("host_audit_logs 写入、筛选、统计与容量裁剪", () => {
 
       expect(db.listHostAuditLogs({ hostId: "h1" }).total).toBe(3);
       expect(db.listHostAuditLogs({ channel: "web" }).total).toBe(3);
-      expect(db.listHostAuditLogs({ riskTier: "mutate" }).total).toBe(2);
+      expect(db.listHostAuditLogs({ riskTier: "mutate" }).total).toBe(3);
+      expect(db.listHostAuditLogs({ riskTier: "forbidden" }).total).toBe(1);
       expect(db.listHostAuditLogs({ verdict: "blocked_channel" }).total).toBe(1);
       expect(db.listHostAuditLogs({ search: "ls -la" }).total).toBe(1);
 
@@ -310,6 +388,58 @@ describe("host_audit_logs 写入、筛选、统计与容量裁剪", () => {
       expect(db.listHostAuditLogs().total).toBe(2);
       db.clearHostAuditLogs();
       expect(db.listHostAuditLogs().total).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("历史 operate / sensitive_read 审计按 mutate / observe 筛选命中且读取归一化", () => {
+    const db = new AppDatabase(":memory:");
+    try {
+      const base = {
+        channel: "web" as const,
+        hostId: "h1",
+        hostName: "NAS",
+        toolName: "host_exec",
+        durationMs: 1,
+      };
+      db.logHostAudit({
+        ...base,
+        command: "systemctl restart nginx",
+        riskTier: "mutate",
+        effectiveProfile: "guarded",
+        verdict: "approved",
+      });
+      db.logHostAudit({
+        ...base,
+        command: "cat .env",
+        riskTier: "observe",
+        effectiveProfile: "guarded",
+        verdict: "auto_allowed",
+      });
+
+      // 模拟历史版本写入的五级风险与四档画像。
+      db.raw
+        .prepare(
+          "UPDATE host_audit_logs SET risk_tier = 'operate', effective_profile = 'ops_trusted' WHERE command = 'systemctl restart nginx'",
+        )
+        .run();
+      db.raw
+        .prepare(
+          "UPDATE host_audit_logs SET risk_tier = 'sensitive_read' WHERE command = 'cat .env'",
+        )
+        .run();
+
+      const mutateHits = db.listHostAuditLogs({ riskTier: "mutate" });
+      expect(mutateHits.total).toBe(1);
+      expect(mutateHits.items[0].command).toBe("systemctl restart nginx");
+      expect(mutateHits.items[0].risk_tier).toBe("mutate");
+      expect(mutateHits.items[0].effective_profile).toBe("guarded");
+
+      const observeHits = db.listHostAuditLogs({ riskTier: "observe" });
+      expect(observeHits.total).toBe(1);
+      expect(observeHits.items[0].command).toBe("cat .env");
+      expect(observeHits.items[0].risk_tier).toBe("observe");
     } finally {
       db.close();
     }
@@ -346,43 +476,18 @@ describe("host_audit_logs 写入、筛选、统计与容量裁剪", () => {
   });
 });
 
-describe("全局安全默认值（敏感路径 / authorized_keys 红线 / QQ 群配置裁剪）", () => {
-  it("DEFAULT_HOST_SENSITIVE_PATHS 覆盖凭据与私钥关键路径", () => {
-    expect(DEFAULT_HOST_SENSITIVE_PATHS).toEqual(
-      expect.arrayContaining([
-        "/etc/shadow",
-        "/etc/gshadow",
-        "/etc/sudoers",
-        "/etc/sudoers.d/*",
-        "~/.ssh/*",
-        "*/.ssh/*",
-        "/etc/ssh/*_key",
-        "*.pem",
-        "*.key",
-        "*.p12",
-        "*.pfx",
-        ".env",
-        ".env.*",
-        "*/.env",
-        "*/.env.*",
-        "~/.aws/*",
-        "~/.kube/config",
-        "~/.docker/config.json",
-        "/proc/*/environ",
-      ]),
-    );
-  });
-
-  it("getEffectiveSettings().host_sensitive_paths 默认来自推荐清单且可被 override", () => {
+describe("全局安全默认值（红线黑名单 / 无全局敏感路径清单 / QQ 群配置裁剪）", () => {
+  it("getEffectiveSettings 不再下发 host_sensitive_paths，仅保留全局红线黑名单", () => {
     const db = new AppDatabase(":memory:");
     try {
       const eff = db.getEffectiveSettings();
-      const parsed = JSON.parse(eff.host_sensitive_paths) as string[];
-      expect(parsed).toEqual(DEFAULT_HOST_SENSITIVE_PATHS);
+      expect(eff).not.toHaveProperty("host_sensitive_paths");
+      const parsed = JSON.parse(eff.host_dangerous_patterns) as string[];
+      expect(parsed).toEqual(DEFAULT_HOST_DANGEROUS_PATTERNS);
 
-      db.setSetting("host_sensitive_paths", JSON.stringify(["/custom/secret"]));
-      const overridden = JSON.parse(db.getEffectiveSettings().host_sensitive_paths) as string[];
-      expect(overridden).toEqual(["/custom/secret"]);
+      db.setSetting("host_dangerous_patterns", JSON.stringify(["/custom/redline"]));
+      const overridden = JSON.parse(db.getEffectiveSettings().host_dangerous_patterns) as string[];
+      expect(overridden).toEqual(["/custom/redline"]);
     } finally {
       db.close();
     }

@@ -60,7 +60,6 @@ describe("M3: Controlled Hosts, AES-GCM Encryption, Proxy Tunneling & pi-durable
         auth_type: "password",
         credential: "my-super-secret-ssh-pass",
         proxy_url: "socks5://proxyuser:proxypass123@127.0.0.1:1080",
-        default_cwd: "/srv/app",
         security_mode: "ask_confirmation",
       }),
     });
@@ -299,7 +298,6 @@ describe("M3: Controlled Hosts, AES-GCM Encryption, Proxy Tunneling & pi-durable
       name: "App Server",
       host: "192.168.1.50",
       username: "ops",
-      default_cwd: "/var/www",
       security_mode: "ask_confirmation",
     });
 
@@ -386,7 +384,7 @@ describe("M3: Controlled Hosts, AES-GCM Encryption, Proxy Tunneling & pi-durable
     await conv!.waitForIdle(BACKGROUND_CONTEXT);
 
     expect(executedCommands.length).toBe(1);
-    expect(executedCommands[0].command).toBe("cd /var/www && systemctl restart nginx");
+    expect(executedCommands[0].command).toBe("systemctl restart nginx");
 
     const finalMsgs = await runtime.getConversationMessages(convId);
     expect(finalMsgs![1].content).toContain("已获批准并成功重启 Nginx");

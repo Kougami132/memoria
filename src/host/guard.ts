@@ -2,8 +2,6 @@ import {
   clampProfileToCeiling,
   normalizeSecurityProfile,
   profileToLegacyMode,
-  type HostApprovalRecord,
-  type HostCustomRule,
   type HostSecurityMode,
   type HostSecurityProfile,
   type OperationRiskTier,
@@ -16,7 +14,6 @@ import {
   analyzeReadPathRisk,
   compilePatterns,
   extractActionSignature,
-  type PathEvalContext,
 } from "./analyzer.ts";
 
 // 统一对外重导出：保持外部 `import { ... } from "../host/guard.ts"` 零破坏。
@@ -27,7 +24,6 @@ export {
   extractActionSignature,
   ensureNonInteractiveSudo,
   type HostCommandRiskResult,
-  type PathEvalContext,
 } from "./analyzer.ts";
 export {
   HostApprovalManager,
@@ -39,36 +35,23 @@ export type { HostApprovalRecord } from "../../shared/types.ts";
 
 export const MAX_OUTPUT_CHARS = 8000;
 
-/** 4×5 画像 × 风险等级默认裁决矩阵。 */
+/** 3×3 阶梯裁决矩阵：三档主机安全画像 × 三级指令风险。 */
 export const PROFILE_RISK_MATRIX: Record<
   HostSecurityProfile,
   Record<OperationRiskTier, PolicyVerdict>
 > = {
   observe_only: {
     observe: "allow",
-    sensitive_read: "deny",
-    operate: "deny",
     mutate: "deny",
     forbidden: "deny",
   },
   guarded: {
     observe: "allow",
-    sensitive_read: "ask",
-    operate: "ask",
-    mutate: "ask",
-    forbidden: "deny",
-  },
-  ops_trusted: {
-    observe: "allow",
-    sensitive_read: "ask",
-    operate: "allow",
     mutate: "ask",
     forbidden: "deny",
   },
   autonomous: {
     observe: "allow",
-    sensitive_read: "ask",
-    operate: "allow",
     mutate: "allow",
     forbidden: "deny",
   },
@@ -109,10 +92,6 @@ export interface HostOperationHostContext {
   securityProfile?: HostSecurityProfile | null;
   security_mode?: HostSecurityMode | null;
   safe_mode?: boolean | null;
-  defaultCwd?: string;
-  writablePaths?: string[];
-  sensitivePaths?: string[];
-  customRules?: HostCustomRule[];
 }
 
 export interface AnalyzeHostOperationInput {
@@ -124,7 +103,6 @@ export interface AnalyzeHostOperationInput {
   sessionProfile?: HostSecurityProfile | null;
   dynamicGrants?: SessionDynamicGrant[];
   globalDangerousPatterns?: string[];
-  globalSensitivePaths?: string[];
 }
 
 export type HostOperationReason =
@@ -140,33 +118,15 @@ export interface HostOperationAssessment {
   verdict: PolicyVerdict;
   reason: HostOperationReason;
   effectiveProfile: HostSecurityProfile;
-  crossesWritableBoundary: boolean;
   actionSignature: string | null;
-  sensitiveHit: boolean;
   interactive: { command: string; guidance: string } | null;
   matchedForbiddenPattern: string | null;
 }
 
-function ruleMatches(pattern: string, text: string): boolean {
-  const p = (pattern ?? "").trim();
-  if (!p) return false;
-  const lower = text.toLowerCase();
-  if (p.includes("*")) {
-    const re = new RegExp(
-      `^${p
-        .split("*")
-        .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        .join(".*")}$`,
-      "i",
-    );
-    return re.test(text);
-  }
-  return lower.startsWith(p.toLowerCase());
-}
-
 /**
- * 词法与路径级主机操作安全评估引擎。
- * 统一裁决 `host_exec`（命令）与 `host_read_log`（目标文件路径）。
+ * 词法级主机操作安全评估引擎。
+ * 统一裁决 `host_exec`（命令）与 `host_read_log`（目标文件路径），
+ * 按 3×3 画像 × 风险矩阵给出 allow / ask / deny。
  */
 export function analyzeHostOperation(input: AnalyzeHostOperationInput): HostOperationAssessment {
   const host = input.host ?? {};
@@ -176,64 +136,18 @@ export function analyzeHostOperation(input: AnalyzeHostOperationInput): HostOper
   );
   const effectiveProfile = clampProfileToCeiling(hostProfile, input.sessionProfile ?? null);
 
-  const ctx: PathEvalContext = {
-    cwd: host.defaultCwd && host.defaultCwd.trim() ? host.defaultCwd : "/",
-    writablePaths: host.writablePaths && host.writablePaths.length > 0 ? host.writablePaths : ["/tmp"],
-    sensitivePaths: [...(input.globalSensitivePaths ?? []), ...(host.sensitivePaths ?? [])],
-  };
-
   const forbiddenRegexes = compilePatterns(
     input.globalDangerousPatterns ?? DEFAULT_HOST_DANGEROUS_PATTERNS,
   );
 
-  let matchText = "";
-  let riskState;
-  if (input.toolName === "host_read_log") {
-    const targetPath = (input.path ?? input.command ?? "").trim();
-    matchText = targetPath;
-    riskState = analyzeReadPathRisk(targetPath, ctx, forbiddenRegexes);
-  } else {
-    const command = input.command ?? "";
-    matchText = command;
-    riskState = analyzeCommandRisk(command, ctx, forbiddenRegexes);
-  }
+  const riskState =
+    input.toolName === "host_read_log"
+      ? analyzeReadPathRisk((input.path ?? input.command ?? "").trim(), forbiddenRegexes)
+      : analyzeCommandRisk(input.command ?? "", forbiddenRegexes);
 
   const riskTier = riskState.risk;
-  const crosses = riskState.crosses;
-  const actionSignature = input.toolName === "host_read_log" ? null : extractActionSignature(input.command ?? "");
-
-  // 单机自定义规则：deny > ask > allow（严格受全局 Forbidden 红线压制）。
-  const customRules = host.customRules ?? [];
-  let customDeny = false;
-  let customAsk = false;
-  let customAllow = false;
-  for (const rule of customRules) {
-    if (!ruleMatches(rule.pattern, matchText)) continue;
-    if (rule.action === "deny") customDeny = true;
-    else if (rule.action === "ask") customAsk = true;
-    else if (rule.action === "allow") customAllow = true;
-  }
-
-  const matrixVerdict = PROFILE_RISK_MATRIX[effectiveProfile][riskTier];
-
-  // observe_only 是只读观测硬上限：单机规则不得放行 sensitive_read / operate / mutate。
-  const observeOnlyLocked = effectiveProfile === "observe_only" && riskTier !== "observe";
-
-  // 敏感读取：命令级通用 allow（如 `cat *` / `tail *`）不得静默免审，
-  // 除非某条 allow 规则模式本身显式匹配了被判定为 sensitive_read 的目标路径。
-  const allowRuleMatchesSensitiveTarget =
-    riskTier === "sensitive_read" &&
-    customRules.some(
-      (rule) =>
-        rule.action === "allow" &&
-        riskState.sensitiveTargets.some((target) => ruleMatches(rule.pattern, target)),
-    );
-
-  const effectiveAsk = customAsk && !observeOnlyLocked;
-  const effectiveAllow =
-    customAllow &&
-    !observeOnlyLocked &&
-    !(riskTier === "sensitive_read" && !allowRuleMatchesSensitiveTarget);
+  const actionSignature =
+    input.toolName === "host_read_log" ? null : extractActionSignature(input.command ?? "");
 
   let verdict: PolicyVerdict;
   let reason: HostOperationReason;
@@ -244,35 +158,26 @@ export function analyzeHostOperation(input: AnalyzeHostOperationInput): HostOper
   } else if (riskState.interactive) {
     verdict = "deny";
     reason = "blocked_interactive";
-  } else if (customDeny) {
-    verdict = "deny";
-    reason = "blocked_policy";
-  } else if (effectiveAsk) {
-    verdict = "ask";
-    reason = "approval_required";
-  } else if (effectiveAllow) {
-    verdict = "allow";
-    reason = "allow";
-  } else if (matrixVerdict === "ask") {
-    const grants = (input.dynamicGrants ?? []).filter(
-      (g) => !host.id || g.hostId === host.id,
-    );
-    const grantSignatures = new Set(grants.map((g) => g.signature));
-    const grantsCover =
-      riskTier !== "sensitive_read" &&
-      !riskState.unsignedNeeded &&
-      riskState.requiredSignatures.size > 0 &&
-      [...riskState.requiredSignatures].every((sig) => grantSignatures.has(sig));
-    if (grantsCover) {
-      verdict = "allow";
-      reason = "session_granted";
-    } else {
-      verdict = "ask";
-      reason = "approval_required";
-    }
   } else {
-    verdict = matrixVerdict;
-    reason = matrixVerdict === "deny" ? "blocked_policy" : "allow";
+    const matrixVerdict = PROFILE_RISK_MATRIX[effectiveProfile][riskTier];
+    if (matrixVerdict === "ask") {
+      const grants = (input.dynamicGrants ?? []).filter((g) => !host.id || g.hostId === host.id);
+      const grantSignatures = new Set(grants.map((g) => g.signature));
+      const grantsCover =
+        !riskState.unsignedNeeded &&
+        riskState.requiredSignatures.size > 0 &&
+        [...riskState.requiredSignatures].every((sig) => grantSignatures.has(sig));
+      if (grantsCover) {
+        verdict = "allow";
+        reason = "session_granted";
+      } else {
+        verdict = "ask";
+        reason = "approval_required";
+      }
+    } else {
+      verdict = matrixVerdict;
+      reason = matrixVerdict === "deny" ? "blocked_policy" : "allow";
+    }
   }
 
   return {
@@ -280,9 +185,7 @@ export function analyzeHostOperation(input: AnalyzeHostOperationInput): HostOper
     verdict,
     reason,
     effectiveProfile,
-    crossesWritableBoundary: crosses,
     actionSignature,
-    sensitiveHit: riskState.sensitiveHit,
     interactive: riskState.interactive,
     matchedForbiddenPattern: riskState.forbiddenMatch,
   };
@@ -299,13 +202,8 @@ export interface CommandGuardOptions {
   maxOutputChars?: number;
   hostId?: string;
   profile?: HostSecurityProfile;
-  defaultCwd?: string;
-  writablePaths?: string[];
-  sensitivePaths?: string[];
-  customRules?: HostCustomRule[];
   sessionProfile?: HostSecurityProfile | null;
   dynamicGrants?: SessionDynamicGrant[];
-  globalSensitivePaths?: string[];
 }
 
 export class CommandGuard {
@@ -316,7 +214,6 @@ export class CommandGuard {
   readonly hostContext: HostOperationHostContext;
   private readonly sessionProfile: HostSecurityProfile | null;
   private readonly dynamicGrants: SessionDynamicGrant[];
-  private readonly globalSensitivePaths: string[];
 
   constructor(options?: CommandGuardOptions) {
     if (options?.securityMode) {
@@ -334,14 +231,9 @@ export class CommandGuard {
       securityProfile: options?.profile,
       security_mode: options?.securityMode,
       safe_mode: options?.safeMode,
-      defaultCwd: options?.defaultCwd ?? "/",
-      writablePaths: options?.writablePaths ?? ["/tmp"],
-      sensitivePaths: options?.sensitivePaths ?? [],
-      customRules: options?.customRules ?? [],
     };
     this.sessionProfile = options?.sessionProfile ?? null;
     this.dynamicGrants = options?.dynamicGrants ?? [];
-    this.globalSensitivePaths = options?.globalSensitivePaths ?? [];
   }
 
   analyze(command: string): HostOperationAssessment {
@@ -352,7 +244,6 @@ export class CommandGuard {
       sessionProfile: this.sessionProfile,
       dynamicGrants: this.dynamicGrants,
       globalDangerousPatterns: this.dangerousPatterns,
-      globalSensitivePaths: this.globalSensitivePaths,
     });
   }
 
@@ -377,7 +268,7 @@ export class CommandGuard {
         );
       }
       throw new CommandSafetyViolation(
-        `Command execution blocked by host security profile '${assessment.effectiveProfile}': '${command}' classified as risk '${assessment.riskTier}'${assessment.crossesWritableBoundary ? " (crosses writable boundary)" : ""}`,
+        `Command execution blocked by host security profile '${assessment.effectiveProfile}': '${command}' classified as risk '${assessment.riskTier}'`,
       );
     }
 
@@ -399,7 +290,7 @@ export class CommandGuard {
 }
 
 /**
- * 解析旧接口下的主机安全模式：先归一化为四档画像，按主机画像上限钳制会话画像，
+ * 解析旧接口下的主机安全模式：先归一化为三档画像，按主机画像上限钳制会话画像，
  * 再转回历史三级兼容枚举，彻底堵死旧接口反向提权可能。
  */
 export function resolveHostSecurityMode(

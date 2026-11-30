@@ -34,7 +34,6 @@ export interface CreateApprovalParams {
   toolName?: string;
   riskTier?: OperationRiskTier;
   actionSignature?: string | null;
-  crossesWritableBoundary?: boolean;
   timeoutMs?: number;
 }
 
@@ -93,7 +92,7 @@ export class HostApprovalManager {
     const toolCallId = params.toolCallId ?? `auto_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const expiresAt = Date.now() + (params.timeoutMs ?? this.defaultTimeoutMs);
     const toolName = params.toolName ?? "host_exec";
-    const riskTier = params.riskTier ?? "operate";
+    const riskTier = params.riskTier ?? "mutate";
     const now = Date.now();
 
     if (this.db) {
@@ -118,7 +117,6 @@ export class HostApprovalManager {
         command: params.command,
         riskTier,
         actionSignature: params.actionSignature ?? null,
-        crossesWritableBoundary: params.crossesWritableBoundary ?? false,
         expiresAt,
       });
       const record = this.toManagerRecord(saved);
@@ -149,7 +147,6 @@ export class HostApprovalManager {
       command: params.command,
       risk_tier: riskTier,
       action_signature: params.actionSignature ?? null,
-      crosses_writable_boundary: params.crossesWritableBoundary ?? false,
       status: "pending",
       decision_scope: null,
       reject_reason: null,

@@ -1,10 +1,21 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
 import type { AppDatabase } from "../db/database.ts";
-import type { HostApprovalRecord } from "../../shared/types.ts";
+import type { HostApprovalRecord, OperationRiskTier } from "../../shared/types.ts";
 import { DEFAULT_GATEWAY_INTENTS, QQGateway, type QQGatewayDeps } from "./gateway.ts";
 
 export const MAX_QQ_MESSAGE_LENGTH = 4000;
+
+/** 全站统一的三级指令风险中文名称。 */
+const RISK_TIER_LABELS: Record<OperationRiskTier, string> = {
+  observe: "只读查询",
+  mutate: "变更操作",
+  forbidden: "红线禁令",
+};
+
+export function riskTierLabel(tier?: string | null): string {
+  return RISK_TIER_LABELS[tier as OperationRiskTier] ?? "变更操作";
+}
 
 export function splitMarkdown(content: string, limit = MAX_QQ_MESSAGE_LENGTH): string[] {
   if (limit <= 0) throw new Error("limit must be positive");
@@ -489,10 +500,9 @@ export class QQBotService {
     const lines = [
       "🔐 主机操作待审批",
       `主机：${record.host_name} (${record.host_id})`,
-      `风险等级：${record.risk_tier}`,
+      `风险等级：${riskTierLabel(record.risk_tier)}`,
       `指令：\`${record.command}\``,
       ...(record.action_signature ? [`同类操作签名：\`${record.action_signature}\``] : []),
-      ...(record.crosses_writable_boundary ? ["⚠️ 该操作跨出允许写入范围，请谨慎确认"] : []),
       "",
       "快捷回复：",
       "· /approve 允许本次",

@@ -5,16 +5,11 @@ import {
   normalizeSecurityProfile,
   profileToLegacyMode,
   type HostChannelKey,
-  type HostCustomRule,
   type HostSecurityMode,
   type HostSecurityProfile,
   type SessionDynamicGrant,
 } from "../../shared/types.ts";
-import {
-  DEFAULT_HOST_DANGEROUS_PATTERNS,
-  DEFAULT_HOST_SENSITIVE_PATHS,
-  type AppDatabase,
-} from "../db/database.ts";
+import { DEFAULT_HOST_DANGEROUS_PATTERNS, type AppDatabase } from "../db/database.ts";
 import { decryptSecret, encryptSecret } from "./crypto.ts";
 import {
   CommandGuard,
@@ -55,7 +50,6 @@ export type HostTransportRunner = (
     auth_type: "password" | "key";
     credential: string;
     proxy_url: string;
-    default_cwd: string;
   },
   command: string,
 ) => Promise<HostExecutionOutput>;
@@ -103,12 +97,6 @@ function clampTimeoutMs(value: number | undefined): number {
   if (n < MIN_HOST_TIMEOUT_MS) return MIN_HOST_TIMEOUT_MS;
   if (n > MAX_HOST_TIMEOUT_MS) return MAX_HOST_TIMEOUT_MS;
   return n;
-}
-
-/** 对含空格等特殊字符的 default_cwd 做安全 Shell 转义（简单路径保持原样）。 */
-function shellQuoteCwd(cwd: string): string {
-  if (/^[A-Za-z0-9_./~+-]+$/.test(cwd)) return cwd;
-  return `-- '${cwd.replace(/'/g, `'\\''`)}'`;
 }
 
 export async function executeSshCommand(
@@ -308,17 +296,6 @@ export class HostManager {
     return DEFAULT_HOST_DANGEROUS_PATTERNS;
   }
 
-  getSensitivePaths(): string[] {
-    const eff = this.db.getEffectiveSettings();
-    try {
-      const parsed = JSON.parse(eff.host_sensitive_paths);
-      if (Array.isArray(parsed)) return parsed;
-    } catch {
-      // ignore
-    }
-    return DEFAULT_HOST_SENSITIVE_PATHS;
-  }
-
   getDecryptedHost(hostId: string) {
     const row = this.db.raw.prepare("SELECT * FROM hosts WHERE id = ?").get(hostId) as
       | Record<string, any>
@@ -338,15 +315,11 @@ export class HostManager {
       auth_type: (row.auth_type || "password") as "password" | "key",
       credential: decryptSecret(row.credential),
       proxy_url: decryptSecret(row.proxy_url),
-      default_cwd: String(row.default_cwd || ""),
       description: String(row.description || ""),
       tags,
       safe_mode: Boolean(row.safe_mode),
       security_mode: (row.security_mode || profileToLegacyMode(securityProfile)) as HostSecurityMode,
       security_profile: securityProfile,
-      writable_paths: parseJsonArray<string>(row.writable_paths_json, ["/tmp"]),
-      sensitive_paths: parseJsonArray<string>(row.sensitive_paths_json, []),
-      custom_rules: parseJsonArray<HostCustomRule>(row.custom_rules_json, []),
       allowed_channels: parseJsonArray<HostChannelKey>(row.allowed_channels_json, ["web", "qq_private"]),
       timeout_seconds: Number.isFinite(Number(row.timeout_seconds)) ? Number(row.timeout_seconds) : 30,
       status: (row.status || "inactive") as "active" | "inactive" | "error",
@@ -368,16 +341,12 @@ export class HostManager {
       credential_set: Boolean(hostRecord.credential),
       proxy_url: maskProxyUrl(hostRecord.proxy_url),
       proxy_url_set: Boolean(hostRecord.proxy_url),
-      default_cwd: hostRecord.default_cwd,
       description: hostRecord.description,
       tags: hostRecord.tags,
       // 兼容字段（工单 03/04 前的调用方可能仍读取 security_mode / safe_mode）
       safe_mode: hostRecord.safe_mode,
       security_mode: hostRecord.security_mode,
       security_profile: hostRecord.security_profile,
-      writable_paths: hostRecord.writable_paths,
-      sensitive_paths: hostRecord.sensitive_paths,
-      custom_rules: hostRecord.custom_rules,
       allowed_channels: hostRecord.allowed_channels,
       timeout_seconds: hostRecord.timeout_seconds,
       status: hostRecord.status,
@@ -402,15 +371,11 @@ export class HostManager {
     auth_type?: "password" | "key";
     credential?: string;
     proxy_url?: string | null;
-    default_cwd?: string;
     description?: string;
     tags?: string[];
     safe_mode?: boolean;
     security_mode?: HostSecurityMode;
     security_profile?: HostSecurityProfile;
-    writable_paths?: string[];
-    sensitive_paths?: string[];
-    custom_rules?: HostCustomRule[];
     allowed_channels?: HostChannelKey[];
     timeout_seconds?: number;
   }) {
@@ -436,15 +401,11 @@ export class HostManager {
       auth_type: input.auth_type ?? "password",
       credential: encryptedCred,
       proxy_url: encryptedProxy,
-      default_cwd: input.default_cwd ?? "",
       description: input.description ?? "",
       tags: input.tags ?? [],
       safe_mode: profile === "observe_only",
       security_mode: secMode,
       security_profile: profile,
-      writable_paths: input.writable_paths,
-      sensitive_paths: input.sensitive_paths,
-      custom_rules: input.custom_rules,
       allowed_channels: input.allowed_channels,
       timeout_seconds: input.timeout_seconds,
     });
@@ -461,15 +422,11 @@ export class HostManager {
       auth_type?: "password" | "key";
       credential?: string;
       proxy_url?: string | null;
-      default_cwd?: string;
       description?: string;
       tags?: string[];
       safe_mode?: boolean;
       security_mode?: HostSecurityMode;
       security_profile?: HostSecurityProfile;
-      writable_paths?: string[];
-      sensitive_paths?: string[];
-      custom_rules?: HostCustomRule[];
       allowed_channels?: HostChannelKey[];
       timeout_seconds?: number;
       status?: "active" | "inactive" | "error";
@@ -514,9 +471,8 @@ export class HostManager {
       .prepare(
         `UPDATE hosts
          SET name = ?, host = ?, port = ?, username = ?, auth_type = ?, credential = ?,
-             proxy_url = ?, default_cwd = ?, description = ?, tags_json = ?,
+             proxy_url = ?, description = ?, tags_json = ?,
              safe_mode = ?, security_mode = ?, security_profile = ?,
-             writable_paths_json = ?, sensitive_paths_json = ?, custom_rules_json = ?,
              allowed_channels_json = ?, timeout_seconds = ?,
              status = ?, os_info = ?, updated_at = ?
          WHERE id = ?`,
@@ -529,15 +485,11 @@ export class HostManager {
         patch.auth_type ?? existing.auth_type,
         encryptedCred,
         encryptedProxy,
-        patch.default_cwd ?? existing.default_cwd,
         patch.description ?? existing.description,
         JSON.stringify(patch.tags ?? existing.tags),
         nextProfile === "observe_only" ? 1 : 0,
         nextSecMode,
         nextProfile,
-        JSON.stringify(patch.writable_paths ?? existing.writable_paths),
-        JSON.stringify(patch.sensitive_paths ?? existing.sensitive_paths),
-        JSON.stringify(patch.custom_rules ?? existing.custom_rules),
         JSON.stringify(patch.allowed_channels ?? existing.allowed_channels),
         patch.timeout_seconds ?? existing.timeout_seconds,
         patch.status ?? existing.status,
@@ -636,12 +588,7 @@ export class HostManager {
       securityMode: legacyMode,
       profile: host?.security_profile ?? normalizeSecurityProfile(legacyMode),
       dangerousPatterns: this.getDangerousPatterns(),
-      globalSensitivePaths: this.getSensitivePaths(),
       hostId,
-      defaultCwd: host?.default_cwd || "/",
-      writablePaths: host?.writable_paths ?? ["/tmp"],
-      sensitivePaths: host?.sensitive_paths ?? [],
-      customRules: host?.custom_rules ?? [],
       sessionProfile,
       dynamicGrants: extra?.dynamicGrants ?? [],
     });
@@ -661,11 +608,9 @@ export class HostManager {
       throw new Error(`Host ${hostId} not found`);
     }
 
-    let finalCmd = command;
-    if (host.default_cwd) {
-      finalCmd = `cd ${shellQuoteCwd(host.default_cwd)} && ${finalCmd}`;
-    }
-    finalCmd = ensureNonInteractiveSudo(finalCmd);
+    // SSH 直接在远端登录用户的默认家目录执行；多项目目录切换由命令串内的
+    // `cd <项目目录> && ...` 动态完成，不再前置拼接 default_cwd。
+    const finalCmd = ensureNonInteractiveSudo(command);
 
     if (this.customRunner) {
       const res = await this.customRunner(host, finalCmd);

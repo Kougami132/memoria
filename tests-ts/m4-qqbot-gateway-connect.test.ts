@@ -201,7 +201,7 @@ describe("QQ 审批不得跨会话越权", () => {
         conversationId: convKey,
         toolCallId: "t1",
         toolName: "host_exec",
-        riskTier: "operate",
+        riskTier: "mutate",
         actionSignature: "systemctl restart *",
       });
 

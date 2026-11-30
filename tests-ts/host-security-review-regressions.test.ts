@@ -8,10 +8,9 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import {
   DEFAULT_HOST_DANGEROUS_PATTERNS,
-  DEFAULT_HOST_SENSITIVE_PATHS,
   AppDatabase,
 } from "../src/db/database.ts";
-import { HostApprovalManager, analyzeHostOperation } from "../src/host/guard.ts";
+import { HostApprovalManager, analyzeHostOperation, extractActionSignature } from "../src/host/guard.ts";
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { createApp } from "../src/server/app.ts";
 import type { HostSecurityProfile, SessionDynamicGrant } from "../shared/types.ts";
@@ -19,23 +18,15 @@ import type { HostSecurityProfile, SessionDynamicGrant } from "../shared/types.t
 function assess(
   command: string,
   profile: HostSecurityProfile,
-  opts?: { rules?: Array<{ id: string; pattern: string; action: "allow" | "ask" | "deny" }>; grants?: SessionDynamicGrant[] },
+  opts?: { grants?: SessionDynamicGrant[] },
 ) {
   return analyzeHostOperation({
     toolName: "host_exec",
     command,
-    host: {
-      id: "h1",
-      securityProfile: profile,
-      defaultCwd: "/var/www",
-      writablePaths: ["/tmp"],
-      sensitivePaths: [],
-      customRules: opts?.rules ?? [],
-    },
+    host: { id: "h1", securityProfile: profile },
     sessionProfile: null,
     dynamicGrants: opts?.grants ?? [],
     globalDangerousPatterns: DEFAULT_HOST_DANGEROUS_PATTERNS,
-    globalSensitivePaths: DEFAULT_HOST_SENSITIVE_PATHS,
   });
 }
 
@@ -49,10 +40,16 @@ describe("修复点1：顶层单个 `&` 后台操作符参与子命令拆分", (
     expect(a.verdict).toBe("deny");
   });
 
-  it("`sleep 1 & cat /etc/shadow` 识别出敏感读取，guarded 进入审批而非只读放行", () => {
-    const a = assess("sleep 1 & cat /etc/shadow", "guarded");
-    expect(a.riskTier).toBe("sensitive_read");
+  it("`sleep 1 & systemctl restart nginx` 归并为 mutate，guarded 进入审批而非只读放行", () => {
+    const a = assess("sleep 1 & systemctl restart nginx", "guarded");
+    expect(a.riskTier).toBe("mutate");
     expect(a.verdict).toBe("ask");
+  });
+
+  it("`sleep 1 & cat /etc/shadow` 归并为只读查询（敏感读取等级已移除）", () => {
+    const a = assess("sleep 1 & cat /etc/shadow", "observe_only");
+    expect(a.riskTier).toBe("observe");
+    expect(a.verdict).toBe("allow");
   });
 
   it("`&&` / fd 重定向 `2>&1` / `&>` 不被误判为后台分隔符", () => {
@@ -61,8 +58,8 @@ describe("修复点1：顶层单个 `&` 后台操作符参与子命令拆分", (
     // 2>&1 是 fd 复制，不应被拆成 `echo hi` + `1`。
     expect(assess("echo hi 2>&1", "guarded").riskTier).toBe("observe");
     expect(assess("echo hi 2>&1", "guarded").verdict).toBe("allow");
-    // &> 是重定向操作符，`echo` 本身仍为 observe。
-    expect(assess("echo hi &> /tmp/out.log", "guarded").riskTier).toBe("operate");
+    // &> 是重定向操作符，写盘一律为 mutate。
+    expect(assess("echo hi &> /tmp/out.log", "guarded").riskTier).toBe("mutate");
   });
 });
 
@@ -80,7 +77,7 @@ describe("修复点2：HostApprovalManager 重启续接语义", () => {
         hostName: "NAS",
         toolName: "host_exec",
         command: "systemctl restart nginx",
-        riskTier: "operate",
+        riskTier: "mutate",
         expiresAt: Date.now() - 1_000,
       });
 
@@ -119,7 +116,7 @@ describe("修复点2：HostApprovalManager 重启续接语义", () => {
         hostId: "h1",
         hostName: "NAS",
         command: "systemctl restart nginx",
-        riskTier: "operate",
+        riskTier: "mutate",
         timeoutMs: 60_000,
       });
       expect(created).toEqual([first.id]);
@@ -180,35 +177,38 @@ describe("修复点2：HostApprovalManager 重启续接语义", () => {
 });
 
 // ------------------------------------------------------------------
-// 修复点 4：单机自定义 allow 规则不得击穿 observe_only / 敏感读取
+// 修复点 4：移除单机规则后，写盘重定向与红线禁令仍是硬边界
 // ------------------------------------------------------------------
-describe("修复点4：单机自定义 allow 规则的安全边界", () => {
-  it("observe_only 下 `cat *` allow 规则不得放行 /etc/shadow 敏感读取", () => {
-    const rules = [{ id: "r1", pattern: "cat *", action: "allow" as const }];
-    const a = assess("cat /etc/shadow", "observe_only", { rules });
-    expect(a.riskTier).toBe("sensitive_read");
-    expect(a.verdict).toBe("deny");
+describe("修复点4：写盘重定向与全局红线的安全边界", () => {
+  it("observe_only 下写盘重定向与服务变更一律硬拦", () => {
+    expect(assess("echo hi > /srv/app/x.log", "observe_only").verdict).toBe("deny");
+    expect(assess("systemctl restart nginx", "observe_only").verdict).toBe("deny");
   });
 
-  it("guarded/autonomous 下通用命令级 allow（cat *）不得静默放行敏感读取，至少走 ask", () => {
-    const rules = [{ id: "r1", pattern: "cat *", action: "allow" as const }];
-    for (const profile of ["guarded", "ops_trusted", "autonomous"] as const) {
-      const a = assess("cat /etc/shadow", profile, { rules });
-      expect(a.riskTier).toBe("sensitive_read");
-      expect(a.verdict).toBe("ask");
+  it("guarded/autonomous 下写盘重定向与高危原语仍需单条确认或红线拦截", () => {
+    for (const profile of ["guarded", "autonomous"] as const) {
+      const a = assess("docker logs app > /tmp/a.log", profile);
+      expect(a.riskTier).toBe("mutate");
+      // 含写重定向的段落不生成签名，guarded 下无法被会话授权豁免。
+      expect(extractActionSignature("docker logs app > /tmp/a.log")).toBeNull();
+      expect(assess("sed -i 's/a/b/' /tmp/x", profile).riskTier).toBe("mutate");
+      expect(assess("rm -rf /tmp/x", profile).riskTier).toBe("mutate");
     }
+    expect(assess("docker logs app > /tmp/a.log", "guarded").verdict).toBe("ask");
+    expect(assess("docker logs app > /tmp/a.log", "autonomous").verdict).toBe("allow");
   });
 
-  it("显式匹配敏感目标路径的 allow 规则可放行（如 *shadow*）", () => {
-    const rules = [{ id: "r1", pattern: "*shadow*", action: "allow" as const }];
-    const a = assess("cat /etc/shadow", "guarded", { rules });
-    expect(a.riskTier).toBe("sensitive_read");
-    expect(a.verdict).toBe("allow");
+  it("会话动态授权不得覆盖含写重定向的命令", () => {
+    const grants = [{ id: "g1", hostId: "h1", signature: "docker logs *", createdAt: Date.now() }];
+    const a = assess("docker logs app > /tmp/a.log", "guarded", { grants });
+    expect(a.verdict).toBe("ask");
   });
 
-  it("observe_only 下写/变更类 allow 规则同样不得突破只读上限", () => {
-    const rules = [{ id: "r1", pattern: "systemctl restart *", action: "allow" as const }];
-    expect(assess("systemctl restart nginx", "observe_only", { rules }).verdict).toBe("deny");
+  it("全局红线在 autonomous 下仍硬阻断", () => {
+    const a = assess("rm -rf /", "autonomous");
+    expect(a.riskTier).toBe("forbidden");
+    expect(a.verdict).toBe("deny");
+    expect(a.reason).toBe("blocked_forbidden");
   });
 });
 

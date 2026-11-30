@@ -487,15 +487,10 @@ export function createMemoriaExtensions(
       host: {
         id: targetHost.id,
         securityProfile: targetHost.security_profile,
-        defaultCwd: targetHost.default_cwd || "/",
-        writablePaths: targetHost.writable_paths ?? ["/tmp"],
-        sensitivePaths: targetHost.sensitive_paths ?? [],
-        customRules: targetHost.custom_rules ?? [],
       },
       sessionProfile: resolveSessionProfile(targetHost.id, profiles, modes),
       dynamicGrants: grants.filter((g) => g.hostId === targetHost.id),
       globalDangerousPatterns: hostManager.getDangerousPatterns(),
-      globalSensitivePaths: hostManager.getSensitivePaths(),
     });
 
     const auditBase = {
@@ -537,7 +532,7 @@ export function createMemoriaExtensions(
       }
       return deny(
         "blocked_policy",
-        `Command execution blocked by host security profile '${assessment.effectiveProfile}': '${commandLabel}' classified as risk '${assessment.riskTier}'${assessment.crossesWritableBoundary ? " (crosses writable boundary)" : ""}`,
+        `Command execution blocked by host security profile '${assessment.effectiveProfile}': '${commandLabel}' classified as risk '${assessment.riskTier}'`,
       );
     }
 
@@ -564,7 +559,6 @@ export function createMemoriaExtensions(
         command: commandLabel,
         riskTier: assessment.riskTier,
         actionSignature: assessment.actionSignature,
-        crossesWritableBoundary: assessment.crossesWritableBoundary,
       });
       approvalId = approval.id;
       const pendingDetails = {
@@ -576,7 +570,6 @@ export function createMemoriaExtensions(
         status: "pending_approval",
         risk_tier: assessment.riskTier,
         action_signature: assessment.actionSignature,
-        crosses_writable_boundary: assessment.crossesWritableBoundary,
       };
       await api.details(pendingDetails, context);
       const decision = await hostManager.approvalManager.waitForDecision(approval.id, context.abortSignal);
@@ -683,14 +676,13 @@ export function createMemoriaExtensions(
             hostProfile,
             resolveSessionProfile(h.id, profiles, modes),
           );
-          const writable = (h.writable_paths ?? []).join(",") || "/tmp";
           const interactiveNote = channel === "openai_api" ? "，无交互通道：不得请求人工审批" : "";
-          return `- [${h.id}] ${h.name} (${h.username}@${h.host}:${h.port}, effectiveProfile=${effective}, cwd=${h.default_cwd || "/"}, writable_paths=${writable}${interactiveNote})`;
+          return `- [${h.id}] ${h.name} (${h.username}@${h.host}:${h.port}, effectiveProfile=${effective}${interactiveNote})`;
         });
         return [
           `当前会话已挂载以下受控主机（通道=${channel}），可使用 host_exec 与 host_read_log 执行诊断：`,
           ...lines,
-          "执行准则：禁止使用裸 top/less/ping 等交互式命令，请改用批处理写法（如 top -b -n 1、ping -c 4）；需要人工确认的高危操作会进入审批流。",
+          "执行准则：SSH 命令默认在登录用户家目录执行，多项目目录切换请在命令内使用 `cd <目录> && ...`；禁止使用裸 top/less/ping 等交互式命令，请改用批处理写法（如 top -b -n 1、ping -c 4）；需要人工确认的高危操作会进入审批流。",
         ].join("\n");
       }),
     ],
@@ -698,7 +690,7 @@ export function createMemoriaExtensions(
       defineTool({
         name: "host_exec",
         description:
-          "在已授权的受控主机上执行 Shell 命令（受四档安全画像 × 五级风险矩阵、路径双守卫与审批流保护）",
+          "在已授权的受控主机上执行 Shell 命令（受三档安全画像 × 三级风险矩阵与审批流保护）",
         parameters: Type.Object({
           host_id: Type.String({ description: "目标受控主机 ID" }),
           command: Type.String({ description: "要执行的命令" }),
@@ -708,7 +700,7 @@ export function createMemoriaExtensions(
       }),
       defineTool({
         name: "host_read_log",
-        description: "安全读取受控主机上指定日志文件末尾若干行（统一路径守卫与审批保护）",
+        description: "安全读取受控主机上指定日志文件末尾若干行（受三档安全画像 × 三级风险矩阵与审批保护）",
         parameters: Type.Object({
           host_id: Type.String({ description: "目标受控主机 ID" }),
           path: Type.String({ description: "日志文件路径" }),

@@ -11,8 +11,10 @@ import type {
   HostSecurityMode,
   HostSecurityProfile,
   ModelProviderConfig,
+  OperationRiskTier,
   ThinkingLevel,
 } from "../../shared/types.ts";
+import { normalizeOperationRiskTier } from "../../shared/types.ts";
 import { maskSecret } from "../db/database.ts";
 import { createLogger, resolveLogPath } from "../logging.ts";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
@@ -178,11 +180,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
       db.setSetting("host_dangerous_patterns", JSON.stringify(body.host_dangerous_patterns));
     } else if (typeof body.host_dangerous_patterns === "string") {
       db.setSetting("host_dangerous_patterns", body.host_dangerous_patterns);
-    }
-    if (Array.isArray(body.host_sensitive_paths)) {
-      db.setSetting("host_sensitive_paths", JSON.stringify(body.host_sensitive_paths));
-    } else if (typeof body.host_sensitive_paths === "string") {
-      db.setSetting("host_sensitive_paths", body.host_sensitive_paths);
     }
     if (body.enable_web_search !== undefined) {
       db.setSetting("enable_web_search", String(Boolean(body.enable_web_search)));
@@ -618,7 +615,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         command: string;
         risk_tier: string;
         action_signature?: string | null;
-        crosses_writable_boundary: boolean;
       }) => {
         await stream.writeSSE({
           event: "tool_execution_update",
@@ -634,7 +630,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
               command: record.command,
               risk_tier: record.risk_tier,
               action_signature: record.action_signature ?? null,
-              crosses_writable_boundary: record.crosses_writable_boundary,
               status: "pending_approval",
             },
           }),
@@ -1021,15 +1016,11 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         auth_type: body.auth_type,
         credential: body.credential,
         proxy_url: body.proxy_url,
-        default_cwd: body.default_cwd,
         description: body.description,
         tags: body.tags,
         safe_mode: body.safe_mode,
         security_mode: body.security_mode as HostSecurityMode | undefined,
         security_profile: body.security_profile as HostSecurityProfile | undefined,
-        writable_paths: body.writable_paths,
-        sensitive_paths: body.sensitive_paths,
-        custom_rules: body.custom_rules,
         allowed_channels: body.allowed_channels as HostChannelKey[] | undefined,
         timeout_seconds: body.timeout_seconds,
       });
@@ -1057,15 +1048,11 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         auth_type: body.auth_type,
         credential: body.credential,
         proxy_url: body.proxy_url,
-        default_cwd: body.default_cwd,
         description: body.description,
         tags: body.tags,
         safe_mode: body.safe_mode,
         security_mode: body.security_mode as HostSecurityMode | undefined,
         security_profile: body.security_profile as HostSecurityProfile | undefined,
-        writable_paths: body.writable_paths,
-        sensitive_paths: body.sensitive_paths,
-        custom_rules: body.custom_rules,
         allowed_channels: body.allowed_channels as HostChannelKey[] | undefined,
         timeout_seconds: body.timeout_seconds,
         status: body.status,
@@ -1225,13 +1212,10 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     const offset = Math.max(0, Number(c.req.query("offset") || 0));
     const hostId = c.req.query("host_id") || undefined;
     const channel = (c.req.query("channel") || undefined) as HostChannelKey | undefined;
-    const riskTier = (c.req.query("risk_tier") || undefined) as
-      | "observe"
-      | "sensitive_read"
-      | "operate"
-      | "mutate"
-      | "forbidden"
-      | undefined;
+    const riskTierRaw = c.req.query("risk_tier") || undefined;
+    const riskTier: OperationRiskTier | undefined = riskTierRaw
+      ? normalizeOperationRiskTier(riskTierRaw)
+      : undefined;
     const verdict = (c.req.query("verdict") || undefined) as HostAuditLogItem["verdict"] | undefined;
     const search = c.req.query("search") || undefined;
     const result = db.listHostAuditLogs({ hostId, channel, riskTier, verdict, search, limit, offset });

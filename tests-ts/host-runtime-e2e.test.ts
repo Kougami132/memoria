@@ -110,7 +110,7 @@ async function respond(
   });
 }
 
-describe("工单05：host_read_log 端到端（observe_only 硬拦 / guarded·autonomous 审批 + 审计）", () => {
+describe("工单05：host_read_log 端到端（只读查询三档放行 + 输出凭据脱敏）", () => {
   let db: AppDatabase;
   let faux: FauxProviderHandle;
   let runtime: MemoriaAgentRuntime;
@@ -140,7 +140,7 @@ describe("工单05：host_read_log 端到端（observe_only 硬拦 / guarded·au
     await runtime?.close();
   });
 
-  it("observe_only 读取 /etc/shadow 被硬拦，落 blocked_policy 审计且不执行", async () => {
+  it("observe_only 读取 /etc/shadow 直接放行，落 auto_allowed/observe 审计且不触发审批", async () => {
     const host = runtime.hostManager.createHost({
       name: "RO-HOST",
       host: "10.0.0.11",
@@ -152,27 +152,25 @@ describe("工单05：host_read_log 端到端（observe_only 硬拦 / guarded·au
         [fauxToolCall("host_read_log", { host_id: host.id, path: "/etc/shadow" }, { id: "ro_shadow" })],
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage([fauxText("已按策略拦截")]),
+      fauxAssistantMessage([fauxText("读取完成")]),
     ]);
 
     const conv = await submitPrompt(ctx, host.id, "observe_only", "读取 /etc/shadow");
     await waitIdle(runtime, conv.durableId);
 
-    expect(ctx.executed.some((c) => c.includes("shadow"))).toBe(false);
+    // 移除静态敏感路径拦截后，纯读取在只读观测画像下也免批放行。
+    expect(ctx.executed.some((c) => c.includes("shadow"))).toBe(true);
+    expect(runtime.hostManager.approvalManager.listPendingApprovals(conv.id)).toHaveLength(0);
 
     const audits = db.listHostAuditLogs({ hostId: host.id });
-    const blocked = audits.items.find((a) => a.tool_name === "host_read_log");
-    expect(blocked).toBeTruthy();
-    expect(blocked!.risk_tier).toBe("sensitive_read");
-    expect(blocked!.verdict).toBe("blocked_policy");
-    expect(blocked!.effective_profile).toBe("observe_only");
-
-    const outputs = toolOutputs(await runtime.getConversationMessages(conv.id)).join("\n");
-    expect(outputs).toContain("blocked by host security profile");
-    expect(outputs).toContain("sensitive_read");
+    const readAudit = audits.items.find((a) => a.tool_name === "host_read_log");
+    expect(readAudit).toBeTruthy();
+    expect(readAudit!.risk_tier).toBe("observe");
+    expect(readAudit!.verdict).toBe("auto_allowed");
+    expect(readAudit!.effective_profile).toBe("observe_only");
   });
 
-  it("guarded / autonomous 读取 ssh 私钥与 .env 触发审批，批准后执行并落 approved 审计", async () => {
+  it("guarded / autonomous 读取 ssh 私钥与 .env 自动放行，返回输出与审计预览均被脱敏", async () => {
     const guarded = runtime.hostManager.createHost({
       name: "GUARDED-HOST",
       host: "10.0.0.12",
@@ -186,7 +184,13 @@ describe("工单05：host_read_log 端到端（observe_only 硬拦 / guarded·au
       security_profile: "autonomous",
     });
 
-    // guarded 读取 ~/.ssh/id_rsa
+    // 覆盖运行器返回含凭据的读取结果：只读命令无需审批，但输出必须脱敏。
+    runtime.hostManager.setCustomRunner(async (_host, cmd) => ({
+      exitCode: 0,
+      stdout: [`OK: ${cmd}`, "DB_PASSWORD=hunter2super", "Authorization: Bearer tok_live_9f8e7d"].join("\n"),
+      stderr: "",
+    }));
+
     faux.setResponses([
       fauxAssistantMessage(
         [fauxToolCall("host_read_log", { host_id: guarded.id, path: "~/.ssh/id_rsa" }, { id: "g_idrsa" })],
@@ -195,18 +199,17 @@ describe("工单05：host_read_log 端到端（observe_only 硬拦 / guarded·au
       fauxAssistantMessage([fauxText("读取完成")]),
     ]);
     const gConv = await submitPrompt(ctx, guarded.id, "guarded", "读取 ssh 私钥");
-    const gApproval = await waitPendingApproval(runtime, gConv.id);
-    const gRecord = runtime.hostManager.approvalManager.getApproval(gApproval)!;
-    expect(gRecord.risk_tier).toBe("sensitive_read");
-    expect(gRecord.tool_name).toBe("host_read_log");
-
-    expect((await respond(ctx, gApproval, { decision: "approve_once" })).status).toBe(200);
     await waitIdle(runtime, gConv.durableId);
-    expect(ctx.executed.some((c) => c.includes("id_rsa"))).toBe(true);
-    const gAudits = db.listHostAuditLogs({ hostId: guarded.id });
-    expect(gAudits.items.some((a) => a.verdict === "approved" && a.risk_tier === "sensitive_read")).toBe(true);
 
-    // autonomous 读取 .env 仍需审批（sensitive_read 对全档位 ask）
+    expect(runtime.hostManager.approvalManager.listPendingApprovals(gConv.id)).toHaveLength(0);
+    const gAudits = db.listHostAuditLogs({ hostId: guarded.id });
+    const gAudit = gAudits.items.find((a) => a.tool_name === "host_read_log")!;
+    expect(gAudit.risk_tier).toBe("observe");
+    expect(gAudit.verdict).toBe("auto_allowed");
+    expect(gAudit.output_preview ?? "").toContain("DB_PASSWORD=[REDACTED]");
+    expect(gAudit.output_preview ?? "").not.toContain("hunter2super");
+    expect(gAudit.output_preview ?? "").not.toContain("tok_live_9f8e7d");
+
     faux.setResponses([
       fauxAssistantMessage(
         [fauxToolCall("host_read_log", { host_id: autonomous.id, path: ".env" }, { id: "a_env" })],
@@ -215,15 +218,50 @@ describe("工单05：host_read_log 端到端（observe_only 硬拦 / guarded·au
       fauxAssistantMessage([fauxText("读取完成")]),
     ]);
     const aConv = await submitPrompt(ctx, autonomous.id, "autonomous", "读取 .env 文件");
-    const aApproval = await waitPendingApproval(runtime, aConv.id);
-    const aRecord = runtime.hostManager.approvalManager.getApproval(aApproval)!;
-    expect(aRecord.risk_tier).toBe("sensitive_read");
-
-    expect((await respond(ctx, aApproval, { decision: "approve_once" })).status).toBe(200);
     await waitIdle(runtime, aConv.durableId);
-    expect(ctx.executed.some((c) => c.includes(".env"))).toBe(true);
+
+    expect(runtime.hostManager.approvalManager.listPendingApprovals(aConv.id)).toHaveLength(0);
     const aAudits = db.listHostAuditLogs({ hostId: autonomous.id });
-    expect(aAudits.items.some((a) => a.verdict === "approved" && a.risk_tier === "sensitive_read")).toBe(true);
+    const aAudit = aAudits.items.find((a) => a.tool_name === "host_read_log")!;
+    expect(aAudit.risk_tier).toBe("observe");
+    expect(aAudit.verdict).toBe("auto_allowed");
+    expect(aAudit.output_preview ?? "").not.toContain("hunter2super");
+  });
+
+  it("guarded 下含写重定向的变更操作仍需审批，且不生成可免批的宽泛签名", async () => {
+    const host = runtime.hostManager.createHost({
+      name: "WRITE-HOST",
+      host: "10.0.0.16",
+      username: "ops",
+      security_profile: "guarded",
+    });
+    faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall(
+            "host_exec",
+            { host_id: host.id, command: "echo hi > /srv/app/x.log" },
+            { id: "g_write" },
+          ),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxText("写入完成")]),
+    ]);
+
+    const conv = await submitPrompt(ctx, host.id, "guarded", "写一个文件");
+    const approvalId = await waitPendingApproval(runtime, conv.id);
+    const record = runtime.hostManager.approvalManager.getApproval(approvalId)!;
+    expect(record.risk_tier).toBe("mutate");
+    expect(record.action_signature).toBeNull();
+    expect(record).not.toHaveProperty("crosses_writable_boundary");
+
+    expect((await respond(ctx, approvalId, { decision: "approve_once" })).status).toBe(200);
+    await waitIdle(runtime, conv.durableId);
+    expect(ctx.executed.some((c) => c.includes("> /srv/app/x.log"))).toBe(true);
+
+    const audits = db.listHostAuditLogs({ hostId: host.id });
+    expect(audits.items.some((a) => a.verdict === "approved" && a.risk_tier === "mutate")).toBe(true);
   });
 });
 
@@ -367,7 +405,7 @@ describe("工单05：基于同一磁盘 SQLite 文件模拟服务重启，幂等
       hostName: host.name,
       toolName: "host_exec",
       command: "systemctl restart nginx",
-      riskTier: "operate",
+      riskTier: "mutate",
       actionSignature: "systemctl restart *",
       expiresAt: Date.now() + 60_000,
     });

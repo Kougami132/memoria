@@ -1019,7 +1019,6 @@ export class MemoriaAgentRuntime {
           command: record.command,
           risk_tier: record.risk_tier,
           action_signature: record.action_signature ?? null,
-          crosses_writable_boundary: record.crosses_writable_boundary,
           status: "pending_approval",
         });
       }
@@ -1043,7 +1042,6 @@ export class MemoriaAgentRuntime {
         command: record.command,
         risk_tier: record.risk_tier,
         action_signature: record.action_signature ?? null,
-        crosses_writable_boundary: record.crosses_writable_boundary,
         status: "pending_approval",
       }));
       flushAssistantTurn(
