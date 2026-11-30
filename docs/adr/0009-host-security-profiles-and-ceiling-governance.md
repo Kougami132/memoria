@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted (Partially superseded by [ADR-0010](0010-host-security-policy-simplification.md): 4×5 matrix, sensitive path guard, per-host directory boundaries, and per-host custom rules simplified to a zero-path-config 3×3 matrix)
 
 ## Context
 

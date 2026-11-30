@@ -9,7 +9,7 @@
 **Memoria** 是一个基于 **`@earendil-works/pi-durable` 与单文件 `node:sqlite`** 构建的全栈 TypeScript **本地优先个人知识库与受控运维 AI Agent 平台**。它结合了：
 - **单文件 SQLite 混合检索 RAG（向量 + FTS5 BM25）与本地目录 / WebDAV Vault 自动同步**：构建零外部依赖的个人长短期外脑。
 - **持久化状态机 Agent 引擎（`pi-durable` Harness）**：支持多模型渠道切换、思考深度（Thinking Level）控制、会话级作用域开关（按需挂载知识库与主机）、运行中实时插话（`steer`）、自动上下文压缩（Compaction）与按需派生隔离的子智能体任务（Subagent）。
-- **安全受控的主机运维与基础设施连接器（Host Connector & Remote Execution）**：基于 `ssh2` 连接池与 HTTP CONNECT / SOCKS5 代理隧道，在四档 `HostSecurityProfile` 安全上限、五级指令风险语义评估、路径守卫、输出凭据脱敏与持久化审批/审计闭环约束下，实现对受控服务器的故障诊断与命令执行。
+- **安全受控的主机运维与基础设施连接器（Host Connector & Remote Execution）**：基于 `ssh2` 连接池与 HTTP CONNECT / SOCKS5 代理隧道，在三档 `HostSecurityProfile` 安全上限、三级指令风险词法评估、输出凭据脱敏与持久化审批/审计闭环约束下，实现对受控服务器的多项目故障诊断与命令执行。
 - **统一双向交互接入层**：
   - **Web SPA**：React 19 + Tailwind 控制台，基于 `pi-durable` 原生快照+增量流（`watchEvents`）实现断线/刷新无缝重连、折叠思考、流式工具与子会话追踪。
   - **OpenAI 兼容 API** (`/v1/chat/completions`)：供第三方客户端接入统一 Agent 能力（主机访问受单机通道暴露开关与无交互 Fail-Closed 策略保护）。
@@ -31,9 +31,9 @@
 | **知识库** | `KnowledgeBase` (`kb`) | 文档逻辑集合，支持 `upload`（手动上传 `.md`/`.txt`/`.pdf`/`.docx`）或 `vault`（绑定外部目录/WebDAV 自动同步）。 |
 | **知识库保险库** | `Vault` | 外部存储源绑定实体（Local 目录或 WebDAV），支持定时 SHA-256 增量扫描与自动重索引。 |
 | **文档与分块** | `Document` / `Chunk` | 知识库中的具体文件与切分片段，在 SQLite 中同时存储 `Float32Array` 向量 BLOB 与 `FTS5` 中文分词全文索引。 |
-| **受控主机** | `Host` | 通过 SSH 接入的受控计算节点，支持默认工作目录（`default_cwd`）、允许常规写入目录（`writable_paths`）、单机执行超时、通道暴露策略与代理隧道穿透。 |
+| **受控主机** | `Host` | 通过 SSH 接入的受控计算节点，支持安全画像上限、单机执行超时、通道暴露策略与代理隧道穿透，多项目目录切换由命令内动态完成。 |
 | **主机代理连接** | `HostProxy` (`proxy_url`) | 为受管主机建立的出口隧道，支持 `http://`、`https://`、`socks5://`、`socks5h://`（默认远程 DNS 解析），凭据经 AES-256-GCM 加密存储并脱敏回显。 |
-| **主机安全画像** | `HostSecurityProfile` | 主机不可突破的最高安全权限上限（Ceiling）：`observe_only`（只读观测）、`guarded`（标准受控·默认）、`ops_trusted`（运维免批）、`autonomous`（沙箱自治），可叠加单机自定义通配规则。 |
+| **主机安全画像** | `HostSecurityProfile` | 主机不可突破的最高安全权限上限（Ceiling）：`observe_only`（只读观测）、`guarded`（标准受控·默认）、`autonomous`（全权自治）。 |
 | **安全审批流** | `ApprovalFlow` | 命中需确认指令时，按 `(conversation_id, tool_call_id)` 持久化待审批单（支持 Subagent 向根父会话冒泡与 QQ 私聊实时推送），支持仅本次允许、基于动作签名的会话动态授权以及带指导原因拒绝。 |
 | **模型渠道** | `ModelProvider` | 在系统设置中配置的 LLM 对话厂商端点（OpenAI 兼容 / Anthropic / Gemini）、协议类型、API 密钥与模型列表，所有渠道在系统中平等治理，并支持在线可视化编辑。 |
 | **向量嵌入引擎** | `EmbeddingEngine` | 专供知识库 RAG 的向量化基座配置（`embedding_base_url`, `embedding_api_key`, `embedding_model`），与对话渠道正交解耦，可独立指向本地 Ollama 或外部嵌入服务。 |
@@ -93,4 +93,5 @@
 - **[ADR-0006](adr/0006-host-proxy-tunneling.md)**: 受控主机支持 `proxy_url`（HTTP CONNECT 与 SOCKS5 远程 DNS 解析）、凭据强加密与分层连通性诊断。
 - **[ADR-0007](adr/0007-pi-durable-typescript-rewrite.md)**: 全面重构为基于 `@earendil-works/pi-durable@1.1.0` 与单文件 `node:sqlite` 的全栈 TypeScript 架构；砍掉冗余 `Chat`/`Bots` 模块，统一为单主 Agent + 会话级作用域开关 + 按需 Subagent；向量与 BM25 检索收敛至单文件 SQLite（`Float32Array` BLOB + `FTS5`）。
 - **[ADR-0008](adr/0008-settings-orthogonality-and-provider-unification.md)**: 系统全局设置职责正交化（拆分独立向量嵌入、对话渠道与外部鉴权凭据）；多模型渠道平等化与在线编辑能力；Vault 笔记库同步管理收敛至知识库页面并补齐后台串行定时轮询器。
-- **[ADR-0009](adr/0009-host-security-profiles-and-ceiling-governance.md)** *(最新安全治理)*: 受控主机安全模型升级为四档 `HostSecurityProfile` 权限上限 × 五级指令风险矩阵 + 词法/路径双维守卫 + 动作签名动态授权 + 输出凭据脱敏 + 持久化审批与审计日志；同步将 QQ 通道彻底收敛为纯单人私聊（C2C），确立主机三通道显式暴露与 `/v1` 无头立即 Fail-Closed 机制。
+- **[ADR-0009](adr/0009-host-security-profiles-and-ceiling-governance.md)**: 建立主机权限上限（Ceiling）、词法级命令拆解、动作签名动态授权、输出凭据脱敏、持久化审批与审计日志闭环；同步将 QQ 通道彻底收敛为纯单人私聊（C2C），确立主机三通道显式暴露与 `/v1` 无头立即 Fail-Closed 机制（其中 4×5 矩阵与单机路径/规则部分已被 ADR-0010 简化取代）。
+- **[ADR-0010](adr/0010-host-security-policy-simplification.md)** *(最新安全策略简化)*: 面向多项目 VPS 真实运维场景移除 `default_cwd`、`writable_paths`、单机 `sensitive_paths`、单机 `custom_rules` 与全局敏感路径清单，将安全模型收敛为阶梯式「3 档主机安全画像（`只读观测` / `标准受控` / `全权自治`）× 3 级指令风险（`只读查询` / `变更操作` / `红线禁令`）」矩阵，并扩充会话动态授权的动作签名覆盖面。
