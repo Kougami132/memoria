@@ -95,3 +95,4 @@
 - **[ADR-0008](adr/0008-settings-orthogonality-and-provider-unification.md)**: 系统全局设置职责正交化（拆分独立向量嵌入、对话渠道与外部鉴权凭据）；多模型渠道平等化与在线编辑能力；Vault 笔记库同步管理收敛至知识库页面并补齐后台串行定时轮询器。
 - **[ADR-0009](adr/0009-host-security-profiles-and-ceiling-governance.md)**: 建立主机权限上限（Ceiling）、词法级命令拆解、动作签名动态授权、输出凭据脱敏、持久化审批与审计日志闭环；同步将 QQ 通道彻底收敛为纯单人私聊（C2C），确立主机三通道显式暴露与 `/v1` 无头立即 Fail-Closed 机制（其中 4×5 矩阵与单机路径/规则部分已被 ADR-0010 简化取代）。
 - **[ADR-0010](adr/0010-host-security-policy-simplification.md)** *(最新安全策略简化)*: 面向多项目 VPS 真实运维场景移除 `default_cwd`、`writable_paths`、单机 `sensitive_paths`、单机 `custom_rules` 与全局敏感路径清单，将安全模型收敛为阶梯式「3 档主机安全画像（`只读观测` / `标准受控` / `全权自治`）× 3 级指令风险（`只读查询` / `变更操作` / `红线禁令`）」矩阵，并扩充会话动态授权的动作签名覆盖面。
+- **[ADR-0011](adr/0011-host-endpoint-redaction.md)**: 在不区分模型渠道信任度、不影响排障便利性与其他模块的前提下，剥离 `controlled_hosts` 系统提示词中的 `username@host:port`，并对主机工具回显与连接异常中命中的 `hosts` 已登记主机地址（`[HOST:<主机别名>]`）及代理节点（`[REDACTED_PROXY]`）实施确定性单向脱敏。
