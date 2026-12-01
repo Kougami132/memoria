@@ -21,6 +21,7 @@ import {
   createProxyTunnelSocket,
   maskProxyUrl,
   mergeProxyUrl,
+  parseAndValidateProxyUrl,
   ProxyAuthError,
   ProxyServerUnreachableError,
   TargetUnreachableViaProxyError,
@@ -89,6 +90,157 @@ export function redactHostOutput(text: string | null | undefined): string {
   out = out.replace(/(Authorization\s*:\s*Bearer\s+)(\S+)/gi, "$1[REDACTED]");
 
   return out;
+}
+
+/** 受控主机 / 代理连接标识脱敏的输入目标（`hosts` 表登记记录的投影）。 */
+export interface HostEndpointTarget {
+  name: string;
+  host: string;
+  port?: number | null;
+  proxyUrl?: string | null;
+}
+
+/** 无需脱敏的回环与通配主机名（`127.0.0.0/8` 另行按网段判定）。 */
+const LOOPBACK_OR_UNSPECIFIED_HOSTNAMES = new Set([
+  "",
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "0.0.0.0",
+  "255.255.255.255",
+  "::",
+  "::1",
+  "0:0:0:0:0:0:0:0",
+  "0:0:0:0:0:0:0:1",
+]);
+
+/** 归一化连接标识主机串：去首尾空白、剥离外层方括号并转小写。 */
+function normalizeEndpointHost(raw: string | null | undefined): string {
+  if (raw === null || raw === undefined) return "";
+  let host = String(raw).trim().toLowerCase();
+  if (host.length > 1 && host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  return host;
+}
+
+/**
+ * 回环 / 通配地址豁免判定：主机自身回显（如 `127.0.0.1`、`localhost`、`::1`）属于
+ * 排障常态，脱敏会破坏模型对本地服务的分析，故一律不生成匹配项。
+ */
+export function isLoopbackOrUnspecifiedHost(raw: string | null | undefined): boolean {
+  const host = normalizeEndpointHost(raw);
+  if (LOOPBACK_OR_UNSPECIFIED_HOSTNAMES.has(host)) return true;
+  if (net.isIP(host) === 4) {
+    return host.split(".")[0] === "127";
+  }
+  return false;
+}
+
+interface HostEndpointCandidate {
+  literal: string;
+  replacement: string;
+  /** 纯 IPv4 字面量需要额外的前后 `\d.` 断言，避免被更长地址切碎。 */
+  ipv4: boolean;
+}
+
+function escapeRegExpLiteral(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function collectEndpointCandidates(
+  targets: ReadonlyArray<HostEndpointTarget>,
+): HostEndpointCandidate[] {
+  // 键为小写字面量：同一字面量同时命中主机与代理时保留先登记者（主机优先）。
+  const byLiteral = new Map<string, HostEndpointCandidate>();
+  const add = (literal: string, replacement: string, ipv4: boolean) => {
+    const key = literal.toLowerCase();
+    if (!key || byLiteral.has(key)) return;
+    byLiteral.set(key, { literal, replacement, ipv4 });
+  };
+
+  for (const target of targets ?? []) {
+    if (!target) continue;
+    const host = normalizeEndpointHost(target.host);
+    if (host && !isLoopbackOrUnspecifiedHost(host)) {
+      const label = `[HOST:${target.name ?? ""}]`;
+      const ipFamily = net.isIP(host);
+      const ipv4 = ipFamily === 4;
+      const port = Number(target.port);
+      const hasPort = Number.isInteger(port) && port > 0 && port <= 65535;
+
+      if (hasPort) {
+        add(ipFamily === 6 ? `[${host}]:${port}` : `${host}:${port}`, label, ipv4);
+      }
+      if (ipFamily === 6) {
+        add(`[${host}]`, label, false);
+        add(host, label, false);
+      } else {
+        add(host, label, ipv4);
+      }
+    }
+
+    const rawProxyUrl = typeof target.proxyUrl === "string" ? target.proxyUrl.trim() : "";
+    if (!rawProxyUrl) continue;
+
+    let proxyHost = "";
+    let proxyPort = 0;
+    try {
+      const parsed = parseAndValidateProxyUrl(rawProxyUrl);
+      if (!parsed) continue;
+      proxyHost = normalizeEndpointHost(parsed.hostname);
+      proxyPort = Number(parsed.port);
+    } catch {
+      // 非法 / 不支持的代理 URL 静默忽略，绝不阻断输出出口。
+      continue;
+    }
+    if (!proxyHost || isLoopbackOrUnspecifiedHost(proxyHost)) continue;
+
+    const proxyLabel = "[REDACTED_PROXY]";
+    const proxyIpFamily = net.isIP(proxyHost);
+    const proxyIpv4 = proxyIpFamily === 4;
+    if (Number.isInteger(proxyPort) && proxyPort > 0 && proxyPort <= 65535) {
+      add(
+        proxyIpFamily === 6 ? `[${proxyHost}]:${proxyPort}` : `${proxyHost}:${proxyPort}`,
+        proxyLabel,
+        proxyIpv4,
+      );
+    }
+    if (proxyIpFamily === 6) {
+      add(`[${proxyHost}]`, proxyLabel, false);
+    }
+    add(proxyHost, proxyLabel, proxyIpv4);
+  }
+
+  // 长度降序：更具体的 `host:port` / `[ipv6]:port` 必须先于裸地址尝试。
+  return [...byLiteral.values()].sort((a, b) => b.literal.length - a.literal.length);
+}
+
+/**
+ * 受控主机连接标识（L2）单向脱敏：把 `hosts` 表已登记的非回环主机地址与代理地址
+ * 按单遍交替正则替换为 `[HOST:<别名>]` / `[REDACTED_PROXY]`。
+ *
+ * 单遍 `replace` 保证替换产物不会被二次扫描，即便主机别名本身包含原地址片段。
+ */
+export function redactHostEndpoints(
+  text: string | null | undefined,
+  targets: ReadonlyArray<HostEndpointTarget>,
+): string {
+  if (!text) return "";
+  const candidates = collectEndpointCandidates(targets);
+  if (candidates.length === 0) return text;
+
+  const alternatives = candidates.map((candidate) => {
+    const body = escapeRegExpLiteral(candidate.literal);
+    const left = candidate.ipv4 ? "(?<![A-Za-z0-9_-])(?<!\\d\\.)" : "(?<![A-Za-z0-9_-])";
+    const right = candidate.ipv4 ? "(?![A-Za-z0-9_-])(?!\\.\\d)" : "(?![A-Za-z0-9_-])";
+    return `${left}${body}${right}`;
+  });
+  const pattern = new RegExp(alternatives.join("|"), "gi");
+  const replacements = new Map(candidates.map((c) => [c.literal.toLowerCase(), c.replacement]));
+
+  return text.replace(pattern, (match) => replacements.get(match.toLowerCase()) ?? match);
 }
 
 function clampTimeoutMs(value: number | undefined): number {
@@ -594,6 +746,32 @@ export class HostManager {
     });
   }
 
+  /** 读取 `hosts` 表全部已登记主机（含解密后的代理地址）作为脱敏目标。 */
+  private collectEndpointTargets(): HostEndpointTarget[] {
+    try {
+      const rows = this.db.raw
+        .prepare("SELECT name, host, port, proxy_url FROM hosts")
+        .all() as Array<{ name: unknown; host: unknown; port: unknown; proxy_url: unknown }>;
+      return rows.map((row) => ({
+        name: String(row.name ?? ""),
+        host: String(row.host ?? ""),
+        port: Number.isFinite(Number(row.port)) ? Number(row.port) : null,
+        proxyUrl: row.proxy_url ? decryptSecret(String(row.proxy_url)) : "",
+      }));
+    } catch {
+      // 目标读取失败时退化为仅 L1 凭据脱敏，绝不阻断主机输出出口。
+      return [];
+    }
+  }
+
+  /**
+   * 主机输出统一脱敏出口：先跑既有 L1 凭据规则（URI 内嵌密码等），
+   * 再按 `hosts` 表登记记录做连接标识（L2）单向掩码。
+   */
+  redactOutput(text: string | null | undefined): string {
+    return redactHostEndpoints(redactHostOutput(text), this.collectEndpointTargets());
+  }
+
   private hostTimeoutMs(host: { timeout_seconds?: number }): number {
     const seconds = Number(host.timeout_seconds);
     return clampTimeoutMs(Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : DEFAULT_HOST_TIMEOUT_MS);
@@ -615,15 +793,15 @@ export class HostManager {
     if (this.customRunner) {
       const res = await this.customRunner(host, finalCmd);
       const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-      return { exitCode: res.exitCode, output: redactHostOutput(combined) };
+      return { exitCode: res.exitCode, output: this.redactOutput(combined) };
     }
 
     try {
       const res = await executeSshCommand(host, finalCmd, this.hostTimeoutMs(host));
       const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-      return { exitCode: res.exitCode, output: redactHostOutput(combined) };
+      return { exitCode: res.exitCode, output: this.redactOutput(combined) };
     } catch (err: any) {
-      return { exitCode: 255, output: redactHostOutput(err?.message || String(err)) };
+      return { exitCode: 255, output: this.redactOutput(err?.message || String(err)) };
     }
   }
 }
