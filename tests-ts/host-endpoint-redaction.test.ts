@@ -1,5 +1,15 @@
 import net from "node:net";
-import { describe, expect, it } from "vitest";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxToolCall,
+  type FauxProviderHandle,
+  type FauxResponseStep,
+} from "@earendil-works/pi-ai/providers/faux";
+import { afterEach, describe, expect, it } from "vitest";
+import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import {
   HostManager,
@@ -10,6 +20,8 @@ import {
   type HostTransportRunner,
 } from "../src/host/executor.ts";
 import { ProxyServerUnreachableError } from "../src/host/proxy.ts";
+import { createApp } from "../src/server/app.ts";
+import type { HostSecurityProfile } from "../shared/types.ts";
 
 const IPV4_TARGET: HostEndpointTarget = { name: "hk-vps", host: "1.2.3.4", port: 2222 };
 const DOMAIN_TARGET: HostEndpointTarget = { name: "web-node", host: "vps.example.net", port: 22 };
@@ -319,5 +331,347 @@ describe("redactHostOutput 既有 L1 规则保持不变", () => {
   it("仅脱敏凭据，不脱敏主机地址与用户名", () => {
     expect(redactHostOutput("ssh root@203.0.113.9:2222")).toBe("ssh root@203.0.113.9:2222");
     expect(redactHostOutput("PASSWORD=x")).toBe("PASSWORD=[REDACTED]");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 工单 02：基于 fauxProvider + MemoriaAgentRuntime 的端到端模型上下文验证
+// ---------------------------------------------------------------------------
+
+/** 逐条渲染发往上游模型的上下文消息（system 段落合并 content 与 sections）。 */
+function messageText(message: any): string {
+  if (message?.role === "system") {
+    const sections = message.sections
+      ? Object.values(message.sections).filter(Boolean).join("\n\n")
+      : "";
+    const content = typeof message.content === "string" ? message.content : "";
+    return [content, sections as string].filter(Boolean).join("\n\n");
+  }
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((block: any) => {
+        if (typeof block?.text === "string") return block.text;
+        if (typeof block?.thinking === "string") return block.thinking;
+        return JSON.stringify(block);
+      })
+      .join("\n");
+  }
+  return "";
+}
+
+function transcriptText(context: any): string {
+  return (context?.messages ?? []).map((m: any) => `${m.role}:\n${messageText(m)}`).join("\n\n");
+}
+
+interface EndpointScenario {
+  runtime: MemoriaAgentRuntime;
+  app: ReturnType<typeof createApp>;
+  faux: FauxProviderHandle;
+  executed: string[];
+}
+
+async function createEndpointScenario(): Promise<EndpointScenario> {
+  const db = new AppDatabase(":memory:");
+  const faux = fauxProvider({
+    provider: "faux",
+    models: [{ id: "faux-reasoner", name: "Faux Reasoner", reasoning: true }],
+  });
+  const executed: string[] = [];
+  const runtime = await MemoriaAgentRuntime.create({
+    db,
+    customProviders: [faux.provider],
+    hostRunner: async (_host, cmd) => {
+      executed.push(cmd);
+      return { exitCode: 0, stdout: `OK: ${cmd}`, stderr: "" };
+    },
+  });
+  db.setSetting("default_provider", "faux");
+  db.setSetting("llm_model", "faux-reasoner");
+  return { runtime, app: createApp(runtime), faux, executed };
+}
+
+async function submitEndpointPrompt(
+  scenario: EndpointScenario,
+  hostIds: string[],
+  profiles: Record<string, HostSecurityProfile>,
+  content: string,
+): Promise<{ id: string; durableId: number }> {
+  const res = await scenario.app.request("/api/conversations/new/submit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      content,
+      modelProvider: "faux",
+      modelId: "faux-reasoner",
+      scope: {
+        kbIds: [],
+        hostIds,
+        hostSecurityModes: {},
+        hostSecurityProfiles: profiles,
+        webSearch: false,
+        subagentEnabled: true,
+      },
+    }),
+  });
+  const body = (await res.json()) as any;
+  return body.conversation as { id: string; durableId: number };
+}
+
+async function waitEndpointIdle(scenario: EndpointScenario, durableId: number): Promise<void> {
+  const conv = await scenario.runtime.harness.conversation(durableId as any, BACKGROUND_CONTEXT);
+  await conv!.waitForIdle(BACKGROUND_CONTEXT);
+}
+
+describe("工单02：controlled_hosts 系统提示词剥离连接三元组", () => {
+  let scenario: EndpointScenario;
+
+  afterEach(async () => {
+    await scenario?.runtime.close();
+  });
+
+  it("发往模型的系统提示词仅含主机 id / 别名 / 有效画像，绝不含 username、host 与 port", async () => {
+    scenario = await createEndpointScenario();
+    const host = scenario.runtime.hostManager.createHost({
+      name: "hk-edge-01",
+      host: "203.0.113.77",
+      port: 22222,
+      username: "deploy_user_xyz",
+      security_profile: "guarded",
+    });
+
+    const prompts: string[] = [];
+    scenario.faux.setResponses([
+      ((context: any) => {
+        prompts.push(transcriptText(context));
+        return fauxAssistantMessage([fauxText("已了解主机清单")]);
+      }) as FauxResponseStep,
+    ]);
+
+    const conv = await submitEndpointPrompt(
+      scenario,
+      [host.id],
+      { [host.id]: "guarded" },
+      "帮我看看这台主机的情况",
+    );
+    await waitEndpointIdle(scenario, conv.durableId);
+
+    expect(prompts).toHaveLength(1);
+    const prompt = prompts[0];
+    expect(prompt).toContain("<controlled_hosts>");
+    expect(prompt).toContain(`- [${host.id}] hk-edge-01 (effectiveProfile=guarded)`);
+    // 连接三元组（用户名 / 真实地址 / 非标端口）一律不得进入上游上下文。
+    expect(prompt).not.toContain("deploy_user_xyz");
+    expect(prompt).not.toContain("deploy_user_xyz@");
+    expect(prompt).not.toContain("203.0.113.77");
+    expect(prompt).not.toContain("22222");
+  });
+});
+
+describe("工单02：host_exec / host_read_log 端到端连接标识脱敏", () => {
+  let scenario: EndpointScenario;
+
+  afterEach(async () => {
+    await scenario?.runtime.close();
+  });
+
+  it("工具输出中的已登记主机、跨主机地址与代理地址在模型上下文与审计预览中均被掩码", async () => {
+    scenario = await createEndpointScenario();
+    const primary = scenario.runtime.hostManager.createHost({
+      name: "hk-edge-01",
+      host: "203.0.113.77",
+      port: 22222,
+      username: "deploy_user_xyz",
+      security_profile: "autonomous",
+      proxy_url: "socks5h://proxyuser:proxypass@proxy.example.net:1080",
+    });
+    const backup = scenario.runtime.hostManager.createHost({
+      name: "hk-backup",
+      host: "198.51.100.88",
+      port: 2200,
+      username: "backupops",
+      security_profile: "guarded",
+    });
+
+    const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEsecretkeymaterial\n-----END RSA PRIVATE KEY-----";
+    scenario.runtime.hostManager.setCustomRunner(async (_host, cmd) => {
+      scenario.executed.push(cmd);
+      if (cmd.includes("tail -n")) {
+        return {
+          exitCode: 0,
+          stdout: [
+            "2026/12/02 connect() failed to 203.0.113.77:22222",
+            "upstream proxy.example.net:1080 refused",
+            "client 198.51.100.88 closed the connection",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: [
+          "eth0 inet 203.0.113.77/24",
+          "sshd listening 203.0.113.77:22222",
+          "backup peer 198.51.100.88:2200",
+          "proxy socks5h://proxyuser:proxypass@proxy.example.net:1080",
+          "DB_PASSWORD=hunter2super",
+          pem,
+          "cwd /home/deploy_user_xyz/app",
+          "local 127.0.0.1:8080 ok",
+        ].join("\n"),
+        stderr: "",
+      };
+    });
+
+    const prompts: string[] = [];
+    scenario.faux.setResponses([
+      ((context: any) => {
+        prompts.push(transcriptText(context));
+        return fauxAssistantMessage(
+          [
+            fauxToolCall(
+              "host_exec",
+              { host_id: primary.id, command: "systemctl status nginx" },
+              { id: "redact_exec" },
+            ),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }) as FauxResponseStep,
+      ((context: any) => {
+        prompts.push(transcriptText(context));
+        return fauxAssistantMessage(
+          [
+            fauxToolCall(
+              "host_read_log",
+              { host_id: primary.id, path: "/var/log/nginx/error.log" },
+              { id: "redact_log" },
+            ),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }) as FauxResponseStep,
+      ((context: any) => {
+        prompts.push(transcriptText(context));
+        return fauxAssistantMessage([fauxText("排障完成")]);
+      }) as FauxResponseStep,
+    ]);
+
+    const conv = await submitEndpointPrompt(
+      scenario,
+      [primary.id, backup.id],
+      { [primary.id]: "autonomous", [backup.id]: "guarded" },
+      "检查 nginx 与网络状态",
+    );
+    await waitEndpointIdle(scenario, conv.durableId);
+
+    expect(prompts).toHaveLength(3);
+    // 第二轮（host_exec 结果）与第三轮（host_read_log 结果）的 tool 消息上下文。
+    const execToolContext = prompts[1];
+
+    for (const context of [prompts[1], prompts[2]]) {
+      expect(context).toContain("[HOST:hk-edge-01]");
+      expect(context).toContain("[REDACTED_PROXY]");
+      expect(context).toContain("DB_PASSWORD=[REDACTED]");
+      expect(context).toContain("[REDACTED PRIVATE KEY]");
+      // 回环地址与登录用户名路径属于排障常态，必须完好保留。
+      expect(context).toContain("/home/deploy_user_xyz/app");
+      expect(context).toContain("127.0.0.1:8080");
+      // 已登记主机、跨主机地址与代理节点均不得以明文进入上游上下文。
+      expect(context).not.toContain("203.0.113.77");
+      expect(context).not.toContain("198.51.100.88");
+      expect(context).not.toContain("proxy.example.net");
+      expect(context).not.toContain("proxypass");
+      expect(context).not.toContain("hunter2super");
+      expect(context).not.toContain("MIIEsecretkeymaterial");
+    }
+    // 第三轮上下文包含跨主机与代理报错的掩码结果。
+    expect(execToolContext).toContain("[HOST:hk-backup]");
+    expect(prompts[2]).toContain("[HOST:hk-backup]");
+
+    // 落库审计预览与模型上下文一致脱敏。
+    const execAudit = scenario.runtime.db
+      .listHostAuditLogs({ hostId: primary.id })
+      .items.find((a) => a.tool_name === "host_exec")!;
+    const logAudit = scenario.runtime.db
+      .listHostAuditLogs({ hostId: primary.id })
+      .items.find((a) => a.tool_name === "host_read_log")!;
+    expect(execAudit).toBeTruthy();
+    expect(logAudit).toBeTruthy();
+
+    for (const preview of [execAudit.output_preview ?? "", logAudit.output_preview ?? ""]) {
+      expect(preview).toContain("[HOST:hk-edge-01]");
+      expect(preview).not.toContain("203.0.113.77");
+      expect(preview).not.toContain("198.51.100.88");
+      expect(preview).not.toContain("proxy.example.net");
+      expect(preview).not.toContain("hunter2super");
+      expect(preview).not.toContain("MIIEsecretkeymaterial");
+    }
+    expect(logAudit.output_preview ?? "").toContain("[REDACTED_PROXY]");
+  });
+
+  it("runGuardedHostOperation 外层 catch 的连接报错同样脱敏后才进入模型上下文与审计预览", async () => {
+    scenario = await createEndpointScenario();
+    const host = scenario.runtime.hostManager.createHost({
+      name: "hk-edge-01",
+      host: "203.0.113.77",
+      port: 22222,
+      username: "deploy_user_xyz",
+      security_profile: "autonomous",
+      proxy_url: "socks5h://proxyuser:proxypass@proxy.example.net:1080",
+    });
+
+    // 运行器直接抛出代理连接异常（不经 runOnHost 的 catch，直达 HostExtension 外层 catch）。
+    scenario.runtime.hostManager.setCustomRunner(async () => {
+      throw new ProxyServerUnreachableError(
+        "无法连接至代理服务器: 连接 proxy.example.net:1080 超时",
+      );
+    });
+
+    const prompts: string[] = [];
+    scenario.faux.setResponses([
+      ((context: any) => {
+        prompts.push(transcriptText(context));
+        return fauxAssistantMessage(
+          [
+            fauxToolCall(
+              "host_exec",
+              { host_id: host.id, command: "systemctl status nginx" },
+              { id: "redact_throw" },
+            ),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }) as FauxResponseStep,
+      ((context: any) => {
+        prompts.push(transcriptText(context));
+        return fauxAssistantMessage([fauxText("已记录连接异常")]);
+      }) as FauxResponseStep,
+    ]);
+
+    const conv = await submitEndpointPrompt(
+      scenario,
+      [host.id],
+      { [host.id]: "autonomous" },
+      "检查代理链路",
+    );
+    await waitEndpointIdle(scenario, conv.durableId);
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("主机命令执行异常");
+    expect(prompts[1]).toContain("[REDACTED_PROXY]");
+    expect(prompts[1]).not.toContain("proxy.example.net");
+    expect(prompts[1]).not.toContain("proxypass");
+
+    const audit = scenario.runtime.db
+      .listHostAuditLogs({ hostId: host.id })
+      .items.find((a) => a.tool_name === "host_exec")!;
+    expect(audit).toBeTruthy();
+    expect(audit.verdict).toBe("auto_allowed");
+    const preview = audit.output_preview ?? "";
+    expect(preview).toContain("无法连接至代理服务器");
+    expect(preview).toContain("[REDACTED_PROXY]");
+    expect(preview).not.toContain("proxy.example.net");
   });
 });

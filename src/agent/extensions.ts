@@ -18,7 +18,7 @@ import {
   type SessionDynamicGrant,
 } from "../../shared/types.ts";
 import type { AppDatabase } from "../db/database.ts";
-import { redactHostOutput, type HostManager } from "../host/executor.ts";
+import type { HostManager } from "../host/executor.ts";
 import { CommandGuard, analyzeHostOperation } from "../host/guard.ts";
 import type { HybridRagPipeline } from "../rag/hybrid-retriever.ts";
 import { MemoriaScopeDoc, type MemoriaScopeDocState } from "./documents.ts";
@@ -39,9 +39,16 @@ function resolveSessionProfile(
 
 const AUDIT_PREVIEW_CHARS = 500;
 
-function previewOutput(text: string | null | undefined): string {
-  const redacted = redactHostOutput(text ?? "");
-  return redacted.length > AUDIT_PREVIEW_CHARS ? `${redacted.slice(0, AUDIT_PREVIEW_CHARS)}…` : redacted;
+function truncatePreview(text: string): string {
+  return text.length > AUDIT_PREVIEW_CHARS ? `${text.slice(0, AUDIT_PREVIEW_CHARS)}…` : text;
+}
+
+/**
+ * 审计预览与工具返回文本共用同一脱敏出口：先跑 `HostManager.redactOutput`
+ * （L1 凭据脱敏 + L2 连接标识脱敏），再按字符上限截断，保证两者口径一致。
+ */
+function previewOutput(hostManager: HostManager, text: string | null | undefined): string {
+  return truncatePreview(hostManager.redactOutput(text ?? ""));
 }
 
 export interface MemoriaExtensionsBundle {
@@ -625,7 +632,7 @@ export function createMemoriaExtensions(
         approvalId,
         exitCode: res.exitCode,
         durationMs: Date.now() - started,
-        outputPreview: previewOutput(res.output),
+        outputPreview: previewOutput(hostManager, res.output),
       });
       await api.details(
         {
@@ -643,14 +650,15 @@ export function createMemoriaExtensions(
         isError: res.exitCode !== 0,
       };
     } catch (err: any) {
-      const message = err?.message || String(err);
+      // 外层异常同样必须经过完整脱敏出口（L1 凭据 + L2 连接标识）后才可进入模型上下文与审计预览。
+      const message = hostManager.redactOutput(err?.message || String(err));
       db.logHostAudit({
         ...auditBase,
         verdict: auditVerdict,
         approvalId,
         exitCode: 255,
         durationMs: Date.now() - started,
-        outputPreview: previewOutput(message),
+        outputPreview: truncatePreview(message),
       });
       return {
         content: [{ type: "text" as const, text: `主机命令执行异常: ${message}` }],
@@ -677,7 +685,7 @@ export function createMemoriaExtensions(
             resolveSessionProfile(h.id, profiles, modes),
           );
           const interactiveNote = channel === "openai_api" ? "，无交互通道：不得请求人工审批" : "";
-          return `- [${h.id}] ${h.name} (${h.username}@${h.host}:${h.port}, effectiveProfile=${effective}${interactiveNote})`;
+          return `- [${h.id}] ${h.name} (effectiveProfile=${effective}${interactiveNote})`;
         });
         return [
           `当前会话已挂载以下受控主机（通道=${channel}），可使用 host_exec 与 host_read_log 执行诊断：`,
