@@ -1,14 +1,11 @@
 import React, { useEffect, useState, useMemo, useRef, useCallback } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
-  Activity,
-  AlertCircle,
   ArrowDown,
   Bot,
   ChevronDown,
   ChevronRight,
   Download,
-  FileCode,
   Pause,
   Play,
   RefreshCw,
@@ -21,7 +18,6 @@ import {
 import {
   logsApi,
   listHosts,
-  type InvocationLog,
   type QQBotLog,
   type QQBotStats,
   type QQBotStatusResponse,
@@ -33,7 +29,7 @@ import {
   type Host,
 } from '../api'
 import {
-  CHANNEL_LABEL_LONG as HOST_CHANNEL_LABEL,
+  channelLabelLong,
   PROFILE_LABEL as HOST_PROFILE_LABEL,
   RISK_TIER_LABEL as HOST_RISK_LABEL,
   RISK_TIER_ORDER as HOST_RISK_ORDER,
@@ -44,16 +40,10 @@ import {
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 
-type TabKey = 'invocations' | 'qqbot' | 'system' | 'hosts'
+type TabKey = 'hosts' | 'qqbot' | 'system'
 
 export default function Logs() {
-  const [activeTab, setActiveTab] = useState<TabKey>('invocations')
-
-  // Invocations state
-  const [invocations, setInvocations] = useState<InvocationLog[]>([])
-  const [invLoading, setInvLoading] = useState(false)
-  const [invClearing, setInvClearing] = useState(false)
-  const [selectedInvocation, setSelectedInvocation] = useState<InvocationLog | null>(null)
+  const [activeTab, setActiveTab] = useState<TabKey>('hosts')
 
   // QQBot state
   const [qqbotStatus, setQqbotStatus] = useState<QQBotStatusResponse | null>(null)
@@ -94,32 +84,6 @@ export default function Logs() {
   const [hostAuditSearch, setHostAuditSearch] = useState<string>('')
   const [expandedHostAuditId, setExpandedHostAuditId] = useState<string | null>(null)
   const [hostOptions, setHostOptions] = useState<Host[]>([])
-
-  const fetchInvocations = useCallback(async () => {
-    setInvLoading(true)
-    try {
-      const res = await logsApi.listInvocations({ limit: 100, offset: 0 })
-      setInvocations(res.items || [])
-    } catch (e) {
-      console.error('Failed to load invocation logs:', e)
-    } finally {
-      setInvLoading(false)
-    }
-  }, [])
-
-  const handleClearInvocations = async () => {
-    if (!window.confirm('确定要清空所有外部调用日志吗？')) return
-    setInvClearing(true)
-    try {
-      await logsApi.clearInvocations()
-      setInvocations([])
-      setSelectedInvocation(null)
-    } catch (e) {
-      console.error('Failed to clear invocation logs:', e)
-    } finally {
-      setInvClearing(false)
-    }
-  }
 
   const fetchQQBotData = useCallback(async () => {
     setQqbotLoading(true)
@@ -214,7 +178,7 @@ export default function Logs() {
   // 深链接：?tab=hosts&host_id=... 自动定位并预填主机过滤
   useEffect(() => {
     const tab = searchParams.get('tab')
-    if (tab === 'invocations' || tab === 'qqbot' || tab === 'system' || tab === 'hosts') {
+    if (tab === 'qqbot' || tab === 'system' || tab === 'hosts') {
       setActiveTab(tab)
     }
     const hostId = searchParams.get('host_id')
@@ -235,13 +199,6 @@ export default function Logs() {
       .then((rows) => setHostOptions(Array.isArray(rows) ? rows : []))
       .catch(() => setHostOptions([]))
   }, [activeTab])
-
-  // Invocations tab fetch
-  useEffect(() => {
-    if (activeTab === 'invocations') {
-      fetchInvocations()
-    }
-  }, [activeTab, fetchInvocations])
 
   // QQBot tab fetch on tab change, category change, or level change
   useEffect(() => {
@@ -319,20 +276,6 @@ export default function Logs() {
     )
   }, [qqbotLogs, qqbotCategory, qqbotLevel, qqbotSearch])
 
-  // Metric calculations
-  const totalInvocationTokens = useMemo(
-    () => invocations.reduce((acc, cur) => acc + (cur.total_tokens || 0), 0),
-    [invocations]
-  )
-  const avgInvocationLatency = useMemo(() => {
-    // 只统计成功请求：鉴权拒绝在解析请求前就被拦下，没有真实耗时可言，
-    // 把它们的 0ms 算进来会系统性拉低该指标。
-    const ok = invocations.filter((l) => l.status_code >= 200 && l.status_code < 300)
-    if (!ok.length) return 0
-    const sum = ok.reduce((acc, cur) => acc + (cur.duration_ms || 0), 0)
-    return Math.round(sum / ok.length)
-  }, [invocations])
-
   return (
     <div className="flex flex-col h-full bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 p-6 overflow-hidden">
       {/* Header section (OpenAI Dashboard style) */}
@@ -347,7 +290,7 @@ export default function Logs() {
             </span>
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-            统一纳管外部调用流、QQBot 网关交互及宿主系统运行日志
+            统一纳管主机操作审计、QQBot 网关交互及宿主系统运行日志
           </p>
         </div>
 
@@ -355,15 +298,15 @@ export default function Logs() {
         <div className="flex items-center gap-3">
           <div className="inline-flex items-center p-0.5 rounded-lg bg-zinc-200/80 dark:bg-zinc-800/90 text-xs font-medium border border-zinc-200 dark:border-zinc-700/60 shadow-inner">
             <button
-              onClick={() => setActiveTab('invocations')}
+              onClick={() => setActiveTab('hosts')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-all ${
-                activeTab === 'invocations'
+                activeTab === 'hosts'
                   ? 'bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-sm font-semibold'
                   : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100'
               }`}
             >
-              <Activity className="w-3.5 h-3.5" />
-              调用日志
+              <ShieldCheck className="w-3.5 h-3.5" />
+              主机审计
             </button>
             <button
               onClick={() => setActiveTab('qqbot')}
@@ -387,34 +330,22 @@ export default function Logs() {
               <Server className="w-3.5 h-3.5" />
               系统日志
             </button>
-            <button
-              onClick={() => setActiveTab('hosts')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-all ${
-                activeTab === 'hosts'
-                  ? 'bg-white dark:bg-zinc-900 text-zinc-950 dark:text-zinc-50 shadow-sm font-semibold'
-                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100'
-              }`}
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              主机审计
-            </button>
           </div>
 
           <Button
             variant="outline"
             size="sm"
             onClick={() => {
-              if (activeTab === 'invocations') fetchInvocations()
-              else if (activeTab === 'qqbot') fetchQQBotData()
+              if (activeTab === 'qqbot') fetchQQBotData()
               else if (activeTab === 'hosts') fetchHostAudits()
               else fetchSystemLogs()
             }}
-            disabled={invLoading || qqbotLoading || systemLoading || hostAuditLoading}
+            disabled={qqbotLoading || systemLoading || hostAuditLoading}
             className="h-8 px-2.5 text-xs border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
           >
             <RefreshCw
               className={`w-3.5 h-3.5 mr-1.5 ${
-                invLoading || qqbotLoading || systemLoading || hostAuditLoading ? 'animate-spin' : ''
+                qqbotLoading || systemLoading || hostAuditLoading ? 'animate-spin' : ''
               }`}
             />
             刷新
@@ -426,18 +357,14 @@ export default function Logs() {
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-4">
         <div className="p-3 bg-white dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg shadow-sm">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            {activeTab === 'invocations'
-              ? '调用总次数'
-              : activeTab === 'qqbot'
+            {activeTab === 'qqbot'
               ? 'QQBot 消息总数'
               : activeTab === 'hosts'
               ? '审计总次数'
               : '当前载入行数'}
           </div>
           <div className="mt-1 text-xl font-mono font-semibold text-zinc-900 dark:text-zinc-100">
-            {activeTab === 'invocations'
-              ? invocations.length
-              : activeTab === 'qqbot'
+            {activeTab === 'qqbot'
               ? qqbotStats?.message_count ?? qqbotLogs.filter((l) => l.category === 'message').length
               : activeTab === 'hosts'
               ? hostAuditStats?.total ?? hostAudits.length
@@ -447,18 +374,14 @@ export default function Logs() {
 
         <div className="p-3 bg-white dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg shadow-sm">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            {activeTab === 'invocations'
-              ? '总 Tokens 消耗'
-              : activeTab === 'qqbot'
+            {activeTab === 'qqbot'
               ? '网关事件数'
               : activeTab === 'hosts'
               ? '自动 / 动态放行数'
               : '文件大小'}
           </div>
           <div className="mt-1 text-xl font-mono font-semibold text-zinc-900 dark:text-zinc-100">
-            {activeTab === 'invocations'
-              ? totalInvocationTokens.toLocaleString()
-              : activeTab === 'qqbot'
+            {activeTab === 'qqbot'
               ? qqbotStats?.total_events ?? qqbotLogs.length
               : activeTab === 'hosts'
               ? hostAuditStats?.auto_allowed ?? 0
@@ -470,18 +393,14 @@ export default function Logs() {
 
         <div className="p-3 bg-white dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg shadow-sm">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            {activeTab === 'invocations'
-              ? '平均响应延时'
-              : activeTab === 'qqbot'
+            {activeTab === 'qqbot'
               ? '异常记录数'
               : activeTab === 'hosts'
               ? '人工批准数'
               : '日志等级过滤'}
           </div>
           <div className="mt-1 text-xl font-mono font-semibold text-zinc-900 dark:text-zinc-100">
-            {activeTab === 'invocations'
-              ? `${avgInvocationLatency} ms`
-              : activeTab === 'qqbot'
+            {activeTab === 'qqbot'
               ? qqbotStats?.error_count ?? qqbotLogs.filter((l) => l.level === 'ERROR').length
               : activeTab === 'hosts'
               ? hostAuditStats?.approved ?? 0
@@ -491,9 +410,7 @@ export default function Logs() {
 
         <div className="p-3 bg-white dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg shadow-sm flex flex-col justify-between">
           <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-            {activeTab === 'invocations'
-              ? '健康状态'
-              : activeTab === 'qqbot'
+            {activeTab === 'qqbot'
               ? '网关连通状态'
               : activeTab === 'hosts'
               ? '阻断 / 拒绝数'
@@ -504,11 +421,6 @@ export default function Logs() {
               <span className="flex items-center gap-1.5 font-mono text-xs text-rose-600 dark:text-rose-400">
                 <span className="h-2 w-2 rounded-full bg-rose-500" />
                 {hostAuditStats?.blocked ?? 0} 次被阻断/拒绝
-              </span>
-            ) : activeTab === 'invocations' ? (
-              <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-mono text-xs">
-                <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                200 OK 正常
               </span>
             ) : activeTab === 'qqbot' ? (
               (() => {
@@ -569,130 +481,6 @@ export default function Logs() {
 
       {/* Main Content Panels */}
       <div className="flex-1 overflow-hidden min-h-0 flex flex-col mt-2">
-        {/* TAB 1: INVOCATIONS */}
-        {activeTab === 'invocations' && (
-          <div className="flex flex-col h-full overflow-hidden">
-            <div className="flex items-center justify-between pb-3">
-              <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                共 <span className="font-mono text-zinc-900 dark:text-zinc-100 font-semibold">{invocations.length}</span> 条外部 API 交互记录
-              </div>
-              {invocations.length > 0 && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={handleClearInvocations}
-                  disabled={invClearing}
-                  className="h-7 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                >
-                  <Trash2 className="w-3.5 h-3.5 mr-1" />
-                  清空调用记录
-                </Button>
-              )}
-            </div>
-
-            <div className="flex-1 overflow-auto border border-zinc-200 dark:border-zinc-800 rounded-lg bg-white dark:bg-zinc-900 shadow-sm">
-              {invocations.length === 0 ? (
-                <div className="flex flex-col items-center justify-center p-16 text-center text-zinc-400">
-                  <FileCode className="w-10 h-10 mb-2 opacity-50 stroke-[1.5]" />
-                  <div className="text-sm font-medium text-zinc-700 dark:text-zinc-300">暂无外部调用日志</div>
-                  <p className="text-xs mt-1 max-w-sm text-zinc-500">
-                    当客户端调用 /v1/chat/completions 或 /v1/responses 时，相关耗时与 Tokens 将实时记录。
-                  </p>
-                </div>
-              ) : (
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="sticky top-0 bg-zinc-50 dark:bg-zinc-800/90 border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 uppercase font-mono text-[11px] tracking-wider z-10">
-                    <tr>
-                      <th className="py-2.5 px-3">请求时间</th>
-                      <th className="py-2.5 px-3">接口</th>
-                      <th className="py-2.5 px-3">模型</th>
-                      <th className="py-2.5 px-3">状态</th>
-                      <th className="py-2.5 px-3">耗时</th>
-                      <th className="py-2.5 px-3">Tokens (P / C / Tot)</th>
-                      <th className="py-2.5 px-3">会话 Session</th>
-                      <th className="py-2.5 px-3 text-right">详情</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/60 font-mono text-zinc-700 dark:text-zinc-300">
-                    {invocations.map((log) => {
-                      const isSuccess = log.status_code >= 200 && log.status_code < 300
-                      return (
-                        <tr
-                          key={log.id}
-                          onClick={() => setSelectedInvocation(selectedInvocation?.id === log.id ? null : log)}
-                          className="hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40 cursor-pointer transition-colors"
-                        >
-                          <td className="py-2.5 px-3 font-sans text-zinc-500 whitespace-nowrap">
-                            {formatTime(log.timestamp)}
-                          </td>
-                          <td className="py-2.5 px-3 font-semibold text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
-                            {log.endpoint}
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-[11px] text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700/60">
-                              {log.model}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            {isSuccess ? (
-                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/40">
-                                {log.status_code} OK
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-mono bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400 border border-rose-200 dark:border-rose-800/40">
-                                <AlertCircle className="w-3 h-3" />
-                                {log.status_code}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap text-zinc-600 dark:text-zinc-400">
-                            {log.duration_ms} ms
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
-                            <span className="text-zinc-500">{log.prompt_tokens}</span>
-                            <span className="text-zinc-400 mx-1">/</span>
-                            <span className="text-zinc-500">{log.completion_tokens}</span>
-                            <span className="text-zinc-400 mx-1">/</span>
-                            <span className="font-semibold text-zinc-900 dark:text-zinc-100">{log.total_tokens}</span>
-                          </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap text-zinc-500 font-sans text-[11px]">
-                            {log.session_id ? log.session_id.slice(0, 16) : '-'}
-                          </td>
-                          <td className="py-2.5 px-3 text-right">
-                            {selectedInvocation?.id === log.id ? (
-                              <ChevronDown className="w-4 h-4 inline-block text-zinc-400" />
-                            ) : (
-                              <ChevronRight className="w-4 h-4 inline-block text-zinc-400" />
-                            )}
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              )}
-            </div>
-
-            {/* Invocation JSON preview drawer */}
-            {selectedInvocation && (
-              <div className="mt-3 p-3 bg-zinc-900 text-zinc-100 rounded-lg border border-zinc-800 text-xs font-mono max-h-48 overflow-auto">
-                <div className="flex items-center justify-between pb-1 border-b border-zinc-800 mb-2">
-                  <span className="text-zinc-400">Invocation Details: {selectedInvocation.id}</span>
-                  <button
-                    onClick={() => setSelectedInvocation(null)}
-                    className="text-zinc-400 hover:text-zinc-200"
-                  >
-                    关闭
-                  </button>
-                </div>
-                <pre className="text-[11px] whitespace-pre-wrap leading-relaxed">
-                  {JSON.stringify(selectedInvocation, null, 2)}
-                </pre>
-              </div>
-            )}
-          </div>
-        )}
-
         {/* TAB 2: QQBOT LOGS */}
         {activeTab === 'qqbot' && (
           <div className="flex flex-col h-full overflow-hidden">
@@ -904,7 +692,6 @@ export default function Logs() {
                   <option value="all">全部通道</option>
                   <option value="web">Web 控制台</option>
                   <option value="qq_private">QQ 私聊</option>
-                  <option value="openai_api">外部 /v1</option>
                 </select>
 
                 {/* Risk tier filter */}
@@ -1015,7 +802,7 @@ export default function Logs() {
                             <td className="py-2 px-3 whitespace-nowrap">
                               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700/60 text-zinc-600 dark:text-zinc-300">
                                 <Globe className="w-3 h-3" />
-                                {HOST_CHANNEL_LABEL[item.channel] ?? item.channel}
+                                {channelLabelLong(item.channel)}
                               </span>
                             </td>
                             <td className="py-2 px-3 whitespace-nowrap text-zinc-600 dark:text-zinc-400">

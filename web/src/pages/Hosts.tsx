@@ -23,7 +23,6 @@ import {
   Lock,
   Loader2,
   Zap,
-  Globe,
   Clock,
   History,
 } from 'lucide-react'
@@ -33,11 +32,8 @@ import type {
   HostCreate,
   HostUpdate,
   HostSecurityProfile,
-  HostChannelKey,
 } from '@/api'
 import {
-  CHANNEL_LABEL,
-  CHANNEL_OPTIONS,
   HOST_PROFILES,
   PROFILE_BADGE_CLASS,
   PROFILE_LABEL,
@@ -95,16 +91,7 @@ function HostForm({
   const [securityProfile, setSecurityProfile] = useState<HostSecurityProfile>(
     resolveHostProfile(initial),
   )
-  const [allowedChannels, setAllowedChannels] = useState<HostChannelKey[]>(
-    initial?.allowed_channels ?? ['web', 'qq_private'],
-  )
   const [timeoutSeconds, setTimeoutSeconds] = useState(String(initial?.timeout_seconds ?? 30))
-
-  const toggleChannel = (key: HostChannelKey) => {
-    setAllowedChannels((prev) =>
-      prev.includes(key) ? prev.filter((c) => c !== key) : [...prev, key],
-    )
-  }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -128,7 +115,6 @@ function HostForm({
       tags,
       security_profile: securityProfile,
       safe_mode: securityProfile === 'observe_only',
-      allowed_channels: allowedChannels,
       timeout_seconds: timeout,
     }
 
@@ -324,11 +310,8 @@ function HostForm({
         </div>
       </div>
 
-      {/* Runtime settings: timeout + allowed channels (two columns) */}
-      <div
-        data-testid="host-runtime-grid"
-        className="grid grid-cols-1 md:grid-cols-2 gap-4"
-      >
+      {/* Runtime settings: 命令超时（允许接入通道已随 /v1 渠道下线） */}
+      <div data-testid="host-runtime-grid" className="space-y-1.5">
         <div className="space-y-1.5">
           <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
             命令超时（秒）
@@ -342,39 +325,6 @@ function HostForm({
             className="rounded-xl border-border bg-background font-mono text-sm"
           />
           <p className="text-[11px] text-muted-foreground">范围 5 ~ 600 秒，默认 30 秒。</p>
-        </div>
-
-        <div className="space-y-1.5">
-          <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-            允许接入通道
-          </Label>
-          <div className="space-y-1.5">
-            {CHANNEL_OPTIONS.map((opt) => {
-              const checked = allowedChannels.includes(opt.key)
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => toggleChannel(opt.key)}
-                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-left transition-colors cursor-pointer ${
-                    checked
-                      ? 'border-foreground/30 bg-accent/60 text-foreground'
-                      : 'border-border/70 bg-accent/10 text-muted-foreground hover:bg-accent/30'
-                  }`}
-                  title={opt.desc}
-                >
-                  <span
-                    className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
-                      checked ? 'bg-foreground text-background border-foreground' : 'border-muted-foreground/40'
-                    }`}
-                  >
-                    {checked && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                  </span>
-                  <span className="text-xs font-medium">{opt.label}</span>
-                </button>
-              )
-            })}
-          </div>
         </div>
       </div>
 
@@ -493,7 +443,6 @@ export default function Hosts() {
             const isTesting = testingId === hostItem.id
             const currentTestRes = testResult?.id === hostItem.id ? testResult.result : null
             const profile = resolveHostProfile(hostItem)
-            const channels = hostItem.allowed_channels ?? ['web', 'qq_private']
 
             return (
               <div
@@ -516,16 +465,6 @@ export default function Hosts() {
                           {PROFILE_LABEL[profile]}
                           <span className="font-mono opacity-70">({profile})</span>
                         </Badge>
-                        {channels.map((ch) => (
-                          <Badge
-                            key={ch}
-                            variant="outline"
-                            className="text-xs gap-1 py-0.5 bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/30 font-normal"
-                          >
-                            <Globe className="w-3 h-3" />
-                            {CHANNEL_LABEL[ch]}
-                          </Badge>
-                        ))}
                         {hostItem.proxy_url_set && hostItem.proxy_url && (
                           <Badge variant="outline" className="text-xs bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30 gap-1 py-0.5 font-mono">
                             <Zap className="w-3 h-3 shrink-0" />

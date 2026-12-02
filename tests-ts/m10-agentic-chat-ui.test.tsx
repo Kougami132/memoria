@@ -10,14 +10,21 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 // 1) A 会话流式进行中点开 B 会话，A 的「思考中 / 响应中」仍然渲染在 B 的会话里；
 // 2) 回到 A 会话后，流式气泡每 1.5s 轮询一次就被重建（运行时给在飞消息的 id 是 Date.now()），
 //    展开的 CoT 被重置为收起。
+// 3) 工单 03：顶栏瘦身（无知识库/受控主机勾选与常驻胶囊栏）、联网搜索单行化，
+//    输入框 `@` 提及浮层与增量激活 ID 解析。
 
 const h = vi.hoisted(() => {
   const state = {
     sessions: [] as any[],
     messages: {} as Record<string, any[]>,
+    kbs: [] as any[],
+    hosts: [] as any[],
     queue: [] as any[],
     waiter: null as null | (() => void),
     done: false,
+    streamCalls: [] as any[][],
+    submitCalls: [] as Array<{ id: string; data: any }>,
+    updateSessionCalls: [] as Array<{ id: string; data: any }>,
   };
   return {
     state,
@@ -36,9 +43,14 @@ const h = vi.hoisted(() => {
     reset() {
       state.sessions = [];
       state.messages = {};
+      state.kbs = [];
+      state.hosts = [];
       state.queue = [];
       state.waiter = null;
       state.done = false;
+      state.streamCalls = [];
+      state.submitCalls = [];
+      state.updateSessionCalls = [];
     },
   };
 });
@@ -62,12 +74,23 @@ vi.mock("@/api", async (importOriginal) => {
     ...actual,
     listAgentSessions: async () => h.state.sessions,
     listAvailableModels: async () => [],
-    listKBs: async () => [],
-    listHosts: async () => [],
+    listKBs: async () => h.state.kbs,
+    listHosts: async () => h.state.hosts,
     getSettings: async () => ({ llm_model: "faux", default_provider: "faux" }),
     getAgentMessages: async (id: string) => h.state.messages[id] ?? [],
-    streamAgentChat: () => fakeStream(),
-    submitToConversation: async () => ({ conversation: { id: "s1" }, submissionId: 1, status: "admitted" }),
+    streamAgentChat: (...args: any[]) => {
+      h.state.streamCalls.push(args);
+      return fakeStream();
+    },
+    submitToConversation: async (id: string, data: any) => {
+      h.state.submitCalls.push({ id, data });
+      return { conversation: { id: "s1" }, submissionId: 1, status: "admitted" };
+    },
+    truncateAgentSession: async () => ({ session_id: "s1", deleted_count: 1 }),
+    updateAgentSession: async (id: string, data: any) => {
+      h.state.updateSessionCalls.push({ id, data });
+      return { id, ...data };
+    },
     respondHostApproval: async () => undefined,
   };
 });
@@ -135,9 +158,65 @@ const click = async (el: HTMLElement) => {
   });
 };
 
+/** 模拟真实键入：写入受控 textarea 的值并触发 React onChange。 */
+async function typeInto(el: HTMLTextAreaElement | HTMLInputElement, value: string) {
+  const proto =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function pressKey(el: HTMLElement, key: string) {
+  await act(async () => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  });
+}
+
+async function submitMainForm() {
+  const form = container.querySelector("form")!;
+  await act(async () => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await flush();
+}
+
+const mainTextarea = () => container.querySelector("textarea") as HTMLTextAreaElement;
+
+function mentionPopover(): HTMLElement | null {
+  return container.querySelector('[data-testid="mention-popover"]') as HTMLElement | null;
+}
+
 const sessions = [
   { id: "s1", title: "会话一", thinkingLevel: "medium", scope: null },
   { id: "s2", title: "会话二", thinkingLevel: "medium", scope: null },
+];
+
+const kbFixtures = [
+  { id: "kb1", name: "运维手册", description: "服务器运维知识", type: "upload", created_at: "" },
+  { id: "kb2", name: "产品文档", description: "产品说明", type: "upload", created_at: "" },
+];
+
+const hostFixtures = [
+  {
+    id: "h1",
+    name: "Prod",
+    host: "1.2.3.4",
+    port: 22,
+    username: "root",
+    auth_type: "password",
+    credential_set: true,
+    description: "生产节点",
+    tags: ["prod"],
+    safe_mode: false,
+    security_profile: "guarded",
+    timeout_seconds: 30,
+    status: "inactive",
+    created_at: "2026-01-01T00:00:00.000Z",
+    updated_at: "2026-01-01T00:00:00.000Z",
+  },
 ];
 
 beforeEach(() => {
@@ -162,15 +241,9 @@ describe("AgenticChat 跨会话状态隔离", () => {
     renderChat("/agentic-chat/s1");
     await waitForText("A 的提问");
 
-    const textarea = container.querySelector("textarea")!;
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-    await act(async () => {
-      setter.call(textarea, "继续");
-      textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => {
-      textarea.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    });
+    const textarea = mainTextarea();
+    await typeInto(textarea, "继续");
+    await submitMainForm();
 
     await act(async () => {
       h.push({ type: "init", session_id: "s1", user_message_id: "user_1" });
@@ -248,15 +321,9 @@ describe("AgenticChat 跨会话状态隔离", () => {
     renderChat("/agentic-chat");
     await waitForText("你好！我是 AI Agent 助手");
 
-    const textarea = container.querySelector("textarea")!;
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-    await act(async () => {
-      setter.call(textarea, "我的nas运行多久了");
-      textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => {
-      textarea.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-    });
+    const textarea = mainTextarea();
+    await typeInto(textarea, "我的nas运行多久了");
+    await submitMainForm();
 
     // 1. 尚未收到任何 SSE 事件时，用户气泡与助手等待占位气泡必须立即同时出现
     await waitForText("我的nas运行多久了");
@@ -286,5 +353,272 @@ describe("AgenticChat 跨会话状态隔离", () => {
     await waitForText("已连续运行 38 天。");
     expect(byText("助手正在思考与响应中，请稍候...")).toBeNull();
     expect(byText("模型连接异常 (Connection error.)，正在自动重试 (第 1 次)...")).toBeNull();
+  });
+});
+
+// ------------------------------------------------------------------
+// 工单 03：顶栏瘦身与联网搜索单行化
+// ------------------------------------------------------------------
+describe("AgenticChat 顶栏瘦身与联网搜索开关", () => {
+  it("顶栏已无知识库/受控主机勾选按钮、无会话挂载行与常驻已激活胶囊栏", async () => {
+    h.state.kbs = kbFixtures;
+    h.state.hosts = hostFixtures;
+    h.state.sessions = [
+      {
+        id: "s1",
+        title: "会话一",
+        thinkingLevel: "medium",
+        scope: {
+          kbIds: ["kb1"],
+          hostIds: ["h1"],
+          hostDynamicGrants: [
+            { id: "g1", hostId: "h1", signature: "systemctl restart *", createdAt: 1 },
+          ],
+          webSearch: false,
+          subagentEnabled: true,
+        },
+      },
+    ];
+    h.state.messages = { s1: [] };
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const text = container.textContent ?? "";
+    expect(text).not.toContain("会话挂载");
+    expect(text).not.toContain("已挂载");
+    expect(text).not.toContain("动态授权生效");
+    expect(text).not.toContain("清空动态授权");
+
+    const buttons = [...container.querySelectorAll("button")].map((b) => b.textContent ?? "");
+    expect(buttons.some((t) => t.includes("知识库"))).toBe(false);
+    expect(buttons.some((t) => t.includes("受控主机"))).toBe(false);
+
+    // 单会话安全画像收紧下拉框已彻底下线
+    const selects = [...container.querySelectorAll("select")];
+    expect(selects.some((s) => s.title.includes("收紧"))).toBe(false);
+    expect(container.querySelector("select[title*='收紧']")).toBeNull();
+  });
+
+  it("联网搜索开关位于单行顶栏，点击仅 PATCH { scope: { webSearch } }", async () => {
+    h.state.messages = { s1: [] };
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const toggle = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("联网搜索"),
+    ) as HTMLButtonElement | undefined;
+    expect(toggle).toBeTruthy();
+
+    await click(toggle!);
+    await flush();
+
+    expect(h.state.updateSessionCalls).toHaveLength(1);
+    // 仅切换 webSearch，绝不回传覆盖式的 kbIds / hostIds。
+    expect(h.state.updateSessionCalls[0]).toEqual({
+      id: "s1",
+      data: { scope: { webSearch: true } },
+    });
+  });
+});
+
+// ------------------------------------------------------------------
+// 工单 03：@ 提及自动补全与增量激活 ID
+// ------------------------------------------------------------------
+describe("AgenticChat @ 提及浮层与增量激活", () => {
+  beforeEach(() => {
+    h.state.kbs = kbFixtures;
+    h.state.hosts = hostFixtures;
+    h.state.messages = { s1: [] };
+  });
+
+  it("键入 @ 弹出知识库/受控主机分组浮层，支持过滤、上下键与回车补全（不发送）", async () => {
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "@");
+    await flush();
+
+    const popover = mentionPopover();
+    expect(popover).toBeTruthy();
+    expect(popover!.textContent).toContain("知识库");
+    expect(popover!.textContent).toContain("受控主机");
+    expect(popover!.textContent).toContain("运维手册");
+    expect(popover!.textContent).toContain("产品文档");
+    expect(popover!.textContent).toContain("Prod");
+
+    // 大小写不敏感 + 名称/简介/标签过滤
+    await typeInto(textarea, "@运维");
+    await flush();
+    expect(mentionPopover()!.textContent).toContain("运维手册");
+    expect(mentionPopover()!.textContent).not.toContain("产品文档");
+    expect(mentionPopover()!.textContent).not.toContain("Prod");
+
+    await typeInto(textarea, "@prod");
+    await flush();
+    expect(mentionPopover()!.textContent).toContain("Prod");
+    expect(mentionPopover()!.textContent).not.toContain("运维手册");
+
+    // 无匹配项时给出轻量空状态
+    await typeInto(textarea, "@zzzz");
+    await flush();
+    expect(mentionPopover()!.textContent).toContain("没有匹配");
+
+    // 回到完整候选，下移一位后回车补全
+    await typeInto(textarea, "@");
+    await flush();
+    await pressKey(textarea, "ArrowDown");
+    await pressKey(textarea, "Enter");
+    await flush();
+
+    expect(textarea.value).toBe("@产品文档 ");
+    // 浮层激活时回车只补全，绝不直接发送消息
+    expect(h.state.streamCalls).toHaveLength(0);
+    expect(mentionPopover()).toBeNull();
+  });
+
+  it("Escape 关闭浮层且不插入任何内容", async () => {
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "@");
+    await flush();
+    expect(mentionPopover()).toBeTruthy();
+
+    await pressKey(textarea, "Escape");
+    await flush();
+    expect(mentionPopover()).toBeNull();
+    expect(textarea.value).toBe("@");
+  });
+
+  it("鼠标点击候选插入 @名称，发送时携带 activateHostIds 且不传覆盖式 kbIds/hostIds", async () => {
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "@");
+    await flush();
+
+    const hostOption = container.querySelector(
+      '[data-testid="mention-option-host-h1"]',
+    ) as HTMLElement | null;
+    expect(hostOption).toBeTruthy();
+    await click(hostOption!);
+    await flush();
+    expect(textarea.value).toBe("@Prod ");
+
+    await typeInto(textarea, "@Prod 看下当前负载");
+    await flush();
+    await submitMainForm();
+
+    expect(h.state.streamCalls).toHaveLength(1);
+    const options = h.state.streamCalls[0][3];
+    expect(options.activateHostIds).toEqual(["h1"]);
+    expect(options.activateKbIds).toBeUndefined();
+    // 普通发送不再向 streamAgentChat 传递覆盖式 scope / kbIds / hostIds。
+    expect(options.scope).toBeUndefined();
+    expect(options).not.toHaveProperty("kbIds");
+    expect(options).not.toHaveProperty("hostIds");
+  });
+
+  it("选中后在发送前用退格删掉 @名称，绝不误传该 ID", async () => {
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "@");
+    await flush();
+    await click(container.querySelector('[data-testid="mention-option-kb-kb1"]') as HTMLElement);
+    await flush();
+    expect(textarea.value).toBe("@运维手册 ");
+
+    // 发送前把 `@运维手册 ` 删掉
+    await typeInto(textarea, "帮我看下备份策略");
+    await flush();
+    await submitMainForm();
+
+    expect(h.state.streamCalls).toHaveLength(1);
+    const options = h.state.streamCalls[0][3];
+    expect(options.activateKbIds ?? []).toEqual([]);
+    expect(options.activateHostIds ?? []).toEqual([]);
+  });
+
+  it("手动完整键入 @精确名称 也会被解析为增量激活 ID", async () => {
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "查下 @运维手册 里的备份策略");
+    await flush();
+    await submitMainForm();
+
+    expect(h.state.streamCalls).toHaveLength(1);
+    expect(h.state.streamCalls[0][3].activateKbIds).toEqual(["kb1"]);
+  });
+
+  it("运行中插话纠偏同样携带 @ 解析出的增量激活 ID", async () => {
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "开始巡检");
+    await submitMainForm();
+    await act(async () => {
+      h.push({ type: "init", session_id: "s1", user_message_id: "user_1" });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await waitForText("助手正在思考与响应中，请稍候...");
+
+    await typeInto(textarea, "@Prod 先别重启");
+    await flush();
+
+    const steerBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("插话纠偏"),
+    ) as HTMLButtonElement | undefined;
+    expect(steerBtn).toBeTruthy();
+    await click(steerBtn!);
+    await flush();
+
+    const steerCall = h.state.submitCalls.find((c) => c.data?.whenBusy === "steer");
+    expect(steerCall).toBeTruthy();
+    expect(steerCall!.data.activateHostIds).toEqual(["h1"]);
+    expect(steerCall!.data.activateKbIds).toBeUndefined();
+  });
+
+  it("历史消息编辑重发框同样支持 @ 浮层并携带增量激活 ID", async () => {
+    h.state.messages = {
+      s1: [{ id: "msg_1", session_id: "s1", role: "user", content: "旧提问", created_at: "", sources: [] }],
+    };
+    renderChat("/agentic-chat/s1");
+    await waitForText("旧提问");
+
+    const editBtn = container.querySelector('button[title="编辑"]') as HTMLElement | null;
+    expect(editBtn).toBeTruthy();
+    await click(editBtn!);
+    await flush();
+
+    const editArea = [...container.querySelectorAll("textarea")].find(
+      (t) => t.value === "旧提问",
+    ) as HTMLTextAreaElement | undefined;
+    expect(editArea).toBeTruthy();
+
+    await typeInto(editArea!, "@");
+    await flush();
+    expect(mentionPopover()).toBeTruthy();
+    expect(mentionPopover()!.textContent).toContain("运维手册");
+
+    await typeInto(editArea!, "@Prod 重新巡检");
+    await flush();
+
+    const sendBtn = [...container.querySelectorAll("button")].find(
+      (b) => (b.textContent ?? "").trim() === "发送",
+    ) as HTMLButtonElement | undefined;
+    expect(sendBtn).toBeTruthy();
+    await click(sendBtn!);
+    await flush();
+
+    expect(h.state.streamCalls).toHaveLength(1);
+    expect(h.state.streamCalls[0][3].activateHostIds).toEqual(["h1"]);
   });
 });

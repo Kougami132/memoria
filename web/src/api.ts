@@ -67,8 +67,8 @@ export type OperationRiskTier = 'observe' | 'mutate' | 'forbidden'
 /** 策略裁决结果。 */
 export type PolicyVerdict = 'allow' | 'ask' | 'deny'
 
-/** 主机允许接入的通道标识。 */
-export type HostChannelKey = 'web' | 'qq_private' | 'openai_api'
+/** 主机操作来源通道标识（历史 `openai_api` 审计行仅在读取层兜底展示）。 */
+export type HostChannelKey = 'web' | 'qq_private'
 
 /** 会话动态授权：基于动作签名的会话内同类操作免重复审批许可。 */
 export interface SessionDynamicGrant {
@@ -121,9 +121,6 @@ export interface HostAuditLogsResponse {
 export interface ConversationScope {
   kbIds: string[]
   hostIds: string[]
-  hostSecurityModes: Record<string, HostSecurityMode>
-  /** 会话级安全画像收紧（不得高于主机画像上限）。 */
-  hostSecurityProfiles?: Record<string, HostSecurityProfile>
   /** 会话动态授权列表。 */
   hostDynamicGrants?: SessionDynamicGrant[]
   webSearch: boolean
@@ -134,7 +131,7 @@ export interface Session {
   id: string
   durableId?: number
   title: string
-  channel?: 'web' | 'openai' | 'qq'
+  channel?: 'web' | 'qq'
   modelProvider?: string
   modelId?: string
   thinkingLevel?: ThinkingLevel
@@ -247,27 +244,6 @@ export interface AgentTrace {
   created_at?: string
 }
 
-export interface InvocationLog {
-  id: string
-  timestamp: string
-  endpoint: string
-  method: string
-  model: string
-  status_code: number
-  duration_ms: number
-  prompt_tokens: number
-  completion_tokens: number
-  total_tokens: number
-  session_id?: string | null
-  error_msg?: string | null
-}
-
-export interface InvocationLogsResponse {
-  items: InvocationLog[]
-  limit: number
-  offset: number
-}
-
 export interface SystemLogsResponse {
   status: string
   file_exists: boolean
@@ -325,7 +301,6 @@ export interface Settings {
   embedding_api_key?: string
   openai_base_url: string
   openai_api_key: string
-  external_api_token: string
   embedding_provider?: string
   embedding_model: string
   llm_model: string
@@ -349,7 +324,6 @@ export interface SettingsUpdate {
   embedding_api_key?: string
   openai_base_url?: string
   api_key?: string
-  external_api_token?: string
   embedding_provider?: string
   embedding_model?: string
   llm_model?: string
@@ -503,6 +477,10 @@ export const submitToConversation = (
     modelId?: string
     thinkingLevel?: ThinkingLevel
     scope?: Partial<ConversationScope>
+    /** `@` 提及随消息附带的知识库增量激活 ID。 */
+    activateKbIds?: string[]
+    /** `@` 提及随消息附带的受控主机增量激活 ID。 */
+    activateHostIds?: string[]
     wait?: boolean
   },
 ) =>
@@ -690,6 +668,7 @@ function resolveToolAgentMeta(toolName: string): {
     toolName === 'kb_search' ||
     toolName === 'kb_read' ||
     toolName === 'list_knowledge_bases' ||
+    toolName === 'activate_knowledge_base' ||
     toolName === 'search_knowledge_base' ||
     toolName === 'read_knowledge_document' ||
     toolName === 'delegate_to_knowledge_agent'
@@ -700,6 +679,7 @@ function resolveToolAgentMeta(toolName: string): {
     toolName === 'host_exec' ||
     toolName === 'host_read_log' ||
     toolName === 'list_hosts' ||
+    toolName === 'activate_host' ||
     toolName === 'get_host_info' ||
     toolName === 'run_host_command' ||
     toolName === 'read_host_log_tail' ||
@@ -781,6 +761,8 @@ export async function* streamAgentChat(
     thinkingLevel?: ThinkingLevel
     scope?: Partial<ConversationScope>
     whenBusy?: 'steer' | 'followUp'
+    activateKbIds?: string[]
+    activateHostIds?: string[]
   },
 ): AsyncGenerator<AgentStreamEvent> {
   // 1. Admit submission on pi-durable conversation
@@ -792,6 +774,8 @@ export async function* streamAgentChat(
     modelId: options?.modelId,
     thinkingLevel: options?.thinkingLevel,
     scope: options?.scope,
+    activateKbIds: options?.activateKbIds,
+    activateHostIds: options?.activateHostIds,
   })
 
   const activeSessionId = submitRes.conversation.id
@@ -1553,7 +1537,6 @@ export interface Host {
   /** @deprecated 历史三级枚举，仅用于兼容存量数据；展示请走 resolveHostProfile。 */
   security_mode?: HostSecurityMode
   security_profile: HostSecurityProfile
-  allowed_channels: HostChannelKey[]
   timeout_seconds: number
   status: 'active' | 'inactive' | 'error'
   os_info?: string
@@ -1574,7 +1557,6 @@ export interface HostCreate {
   safe_mode?: boolean
   security_mode?: HostSecurityMode
   security_profile?: HostSecurityProfile
-  allowed_channels?: HostChannelKey[]
   timeout_seconds?: number
 }
 
@@ -1628,14 +1610,6 @@ export const respondHostApproval = (
 // Logs
 // ------------------------------------------------------------------
 export const logsApi = {
-  listInvocations: (params?: { limit?: number; offset?: number }) => {
-    const q = new URLSearchParams()
-    if (params?.limit) q.set('limit', String(params.limit))
-    if (params?.offset) q.set('offset', String(params.offset))
-    const queryStr = q.toString() ? `?${q.toString()}` : ''
-    return req<InvocationLogsResponse>(`/logs/invocations${queryStr}`)
-  },
-  clearInvocations: () => req<void>('/logs/invocations', { method: 'DELETE' }),
   listHostAudits: (params?: {
     host_id?: string
     channel?: HostChannelKey

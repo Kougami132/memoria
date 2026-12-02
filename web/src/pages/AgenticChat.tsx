@@ -1,5 +1,5 @@
 import { Button } from '@/components/ui/button'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useParams } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
@@ -33,26 +33,22 @@ import {
   Server,
   Terminal,
   MessageSquarePlus,
-  Shield,
 } from 'lucide-react'
 import * as api from '@/api'
 import type {
   AgentTraceSpan,
   Message,
   Source,
-  HostSecurityProfile,
   OperationRiskTier,
   HostApprovalDecision,
 } from '@/api'
-import { ScopeSelectorPopover } from '@/components/ScopeSelectorPopover'
 import {
-  HOST_PROFILES as HOST_PROFILE_ORDER,
-  PROFILE_BADGE_CLASS as HOST_PROFILE_BADGE,
-  PROFILE_LABEL as HOST_PROFILE_LABEL,
-  normalizeSecurityProfile,
-  resolveHostProfile,
-  riskTierMeta,
-} from '@/lib/host-security'
+  MentionAutocompletePopover,
+  extractActivatedMentionIds,
+  useMentionAutocomplete,
+  type MentionTarget,
+} from '@/components/MentionAutocompletePopover'
+import { PROFILE_LABEL as HOST_PROFILE_LABEL, resolveHostProfile, riskTierMeta } from '@/lib/host-security'
 
 const mdComponents: Components = {
   p: ({ children }) => <p className="mb-3 leading-7 last:mb-0">{children}</p>,
@@ -126,9 +122,11 @@ const TOOL_CN_MAP: Record<string, string> = {
   delegate_to_host_agent: '委派主机运维专家 (HostAgent)',
   delegate_to_web_agent: '委派联网检索 (WebAgent)',
   list_knowledge_bases: '查询可用知识库',
+  activate_knowledge_base: '激活知识库',
   search_knowledge_base: '检索知识库内容',
   read_knowledge_document: '查看知识库文档全文',
   list_hosts: '查询可用远程主机',
+  activate_host: '激活受控主机',
   run_host_command: '远程执行受控命令',
   read_host_log_tail: '读取主机日志文件末尾',
 }
@@ -150,9 +148,11 @@ function getToolIcon(name?: string, type?: string) {
     return <Globe className="w-3.5 h-3.5 text-sky-500" />
   }
   if (name === 'list_knowledge_bases') return <Database className="w-3.5 h-3.5 text-blue-500" />
+  if (name === 'activate_knowledge_base') return <Database className="w-3.5 h-3.5 text-emerald-500" />
   if (name === 'search_knowledge_base' || name === 'kb_search') return <Search className="w-3.5 h-3.5 text-amber-500" />
   if (name === 'read_knowledge_document' || name === 'kb_read') return <BookOpen className="w-3.5 h-3.5 text-emerald-500" />
   if (name === 'list_hosts') return <Server className="w-3.5 h-3.5 text-indigo-500" />
+  if (name === 'activate_host') return <Server className="w-3.5 h-3.5 text-emerald-500" />
   if (name === 'get_host_info') return <Activity className="w-3.5 h-3.5 text-emerald-500" />
   if (name === 'run_host_command' || name === 'host_exec') return <Terminal className="w-3.5 h-3.5 text-sky-500" />
   if (name === 'read_host_log_tail' || name === 'host_read_log') return <Terminal className="w-3.5 h-3.5 text-teal-500" />
@@ -268,14 +268,39 @@ export function AgenticChat() {
   const [modelId, setModelId] = useState<string>('')
   const lastDefaultModelRef = useRef<string | null>(null)
   const [thinkingLevel, setThinkingLevel] = useState<api.ThinkingLevel>('medium')
-  const [scope, setScope] = useState<api.ConversationScope>({
-    kbIds: [],
-    hostIds: [],
-    hostSecurityModes: {},
-    hostSecurityProfiles: {},
-    hostDynamicGrants: [],
-    webSearch: false,
-    subagentEnabled: true,
+  // 会话已激活的知识库/主机不再由前端勾选维护：仅按 `@` 增量激活，联网搜索为唯一可切换偏好。
+  const [webSearch, setWebSearch] = useState(false)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+
+  // `@` 提及候选：知识库 + 受控主机（主机副标题仅展示描述/画像，绝不暴露连接标识）。
+  const mentionTargets = useMemo<MentionTarget[]>(
+    () => [
+      ...kbs.map((kb) => ({
+        id: kb.id,
+        kind: 'kb' as const,
+        name: kb.name,
+        subtitle: kb.description || (kb.type === 'vault' ? '外部仓库 (Vault)' : '文件知识库'),
+        keywords: [kb.description ?? ''],
+      })),
+      ...hosts.map((host) => {
+        const profileLabel = HOST_PROFILE_LABEL[resolveHostProfile(host)]
+        return {
+          id: host.id,
+          kind: 'host' as const,
+          name: host.name,
+          subtitle: host.description || `安全画像：${profileLabel}`,
+          keywords: [...(host.tags ?? []), profileLabel],
+        }
+      }),
+    ],
+    [kbs, hosts],
+  )
+
+  const mention = useMentionAutocomplete({
+    textareaRef: inputRef,
+    value: input,
+    onChange: setInput,
+    targets: mentionTargets,
   })
 
   // 模型以系统设置为准（会话不固持模型）：默认模型一变，页面立刻跟随，
@@ -294,21 +319,14 @@ export function AgenticChat() {
 
   // Sync conversation config when switching active session
   useEffect(() => {
-    if (!activeSessionId) return
+    if (!activeSessionId) {
+      setWebSearch(false)
+      return
+    }
     const activeSess = sessions.find((s) => s.id === activeSessionId)
     if (activeSess) {
       if (activeSess.thinkingLevel) setThinkingLevel(activeSess.thinkingLevel)
-      if (activeSess.scope) {
-        setScope({
-          kbIds: activeSess.scope.kbIds ?? [],
-          hostIds: activeSess.scope.hostIds ?? [],
-          hostSecurityModes: activeSess.scope.hostSecurityModes ?? {},
-          hostSecurityProfiles: activeSess.scope.hostSecurityProfiles ?? {},
-          hostDynamicGrants: activeSess.scope.hostDynamicGrants ?? [],
-          webSearch: activeSess.scope.webSearch ?? false,
-          subagentEnabled: activeSess.scope.subagentEnabled ?? true,
-        })
-      }
+      setWebSearch(activeSess.scope?.webSearch ?? false)
     }
   }, [activeSessionId, sessions])
 
@@ -316,7 +334,7 @@ export function AgenticChat() {
     modelProvider?: string
     modelId?: string
     thinkingLevel?: api.ThinkingLevel
-    scope?: api.ConversationScope
+    scope?: Partial<api.ConversationScope>
   }) => {
     if (!activeSessionId) return
     try {
@@ -327,70 +345,11 @@ export function AgenticChat() {
     }
   }
 
-  const toggleKbScope = (kbId: string) => {
-    const exists = scope.kbIds.includes(kbId)
-    const nextScope: api.ConversationScope = {
-      ...scope,
-      kbIds: exists ? scope.kbIds.filter((id) => id !== kbId) : [...scope.kbIds, kbId],
-    }
-    setScope(nextScope)
-    void persistConversationConfig({ scope: nextScope })
-  }
-
-  const setKbIdsScope = (kbIds: string[]) => {
-    const nextScope: api.ConversationScope = {
-      ...scope,
-      kbIds,
-    }
-    setScope(nextScope)
-    void persistConversationConfig({ scope: nextScope })
-  }
-
-  const toggleHostScope = (hostId: string) => {
-    const exists = scope.hostIds.includes(hostId)
-    const nextScope: api.ConversationScope = {
-      ...scope,
-      hostIds: exists ? scope.hostIds.filter((id) => id !== hostId) : [...scope.hostIds, hostId],
-    }
-    setScope(nextScope)
-    void persistConversationConfig({ scope: nextScope })
-  }
-
-  const setHostIdsScope = (hostIds: string[]) => {
-    const nextScope: api.ConversationScope = {
-      ...scope,
-      hostIds,
-    }
-    setScope(nextScope)
-    void persistConversationConfig({ scope: nextScope })
-  }
-
-  // 会话内临时收紧某台主机的安全画像（不得超过主机自身画像上限）。
-  const updateHostProfile = (hostId: string, profile: HostSecurityProfile) => {
-    const hostSecurityProfiles = { ...(scope.hostSecurityProfiles ?? {}), [hostId]: profile }
-    const nextScope: api.ConversationScope = {
-      ...scope,
-      hostSecurityProfiles,
-      hostDynamicGrants: scope.hostDynamicGrants ?? [],
-    }
-    setScope(nextScope)
-    void persistConversationConfig({ scope: nextScope })
-  }
-
-  // 一键清空当前会话的全部动态授权。
-  const clearDynamicGrants = () => {
-    const nextScope: api.ConversationScope = { ...scope, hostDynamicGrants: [] }
-    setScope(nextScope)
-    void persistConversationConfig({ scope: nextScope })
-  }
-
+  // 切换联网搜索只 PATCH `{ scope: { webSearch } }`，后端保持既有 kbIds / hostIds / 动态授权不变。
   const toggleWebSearchScope = () => {
-    const nextScope: api.ConversationScope = {
-      ...scope,
-      webSearch: !scope.webSearch,
-    }
-    setScope(nextScope)
-    void persistConversationConfig({ scope: nextScope })
+    const next = !webSearch
+    setWebSearch(next)
+    void persistConversationConfig({ scope: { webSearch: next } })
   }
 
   // Listen to global new chat event from sidebar
@@ -560,7 +519,12 @@ export function AgenticChat() {
     }
   }
 
-  const executeAgentStream = async (text: string, targetSessionId?: string, userMsgId?: string) => {
+  const executeAgentStream = async (
+    text: string,
+    targetSessionId?: string,
+    userMsgId?: string,
+    activated?: { kbIds: string[]; hostIds: string[] },
+  ) => {
     currentSendingTextRef.current = text
     if (userMsgId) currentTempUserMsgIdRef.current = userMsgId
     currentUserMsgIdRef.current = null
@@ -569,6 +533,7 @@ export function AgenticChat() {
 
     // 先归到目标会话（新会话尚未分配 id 时用空串），init 拿到真实 id 后再改归属。
     let streamOwner = targetSessionId || activeSessionId || ''
+    const isNewConversation = !targetSessionId && !activeSessionId
     stickToBottomRef.current = true
     setActiveStream({
       sessionId: streamOwner,
@@ -589,7 +554,10 @@ export function AgenticChat() {
         modelProvider,
         modelId: modelId || settings?.llm_model,
         thinkingLevel,
-        scope,
+        // 普通发送不再覆盖式回传 kbIds / hostIds；新建会话仅带 webSearch 初始偏好。
+        scope: isNewConversation ? { webSearch } : undefined,
+        activateKbIds: activated && activated.kbIds.length > 0 ? activated.kbIds : undefined,
+        activateHostIds: activated && activated.hostIds.length > 0 ? activated.hostIds : undefined,
       })) {
         if (event.type === 'init') {
           if (event.user_message_id) {
@@ -793,9 +761,11 @@ export function AgenticChat() {
       sources: [],
     }
 
+    const activated = extractActivatedMentionIds(text, mentionTargets)
     setMessages((prev) => [...prev, userMsg])
     setInput('')
-    await executeAgentStream(text, activeSessionId || undefined, userMsg.id)
+    mention.close()
+    await executeAgentStream(text, activeSessionId || undefined, userMsg.id, activated)
   }
 
   const handleCopy = (msgId: string, text: string) => {
@@ -823,7 +793,8 @@ export function AgenticChat() {
         sources: [],
       }
       setMessages([...keptMessages, userMsg])
-      await executeAgentStream(newContent.trim(), activeSessionId, userMsg.id)
+      const activated = extractActivatedMentionIds(newContent.trim(), mentionTargets)
+      await executeAgentStream(newContent.trim(), activeSessionId, userMsg.id, activated)
     } catch (err) {
       console.error('Failed to edit and resend in agent chat:', err)
     }
@@ -857,7 +828,9 @@ export function AgenticChat() {
     const text = input.trim()
     const sessId = currentSessionIdRef.current || activeSessionId
     if (!text || !sessId) return
+    const activated = extractActivatedMentionIds(text, mentionTargets)
     setInput('')
+    mention.close()
     setMessages((prev) => [
       ...prev,
       {
@@ -873,6 +846,8 @@ export function AgenticChat() {
       await api.submitToConversation(sessId, {
         content: text,
         whenBusy,
+        activateKbIds: activated.kbIds.length > 0 ? activated.kbIds : undefined,
+        activateHostIds: activated.hostIds.length > 0 ? activated.hostIds : undefined,
       })
     } catch (err) {
       console.error('Failed to submit steer/followUp:', err)
@@ -880,6 +855,8 @@ export function AgenticChat() {
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // 提及浮层激活时，Enter/Tab/方向键/Escape 由其消费，绝不误触发送。
+    if (mention.handleKeyDown(e)) return
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       if (isStoppingRef.current) return
@@ -1053,9 +1030,8 @@ export function AgenticChat() {
 
       {/* Main Chat Area */}
       <div className="flex-1 flex flex-col h-full bg-background overflow-hidden">
-        {/* Header & Scope Toggles */}
-        <div className="border-b border-border px-4 py-2.5 flex flex-col gap-2 bg-background/95">
-          <div className="flex items-center justify-between gap-3 flex-wrap">
+        {/* Header（单行紧凑顶栏：模型 / 思考深度 / 联网搜索 / 新对话） */}
+        <div className="border-b border-border px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap bg-background/95">
             <div className="flex items-center gap-3 flex-wrap">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-primary" />
@@ -1114,6 +1090,21 @@ export function AgenticChat() {
                   )
                 })}
               </div>
+
+              {/* Web Search Toggle（并入单行顶栏） */}
+              <button
+                type="button"
+                onClick={toggleWebSearchScope}
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] transition-colors cursor-pointer ${
+                  webSearch
+                    ? 'border-sky-500/50 bg-sky-500/10 text-sky-600 dark:text-sky-400 font-medium'
+                    : 'border-border text-muted-foreground hover:bg-muted/60'
+                }`}
+                title="切换当前会话是否允许联网检索"
+              >
+                <Globe className="w-3 h-3" />
+                <span>联网搜索</span>
+              </button>
             </div>
 
             <button
@@ -1123,112 +1114,6 @@ export function AgenticChat() {
               <MessageSquarePlus className="w-3.5 h-3.5" />
               <span>新对话</span>
             </button>
-          </div>
-
-          {/* Scope Toggles Row (KBs, Hosts, Web Search) */}
-          <div className="flex items-center gap-2 flex-wrap text-xs">
-            <span className="text-[11px] text-muted-foreground font-medium">会话挂载:</span>
-
-            {/* Web Search Toggle */}
-            <button
-              type="button"
-              onClick={toggleWebSearchScope}
-              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] transition-colors cursor-pointer ${
-                scope.webSearch
-                  ? 'border-sky-500/50 bg-sky-500/10 text-sky-600 dark:text-sky-400 font-medium'
-                  : 'border-border text-muted-foreground hover:bg-muted/60'
-              }`}
-              title="切换当前会话是否允许联网检索"
-            >
-              <Globe className="w-3 h-3" />
-              <span>联网搜索</span>
-            </button>
-
-            {/* Knowledge Base Popover */}
-            <ScopeSelectorPopover
-              title="知识库"
-              icon={Database}
-              items={kbs.map((kb) => ({
-                id: kb.id,
-                name: kb.name,
-                subtitle: kb.description || (kb.type === 'vault' ? '外部仓库 (Vault)' : '文件知识库'),
-              }))}
-              selectedIds={scope.kbIds}
-              onToggle={toggleKbScope}
-              onSelectAll={() => setKbIdsScope(kbs.map((k) => k.id))}
-              onClearAll={() => setKbIdsScope([])}
-              accentType="emerald"
-              emptyMessage="暂无可用知识库，可在「知识库」页面中创建"
-            />
-
-            {/* Host Popover */}
-            <ScopeSelectorPopover
-              title="受控主机"
-              icon={Server}
-              items={hosts.map((h) => ({
-                id: h.id,
-                name: h.name,
-                subtitle: `${h.username}@${h.host}:${h.port || 22}`,
-              }))}
-              selectedIds={scope.hostIds}
-              onToggle={toggleHostScope}
-              onSelectAll={() => setHostIdsScope(hosts.map((h) => h.id))}
-              onClearAll={() => setHostIdsScope([])}
-              accentType="amber"
-              emptyMessage="暂无受控主机，可在「主机管理」中添加"
-              renderItemExtra={(item) => {
-                const host = hosts.find((h) => h.id === item.id)
-                if (!host) return null
-                const ceiling: HostSecurityProfile = resolveHostProfile(host)
-                // 历史会话可能仍存 `ops_trusted` 等旧画像值，统一归一化后再作为下拉值。
-                const current: HostSecurityProfile = normalizeSecurityProfile(
-                  scope.hostSecurityProfiles?.[host.id] ?? ceiling,
-                )
-                const options = HOST_PROFILE_ORDER.filter(
-                  (p) => api.PROFILE_RANK[p] <= api.PROFILE_RANK[ceiling],
-                )
-                return (
-                  <div className="flex items-center justify-between gap-2 rounded-lg bg-background/60 border border-border/60 px-2 py-1">
-                    <span
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${HOST_PROFILE_BADGE[ceiling]}`}
-                      title="主机安全画像上限（Ceiling）"
-                    >
-                      <Shield className="w-2.5 h-2.5" />
-                      上限 {HOST_PROFILE_LABEL[ceiling]}
-                    </span>
-                    <select
-                      value={current}
-                      onChange={(e) => updateHostProfile(host.id, e.target.value as HostSecurityProfile)}
-                      className="h-6 rounded-md border border-border bg-background text-[10px] px-1.5 text-foreground"
-                      title="仅可在不高于主机上限的范围内收紧当前会话权限"
-                    >
-                      {options.map((p) => (
-                        <option key={p} value={p}>
-                          收紧为 {HOST_PROFILE_LABEL[p]}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )
-              }}
-              footer={
-                (scope.hostDynamicGrants?.length ?? 0) > 0 ? (
-                  <div className="flex items-center justify-between text-[11px] px-1">
-                    <span className="text-muted-foreground">
-                      动态授权生效 <span className="font-semibold text-foreground">{scope.hostDynamicGrants!.length}</span> 条
-                    </span>
-                    <button
-                      type="button"
-                      onClick={clearDynamicGrants}
-                      className="text-rose-600 dark:text-rose-400 hover:underline font-medium cursor-pointer"
-                    >
-                      清空动态授权
-                    </button>
-                  </div>
-                ) : undefined
-              }
-            />
-          </div>
         </div>
 
         {/* Message Container */}
@@ -1271,6 +1156,7 @@ export function AgenticChat() {
                   onCopy={handleCopy}
                   isCopied={copiedMessageId === msg.id}
                   onRespondApproval={handleRespondHistoricalApproval}
+                  mentionTargets={mentionTargets}
                 />
               ))}
 
@@ -1286,22 +1172,35 @@ export function AgenticChat() {
           <form onSubmit={handleSend} className="max-w-3xl mx-auto flex flex-col gap-2">
             <div className="relative border border-border rounded-xl bg-muted/20 focus-within:ring-1 focus-within:ring-primary focus-within:border-primary transition-all">
               <textarea
+                ref={inputRef}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value)
+                  mention.syncFromCaret(
+                    e.target.value,
+                    e.target.selectionStart ?? e.target.value.length,
+                  )
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder={
                   isResponding
                     ? '运行中可直接输入插话纠偏 (Enter 立即插话 Steer)...'
-                    : '给 AI Agent 发送消息... (Enter 发送，Shift + Enter 换行)'
+                    : '给 AI Agent 发送消息... 输入 @ 可选择知识库 / 受控主机 (Enter 发送)'
                 }
                 rows={3}
                 className="w-full resize-none bg-transparent px-3.5 py-2.5 text-sm outline-none placeholder:text-muted-foreground"
               />
+              {mention.open && (
+                <MentionAutocompletePopover
+                  groups={mention.groups}
+                  activeIndex={mention.activeIndex}
+                  onSelect={mention.select}
+                  onClose={mention.close}
+                />
+              )}
               <div className="flex items-center justify-between px-3 py-1.5 border-t border-border/50 bg-background/50 rounded-b-xl">
                 <div className="text-[11px] text-muted-foreground">
-                  {scope.kbIds.length > 0 || scope.hostIds.length > 0 || scope.webSearch
-                    ? `已挂载: ${scope.kbIds.length} 知识库 · ${scope.hostIds.length} 主机${scope.webSearch ? ' · 联网开启' : ''}`
-                    : '纯对话模式 (未挂载知识库/主机)'}
+                  {webSearch ? '已开启联网搜索 · ' : ''}输入 @ 可指定知识库或受控主机
                 </div>
                 <div className="flex items-center gap-2">
                   {isResponding ? (
@@ -1443,6 +1342,7 @@ function ChatMessageItem({
   onCopy,
   isCopied,
   onRespondApproval,
+  mentionTargets,
 }: {
   msg: Message
   isResponding: boolean
@@ -1457,12 +1357,19 @@ function ChatMessageItem({
   onCopy: (msgId: string, text: string) => void
   isCopied: boolean
   onRespondApproval?: (approvalId: string, decision: HostApprovalDecision, reason?: string) => void
+  mentionTargets: MentionTarget[]
 }) {
   const isUser = msg.role === 'user'
   const [traceExpanded, setTraceExpanded] = useState(false)
   const [thoughtExpanded, setThoughtExpanded] = useState(false)
   const [editInput, setEditInput] = useState(msg.content)
   const editInputRef = useRef<HTMLTextAreaElement>(null)
+  const editMention = useMentionAutocomplete({
+    textareaRef: editInputRef,
+    value: editInput,
+    onChange: setEditInput,
+    targets: mentionTargets,
+  })
 
   // Parse trace & thought from metadata if available
   const trace = msg.trace
@@ -1489,15 +1396,21 @@ function ChatMessageItem({
         {/* User Message */}
         {isUser ? (
           isEditing ? (
-            <div className="w-full min-w-[320px] max-w-xl bg-card border border-border p-3 rounded-2xl shadow-sm space-y-2">
+            <div className="relative w-full min-w-[320px] max-w-xl bg-card border border-border p-3 rounded-2xl shadow-sm space-y-2">
               <textarea
                 ref={editInputRef}
                 value={editInput}
                 onChange={(e) => {
                   setEditInput(e.target.value)
                   onChangeEditContent(e.target.value)
+                  editMention.syncFromCaret(
+                    e.target.value,
+                    e.target.selectionStart ?? e.target.value.length,
+                  )
                 }}
                 onKeyDown={(e) => {
+                  // 编辑框内的 `@` 浮层优先消费按键，Enter 仅补全不提交。
+                  if (editMention.handleKeyDown(e)) return
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault()
                     if (editInput.trim()) onSaveEdit(msg.id, editInput.trim())
@@ -1507,6 +1420,14 @@ function ChatMessageItem({
                 rows={3}
                 className="w-full bg-transparent resize-none border-0 text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden leading-relaxed"
               />
+              {editMention.open && (
+                <MentionAutocompletePopover
+                  groups={editMention.groups}
+                  activeIndex={editMention.activeIndex}
+                  onSelect={editMention.select}
+                  onClose={editMention.close}
+                />
+              )}
               <div className="flex items-center justify-end gap-2 pt-1 border-t border-border/50">
                 <Button
                   size="sm"

@@ -107,4 +107,58 @@ describe("页面空态冒烟", () => {
       expect(rendered).toEqual([]);
     });
   }
+
+  // 工单 03：废弃面板下线后，空态下也不应再出现任何残留入口。
+  it("Logs 空态默认落在主机审计且无「调用日志」入口", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/logs"]}>
+            <Routes>
+              <Route path="*" element={<pages.Logs />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    for (let i = 0; i < 3; i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+    const text = container.textContent ?? "";
+    expect(text).toContain("主机审计");
+    expect(text).not.toContain("调用日志");
+    expect(text).not.toContain("invocations");
+  });
+
+  it("Settings 空态不再渲染「外部 API 访问凭据」卡片", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/settings"]}>
+            <Routes>
+              <Route path="*" element={<pages.Settings />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    for (let i = 0; i < 3; i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+    const text = container.textContent ?? "";
+    expect(text).not.toContain("外部 API 访问凭据");
+    expect(text).not.toContain("external_api_token");
+  });
 });

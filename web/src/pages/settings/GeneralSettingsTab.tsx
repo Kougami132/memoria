@@ -1,9 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
-import { PasswordInput } from '@/components/ui/password-input'
 import { Textarea } from '@/components/ui/textarea'
-import { Label } from '@/components/ui/label'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import {
   Save,
@@ -13,9 +11,6 @@ import {
   Database,
   Upload,
   AlertCircle,
-  ShieldCheck,
-  Copy,
-  Wand2,
 } from 'lucide-react'
 import * as api from '@/api'
 import type { Settings, SettingsUpdate } from '@/api'
@@ -29,23 +24,17 @@ export default function GeneralSettingsTab({ settings }: GeneralSettingsTabProps
   const [form, setForm] = useState<Partial<Record<string, string>>>({})
   const [saved, setSaved] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
-  const [copiedCurl, setCopiedCurl] = useState(false)
   const [backupRestoreState, setBackupRestoreState] = useState<{
     status: 'idle' | 'loading' | 'success' | 'error'
     msg: string
   }>({ status: 'idle', msg: '' })
 
-  const initialBaselineRef = useRef<{ external_api_token?: string }>({})
   const hasInitializedRef = useRef(false)
 
   useEffect(() => {
     if (settings && !hasInitializedRef.current) {
       hasInitializedRef.current = true
-      initialBaselineRef.current = {
-        external_api_token: settings.external_api_token,
-      }
       setForm({
-        external_api_token: settings.external_api_token ?? '',
         system_prompt: settings.system_prompt ?? '',
       })
     }
@@ -60,14 +49,8 @@ export default function GeneralSettingsTab({ settings }: GeneralSettingsTabProps
       const payload: SettingsUpdate = {
         system_prompt: form.system_prompt,
       }
-      if (form.external_api_token !== initialBaselineRef.current.external_api_token) {
-        payload.external_api_token = form.external_api_token
-      }
 
       await api.updateSettings(payload)
-      initialBaselineRef.current = {
-        external_api_token: form.external_api_token,
-      }
       qc.invalidateQueries({ queryKey: ['settings'] })
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
@@ -77,27 +60,6 @@ export default function GeneralSettingsTab({ settings }: GeneralSettingsTabProps
     } finally {
       setIsSaving(false)
     }
-  }
-
-  const handleGenerateSecureToken = () => {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-    let rand = ''
-    const array = new Uint8Array(24)
-    crypto.getRandomValues(array)
-    for (let i = 0; i < array.length; i++) {
-      rand += chars[array[i] % chars.length]
-    }
-    const token = `memoria_sec_${rand}`
-    setForm((f) => ({ ...f, external_api_token: token }))
-  }
-
-  const handleCopyCurl = () => {
-    const origin = window.location.origin
-    const token = form.external_api_token ? form.external_api_token : 'YOUR_TOKEN'
-    const snippet = `curl -X POST "${origin}/v1/chat/completions" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${token}" \\\n  -d '{\n    "model": "${settings?.llm_model || 'deepseek-v4-flash'}",\n    "messages": [{"role": "user", "content": "你好"}]\n  }'`
-    navigator.clipboard.writeText(snippet)
-    setCopiedCurl(true)
-    setTimeout(() => setCopiedCurl(false), 2500)
   }
 
   const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -128,7 +90,7 @@ export default function GeneralSettingsTab({ settings }: GeneralSettingsTabProps
         <div>
           <h2 className="text-xl font-bold tracking-tight">通用与安全设置</h2>
           <p className="text-sm text-muted-foreground mt-0.5">
-            管理外部 API 接入安全鉴权、系统通用提示词及全量数据冷备份
+            管理系统通用提示词与全量数据冷备份
           </p>
         </div>
         <Button
@@ -141,62 +103,7 @@ export default function GeneralSettingsTab({ settings }: GeneralSettingsTabProps
         </Button>
       </div>
 
-      {/* 1. 外部 API 访问凭据 (External API Security) */}
-      <Card className="rounded-2xl border-border bg-card shadow-xs">
-        <CardHeader className="pb-4">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-            <CardTitle className="text-base font-semibold">外部 API 访问凭据 (External API Security)</CardTitle>
-          </div>
-          <CardDescription>
-            供第三方工具（如 NextChat、沉浸式翻译、Raycast、OpenWebUI 或移动端快捷指令）通过 Bearer Token 访问本系统 <code>/v1/chat/completions</code> 统一智能体服务
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                外部鉴权 Bearer Token
-              </Label>
-              <button
-                type="button"
-                onClick={handleGenerateSecureToken}
-                className="text-xs text-primary hover:underline flex items-center gap-1 cursor-pointer font-medium"
-              >
-                <Wand2 className="w-3 h-3" />
-                生成随机高强度 Token
-              </button>
-            </div>
-            <PasswordInput
-              placeholder="留空则不启用外部身份认证（允许任意匿名调用）"
-              value={form.external_api_token ?? ''}
-              onChange={set('external_api_token')}
-              className="rounded-xl border-border bg-background font-mono text-sm"
-            />
-            <p className="text-[11px] text-muted-foreground">
-              {form.external_api_token
-                ? '已配置鉴权 Token：所有外部客户端在请求 /v1 接口时必须在 HTTP 请求头中附带 Authorization: Bearer <Token>'
-                : '当前未配置 Token：外部请求无需验证身份即可直接调用'}
-            </p>
-          </div>
-
-          <div className="pt-2 flex items-center justify-between border-t border-border">
-            <span className="text-xs text-muted-foreground">需要接入指南或调试命令？</span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleCopyCurl}
-              className="gap-1.5 rounded-xl border-border text-xs cursor-pointer"
-            >
-              {copiedCurl ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedCurl ? '已复制调试命令' : '复制 cURL 请求示例'}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* 2. 系统通用提示词 */}
+      {/* 1. 系统通用提示词 */}
       <Card className="rounded-2xl border-border bg-card shadow-xs">
         <CardHeader className="pb-4">
           <div className="flex items-center gap-2">

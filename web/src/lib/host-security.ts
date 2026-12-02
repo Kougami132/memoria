@@ -98,24 +98,31 @@ export function resolveHostProfile(host?: {
   )
 }
 
-/** 主机接入通道选项。 */
-export const CHANNEL_OPTIONS: { key: HostChannelKey; label: string; desc: string }[] = [
-  { key: 'web', label: 'Web 控制台', desc: '允许在 Web 对话中调用该主机' },
-  { key: 'qq_private', label: 'QQ 私聊', desc: '允许通过 QQ 私聊通道调用' },
-  { key: 'openai_api', label: '外部 /v1 API', desc: '允许第三方客户端经 /v1 接口调用' },
-]
-
+/** 主机接入通道标签（仅保留 web / qq_private；`openai_api` 已随 /v1 渠道下线）。 */
 export const CHANNEL_LABEL: Record<HostChannelKey, string> = {
   web: 'Web',
   qq_private: 'QQ 私聊',
-  openai_api: '外部 /v1',
 }
 
 /** Logs 审计页使用的更完整通道标签。 */
 export const CHANNEL_LABEL_LONG: Record<HostChannelKey, string> = {
   web: 'Web 控制台',
   qq_private: 'QQ 私聊',
-  openai_api: '外部 /v1',
+}
+
+/**
+ * 历史审计行可能残留已下线通道字符串（如 `openai_api`）。未知值原样兜底展示，
+ * 避免旧记录渲染时报错或显示 `undefined`。
+ */
+export function channelLabel(channel?: string | null): string {
+  const key = (channel ?? '').trim()
+  return (CHANNEL_LABEL as Record<string, string>)[key] ?? key
+}
+
+/** 同上，返回审计页更完整的通道名称。 */
+export function channelLabelLong(channel?: string | null): string {
+  const key = (channel ?? '').trim()
+  return (CHANNEL_LABEL_LONG as Record<string, string>)[key] ?? key
 }
 
 export const RISK_TIER_ORDER: OperationRiskTier[] = ['observe', 'mutate', 'forbidden']

@@ -8,12 +8,16 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as settingsConstants from "../web/src/pages/settings/constants";
 import { RECOMMENDED_HOST_DANGEROUS_PATTERNS } from "../web/src/pages/settings/constants";
 import {
+  CHANNEL_LABEL,
+  CHANNEL_LABEL_LONG,
   HOST_PROFILES,
   PROFILE_LABEL,
   PROFILE_RISK_MATRIX,
   RISK_TIER_LABEL,
   RISK_TIER_META,
   RISK_TIER_ORDER,
+  channelLabel,
+  channelLabelLong,
 } from "../web/src/lib/host-security";
 
 declare global {
@@ -95,8 +99,6 @@ vi.mock("@/api", async (importOriginal) => {
     },
     logsApi: {
       ...actual.logsApi,
-      listInvocations: async () => ({ items: [], limit: 100, offset: 0 }),
-      clearInvocations: async () => undefined,
       getQQBotStatus: async () => ({ status: "disabled", last_error: null, stats: emptyStats }),
       listQQBotEvents: async () => ({ items: [], limit: 100, offset: 0, stats: emptyStats }),
       clearQQBotEvents: async () => undefined,
@@ -121,6 +123,7 @@ vi.mock("@/api", async (importOriginal) => {
 });
 
 const { default: Hosts } = await import("../web/src/pages/Hosts.tsx");
+const { default: GeneralSettingsTab } = await import("../web/src/pages/settings/GeneralSettingsTab.tsx");
 const { default: HostAgentTab } = await import("../web/src/pages/settings/HostAgentTab.tsx");
 const { default: QQBotTab } = await import("../web/src/pages/settings/QQBotTab.tsx");
 const { AgenticChat } = await import("../web/src/pages/AgenticChat.tsx");
@@ -155,12 +158,6 @@ function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: strin
   const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
   setter.call(el, value);
   el.dispatchEvent(new Event("input", { bubbles: true }));
-}
-
-function setSelectValue(el: HTMLSelectElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
-  setter.call(el, value);
-  el.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
 function byText(text: string): HTMLElement | null {
@@ -214,7 +211,6 @@ function makeHost(over: Partial<any> = {}) {
     safe_mode: false,
     security_mode: "ask_confirmation",
     security_profile: "guarded",
-    allowed_channels: ["web", "qq_private"],
     timeout_seconds: 30,
     status: "inactive",
     created_at: "2026-01-01T00:00:00.000Z",
@@ -286,6 +282,19 @@ describe("web/src/lib/host-security.ts 全站唯一安全元数据", () => {
     // 全局敏感路径守卫清单已彻底下线
     expect("RECOMMENDED_HOST_SENSITIVE_PATHS" in settingsConstants).toBe(false);
   });
+
+  it("通道标签仅保留 web / qq_private，历史未知通道字符串原样兜底", () => {
+    expect(Object.keys(CHANNEL_LABEL).sort()).toEqual(["qq_private", "web"]);
+    expect(Object.keys(CHANNEL_LABEL_LONG).sort()).toEqual(["qq_private", "web"]);
+    expect(CHANNEL_LABEL_LONG.web).toBe("Web 控制台");
+    expect(CHANNEL_LABEL_LONG.qq_private).toBe("QQ 私聊");
+    expect(channelLabel("web")).toBe("Web");
+    expect(channelLabelLong("qq_private")).toBe("QQ 私聊");
+    // 存量审计行可能残留已下线的 openai_api，必须原样兜底而非抛错 / 显示 undefined
+    expect(channelLabel("openai_api")).toBe("openai_api");
+    expect(channelLabelLong("openai_api")).toBe("openai_api");
+    expect(channelLabelLong(null)).toBe("");
+  });
 });
 
 // ------------------------------------------------------------------
@@ -333,14 +342,18 @@ describe("Hosts.tsx 极简主机表单与安全画像", () => {
     // 表单不再重复渲染 3×3 矩阵表
     expect(container.querySelector("form table")).toBeNull();
 
-    // 命令超时与允许接入通道双列排布
+    // 命令超时独立整洁排版，「允许接入通道」随 /v1 通道一并下线
     const runtimeGrid = container.querySelector(
       '[data-testid="host-runtime-grid"]',
     ) as HTMLElement | null;
     expect(runtimeGrid).toBeTruthy();
-    expect(runtimeGrid!.className).toContain("md:grid-cols-2");
     expect(runtimeGrid!.textContent).toContain("命令超时（秒）");
-    expect(runtimeGrid!.textContent).toContain("允许接入通道");
+    expect(runtimeGrid!.textContent).not.toContain("允许接入通道");
+    const formText = container.textContent ?? "";
+    for (const removed of ["允许接入通道", "外部 /v1", "openai_api"]) {
+      expect(formText).not.toContain(removed);
+    }
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
   });
 
   it("默认选中标准受控，提交载荷不含已下线目录与单机规则字段", async () => {
@@ -378,9 +391,10 @@ describe("Hosts.tsx 极简主机表单与安全画像", () => {
     expect(payload).not.toHaveProperty("writable_paths");
     expect(payload).not.toHaveProperty("sensitive_paths");
     expect(payload).not.toHaveProperty("custom_rules");
+    expect(payload).not.toHaveProperty("allowed_channels");
   });
 
-  it("选择全权自治 / 三通道 / 自定义超时后随提交上报", async () => {
+  it("选择全权自治 / 自定义超时后随提交上报，载荷不含已下线的允许接入通道", async () => {
     renderAt(
       <Routes>
         <Route path="/hosts" element={<Hosts />} />
@@ -411,7 +425,6 @@ describe("Hosts.tsx 极简主机表单与安全画像", () => {
       container.querySelector('input[type="number"][min="5"]') as HTMLInputElement,
       "120",
     );
-    click(buttonByText("外部 /v1 API"));
     await flush();
 
     click(container.querySelector('form button[type="submit"]') as HTMLButtonElement);
@@ -421,13 +434,11 @@ describe("Hosts.tsx 极简主机表单与安全画像", () => {
     const payload = h.createHost[0];
     expect(payload.security_profile).toBe("autonomous");
     expect(payload.safe_mode).toBe(false);
-    expect(payload.allowed_channels).toEqual(
-      expect.arrayContaining(["web", "qq_private", "openai_api"]),
-    );
+    expect(payload).not.toHaveProperty("allowed_channels");
     expect(payload.timeout_seconds).toBe(120);
   });
 
-  it("主机卡片不再展示默认目录 / 写入目录，画像徽章用统一中文名", async () => {
+  it("主机卡片不再展示默认目录 / 写入目录与接入通道徽章，画像徽章用统一中文名", async () => {
     h.hosts = [makeHost()];
     renderAt(
       <Routes>
@@ -440,6 +451,10 @@ describe("Hosts.tsx 极简主机表单与安全画像", () => {
     const text = container.textContent ?? "";
     expect(text).not.toContain("默认目录");
     expect(text).not.toContain("写入目录");
+    expect(text).not.toContain("允许接入通道");
+    expect(text).not.toContain("外部 /v1");
+    // 主机卡片不再有通道徽章（Web / QQ 私聊徽章）
+    expect(text).not.toContain("QQ 私聊");
     expect(text).toContain("标准受控");
     expect(text).toContain("超时:");
   });
@@ -464,6 +479,43 @@ describe("Hosts.tsx 极简主机表单与安全画像", () => {
 
     const probe = container.querySelector('[data-testid="logs-probe"]');
     expect(probe?.textContent).toBe("/logs?tab=hosts&host_id=h1");
+  });
+});
+
+// ------------------------------------------------------------------
+// GeneralSettingsTab.tsx
+// ------------------------------------------------------------------
+describe("GeneralSettingsTab.tsx 已下线外部 API 访问凭据", () => {
+  it("不渲染外部 API 访问凭据卡片，保存时仅提交系统通用提示词", async () => {
+    h.settings = { system_prompt: "你是 Memoria 助手", llm_model: "faux" };
+    renderAt(<GeneralSettingsTab settings={h.settings} />, "/");
+    await flush();
+
+    const text = container.textContent ?? "";
+    for (const removed of [
+      "外部 API 访问凭据",
+      "External API Security",
+      "Bearer Token",
+      "external_api_token",
+      "/v1/chat/completions",
+      "生成随机高强度 Token",
+      "复制 cURL 请求示例",
+    ]) {
+      expect(text).not.toContain(removed);
+    }
+    expect(text).toContain("系统通用提示词");
+    expect(text).toContain("系统数据迁移与冷备份");
+    // 副标题同步收敛
+    expect(text).toContain("系统通用提示词与全量数据冷备份");
+    expect(text).not.toContain("外部 API 接入安全鉴权");
+
+    setNativeValue(container.querySelector("textarea") as HTMLTextAreaElement, "新的通用提示词");
+    await flush();
+    click(buttonByText("保存"));
+    await flush();
+
+    expect(h.updateSettings).toHaveLength(1);
+    expect(h.updateSettings[0]).toEqual({ system_prompt: "新的通用提示词" });
   });
 });
 
@@ -617,8 +669,6 @@ function makeSession(over: Partial<any> = {}) {
     scope: {
       kbIds: [],
       hostIds: ["h1"],
-      hostSecurityModes: {},
-      hostSecurityProfiles: {},
       hostDynamicGrants: [],
       webSearch: false,
       subagentEnabled: true,
@@ -627,8 +677,8 @@ function makeSession(over: Partial<any> = {}) {
   };
 }
 
-describe("AgenticChat.tsx 受控主机浮层与审批卡片", () => {
-  it("浮层展示主机上限徽章、仅提供 <= 上限的收紧档位、展示并可清空动态授权", async () => {
+describe("AgenticChat.tsx 会话权限收紧下线与审批卡片", () => {
+  it("已激活主机也不渲染常驻胶囊栏 / 收紧下拉框 / 动态授权底栏", async () => {
     h.settings = { llm_model: "faux", default_provider: "faux" };
     h.hosts = [makeHost({ security_profile: "guarded" })];
     h.sessions = [
@@ -636,8 +686,6 @@ describe("AgenticChat.tsx 受控主机浮层与审批卡片", () => {
         scope: {
           kbIds: [],
           hostIds: ["h1"],
-          hostSecurityModes: {},
-          hostSecurityProfiles: {},
           hostDynamicGrants: [
             { id: "g1", hostId: "h1", signature: "systemctl restart *", createdAt: 1 },
           ],
@@ -656,110 +704,21 @@ describe("AgenticChat.tsx 受控主机浮层与审批卡片", () => {
     await flush();
     await flush();
 
-    // 打开受控主机挂载浮层
-    const hostTrigger = [...container.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("受控主机"),
+    const text = container.textContent ?? "";
+    expect(text).not.toContain("会话挂载");
+    expect(text).not.toContain("已挂载");
+    expect(text).not.toContain("动态授权生效");
+    expect(text).not.toContain("清空动态授权");
+    expect(text).not.toContain("上限 标准受控");
+    expect(text).not.toContain("收紧为");
+
+    const selects = [...container.querySelectorAll("select")];
+    expect(selects.some((s) => [...s.options].some((o) => o.textContent?.includes("收紧为")))).toBe(
+      false,
     );
-    click(hostTrigger ?? null);
-    await flush();
-
-    expect(container.textContent).toContain("上限 标准受控");
-
-    const select = [...container.querySelectorAll("select")].find((s) =>
-      [...s.options].some((o) => o.textContent?.includes("收紧为")),
-    ) as HTMLSelectElement;
-    expect(select).toBeTruthy();
-    const optionLabels = [...select.options].map((o) => o.textContent ?? "");
-    expect(optionLabels).toHaveLength(2);
-    expect(optionLabels.join("|")).toContain("只读观测");
-    expect(optionLabels.join("|")).toContain("标准受控");
-    expect(optionLabels.join("|")).not.toContain("运维免批");
-    expect(optionLabels.join("|")).not.toContain("沙箱自治");
-
-    // 收紧档位并持久化
-    setSelectValue(select, "observe_only");
-    await flush();
-    const profileCall = [...h.updateAgentSession].reverse().find(
-      (c) => c.data?.scope?.hostSecurityProfiles?.h1 === "observe_only",
-    );
-    expect(profileCall).toBeTruthy();
-
-    // 动态授权展示 + 一键清空
-    expect(container.textContent).toContain("动态授权生效 1 条");
-    click(buttonByText("清空动态授权"));
-    await flush();
-    const clearCall = [...h.updateAgentSession]
-      .reverse()
-      .find((c) => Array.isArray(c.data?.scope?.hostDynamicGrants) && c.data.scope.hostDynamicGrants.length === 0);
-    expect(clearCall).toBeTruthy();
-  });
-
-  it("全权自治主机可选三档收紧档位", async () => {
-    h.settings = { llm_model: "faux", default_provider: "faux" };
-    h.hosts = [makeHost({ security_profile: "autonomous" })];
-    h.sessions = [makeSession()];
-    h.messages = [];
-    renderAt(
-      <Routes>
-        <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
-      </Routes>,
-      "/agentic-chat/s1",
-    );
-    await flush();
-    await flush();
-
-    const hostTrigger = [...container.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("受控主机"),
-    );
-    click(hostTrigger ?? null);
-    await flush();
-
-    const select = [...container.querySelectorAll("select")].find((s) =>
-      [...s.options].some((o) => o.textContent?.includes("收紧为")),
-    ) as HTMLSelectElement;
-    const optionLabels = [...select.options].map((o) => (o.textContent ?? "").replace(/^收紧为 /, ""));
-    expect(optionLabels).toEqual(["只读观测", "标准受控", "全权自治"]);
-  });
-
-  it("历史会话存量 ops_trusted 在挂载下拉框中归一化为标准受控", async () => {
-    h.settings = { llm_model: "faux", default_provider: "faux" };
-    h.hosts = [makeHost({ security_profile: "guarded" })];
-    h.sessions = [
-      makeSession({
-        scope: {
-          kbIds: [],
-          hostIds: ["h1"],
-          hostSecurityModes: {},
-          hostSecurityProfiles: { h1: "ops_trusted" },
-          hostDynamicGrants: [],
-          webSearch: false,
-          subagentEnabled: true,
-        },
-      }),
-    ];
-    h.messages = [];
-    renderAt(
-      <Routes>
-        <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
-      </Routes>,
-      "/agentic-chat/s1",
-    );
-    await flush();
-    await flush();
-
-    const hostTrigger = [...container.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("受控主机"),
-    );
-    click(hostTrigger ?? null);
-    await flush();
-
-    const select = [...container.querySelectorAll("select")].find((s) =>
-      [...s.options].some((o) => o.textContent?.includes("收紧为")),
-    ) as HTMLSelectElement;
-    expect(select).toBeTruthy();
-    // 存量 ops_trusted 自动降级为 guarded，绝不能原样回显或提权。
-    expect(select.value).toBe("guarded");
-    expect([...select.options].map((o) => o.value)).toEqual(["observe_only", "guarded"]);
+    const buttons = [...container.querySelectorAll("button")].map((b) => b.textContent ?? "");
+    expect(buttons.some((t) => t.includes("受控主机"))).toBe(false);
+    expect(buttons.some((t) => t.includes("知识库"))).toBe(false);
   });
 
   it("审批卡片展示风险等级 / 三态按钮，拒绝原因正确回传且无跨目录警告条", async () => {
@@ -922,6 +881,63 @@ describe("AgenticChat.tsx 受控主机浮层与审批卡片", () => {
 // Logs.tsx
 // ------------------------------------------------------------------
 describe("Logs.tsx 主机审计 Tab 与深链接", () => {
+  it("默认激活主机审计 Tab，无「调用日志」入口，通道筛选不含外部 /v1", async () => {
+    h.hosts = [makeHost()];
+    renderAt(
+      <Routes>
+        <Route path="/logs" element={<Logs />} />
+      </Routes>,
+      "/logs",
+    );
+    await flush();
+    await flush();
+
+    for (const tab of ["主机审计", "QQBot 监控", "系统日志"]) {
+      expect(byText(tab)).toBeTruthy();
+    }
+    expect(byText("调用日志")).toBeNull();
+    // 默认落在主机审计面板
+    expect(container.textContent).toContain("清空主机审计");
+    expect(container.textContent).not.toContain("外部 API 交互记录");
+
+    const channelSelect = [...container.querySelectorAll("select")].find((s) =>
+      [...s.options].some((o) => (o.textContent ?? "").trim() === "全部通道"),
+    ) as HTMLSelectElement;
+    expect(channelSelect).toBeTruthy();
+    expect([...channelSelect.options].map((o) => (o.textContent ?? "").trim())).toEqual([
+      "全部通道",
+      "Web 控制台",
+      "QQ 私聊",
+    ]);
+    expect(channelSelect.querySelector('option[value="openai_api"]')).toBeNull();
+    expect(container.textContent).not.toContain("外部 /v1");
+  });
+
+  it("支持 ?tab=qqbot 与 ?tab=system 深链接切换", async () => {
+    renderAt(
+      <Routes>
+        <Route path="/logs" element={<Logs />} />
+      </Routes>,
+      "/logs?tab=qqbot",
+    );
+    await flush();
+    await flush();
+    expect(container.textContent).toContain("暂无 QQBot 审计流水");
+
+    act(() => root?.unmount());
+    container.remove();
+
+    renderAt(
+      <Routes>
+        <Route path="/logs" element={<Logs />} />
+      </Routes>,
+      "/logs?tab=system",
+    );
+    await flush();
+    await flush();
+    expect(container.textContent).toContain("暂无匹配的系统运行日志");
+  });
+
   it("主机审计三级风险筛选器与统一风险徽章（含历史 operate 回退）", async () => {
     h.hosts = [makeHost()];
     h.hostAudits = [
@@ -953,10 +969,12 @@ describe("Logs.tsx 主机审计 Tab 与深链接", () => {
     await flush();
     await flush();
 
-    // 四个 Tab 全部存在
-    for (const tab of ["调用日志", "QQBot 监控", "系统日志", "主机审计"]) {
+    // 三个 Tab 存在，「调用日志 (invocations)」已彻底下线
+    for (const tab of ["主机审计", "QQBot 监控", "系统日志"]) {
       expect(byText(tab)).toBeTruthy();
     }
+    expect(byText("调用日志")).toBeNull();
+    expect(container.textContent).not.toContain("invocations");
 
     // 风险等级筛选同步为三级
     const riskSelect = [...container.querySelectorAll("select")].find((s) =>
@@ -970,9 +988,8 @@ describe("Logs.tsx 主机审计 Tab 与深链接", () => {
       "红线禁令 (forbidden)",
     ]);
 
-    // 深链接自动带 host_id 筛选
-    expect(await waitFor(() => h.auditParams.length > 0)).toBe(true);
-    expect(h.auditParams[0].host_id).toBe("h1");
+    // 深链接自动带 host_id 筛选（首次挂载可能先以空筛选拉取，随后由 ?host_id= 触发重取）
+    expect(await waitFor(() => h.auditParams.some((p) => p.host_id === "h1"))).toBe(true);
     // 审计行渲染，历史 operate 风险等级回退为「变更操作」
     expect(await waitFor(() => Boolean(byText("systemctl restart nginx")))).toBe(true);
     const auditRow = [...container.querySelectorAll("tr")].find((r) =>
