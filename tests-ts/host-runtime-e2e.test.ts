@@ -13,7 +13,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
-import type { HostSecurityProfile } from "../shared/types.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -48,12 +47,7 @@ interface ScenarioCtx {
 }
 
 /** 提交一条消息，返回落库的会话摘要。 */
-async function submitPrompt(
-  ctx: ScenarioCtx,
-  hostId: string,
-  profile: HostSecurityProfile,
-  content: string,
-) {
+async function submitPrompt(ctx: ScenarioCtx, hostId: string, content: string) {
   const res = await ctx.app.request("/api/conversations/new/submit", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -64,8 +58,6 @@ async function submitPrompt(
       scope: {
         kbIds: [],
         hostIds: [hostId],
-        hostSecurityModes: {},
-        hostSecurityProfiles: { [hostId]: profile },
         webSearch: false,
         subagentEnabled: true,
       },
@@ -155,7 +147,7 @@ describe("工单05：host_read_log 端到端（只读查询三档放行 + 输出
       fauxAssistantMessage([fauxText("读取完成")]),
     ]);
 
-    const conv = await submitPrompt(ctx, host.id, "observe_only", "读取 /etc/shadow");
+    const conv = await submitPrompt(ctx, host.id, "读取 /etc/shadow");
     await waitIdle(runtime, conv.durableId);
 
     // 移除静态敏感路径拦截后，纯读取在只读观测画像下也免批放行。
@@ -198,7 +190,7 @@ describe("工单05：host_read_log 端到端（只读查询三档放行 + 输出
       ),
       fauxAssistantMessage([fauxText("读取完成")]),
     ]);
-    const gConv = await submitPrompt(ctx, guarded.id, "guarded", "读取 ssh 私钥");
+    const gConv = await submitPrompt(ctx, guarded.id, "读取 ssh 私钥");
     await waitIdle(runtime, gConv.durableId);
 
     expect(runtime.hostManager.approvalManager.listPendingApprovals(gConv.id)).toHaveLength(0);
@@ -217,7 +209,7 @@ describe("工单05：host_read_log 端到端（只读查询三档放行 + 输出
       ),
       fauxAssistantMessage([fauxText("读取完成")]),
     ]);
-    const aConv = await submitPrompt(ctx, autonomous.id, "autonomous", "读取 .env 文件");
+    const aConv = await submitPrompt(ctx, autonomous.id, "读取 .env 文件");
     await waitIdle(runtime, aConv.durableId);
 
     expect(runtime.hostManager.approvalManager.listPendingApprovals(aConv.id)).toHaveLength(0);
@@ -249,7 +241,7 @@ describe("工单05：host_read_log 端到端（只读查询三档放行 + 输出
       fauxAssistantMessage([fauxText("写入完成")]),
     ]);
 
-    const conv = await submitPrompt(ctx, host.id, "guarded", "写一个文件");
+    const conv = await submitPrompt(ctx, host.id, "写一个文件");
     const approvalId = await waitPendingApproval(runtime, conv.id);
     const record = runtime.hostManager.approvalManager.getApproval(approvalId)!;
     expect(record.risk_tier).toBe("mutate");
@@ -328,7 +320,7 @@ describe("工单05：HostExtension 输出与 host_audit_logs.output_preview 凭�
       fauxAssistantMessage([fauxText("已脱敏输出")]),
     ]);
 
-    const conv = await submitPrompt(ctx, host.id, "autonomous", "查看 nginx 状态");
+    const conv = await submitPrompt(ctx, host.id, "查看 nginx 状态");
     await waitIdle(runtime, conv.durableId);
 
     const outputText = toolOutputs(await runtime.getConversationMessages(conv.id)).join("\n");
@@ -391,8 +383,6 @@ describe("工单05：基于同一磁盘 SQLite 文件模拟服务重启，幂等
       scope: {
         kbIds: [],
         hostIds: [host.id],
-        hostSecurityModes: {},
-        hostSecurityProfiles: { [host.id]: "guarded" },
         webSearch: false,
         subagentEnabled: true,
       },
@@ -489,3 +479,6 @@ describe("工单05：基于同一磁盘 SQLite 文件模拟服务重启，幂等
     }
   });
 });
+
+
+

@@ -21,7 +21,6 @@ import {
 } from "../src/host/executor.ts";
 import { ProxyServerUnreachableError } from "../src/host/proxy.ts";
 import { createApp } from "../src/server/app.ts";
-import type { HostSecurityProfile } from "../shared/types.ts";
 
 const IPV4_TARGET: HostEndpointTarget = { name: "hk-vps", host: "1.2.3.4", port: 2222 };
 const DOMAIN_TARGET: HostEndpointTarget = { name: "web-node", host: "vps.example.net", port: 22 };
@@ -427,7 +426,6 @@ async function createEndpointScenario(): Promise<EndpointScenario> {
 async function submitEndpointPrompt(
   scenario: EndpointScenario,
   hostIds: string[],
-  profiles: Record<string, HostSecurityProfile>,
   content: string,
 ): Promise<{ id: string; durableId: number }> {
   const res = await scenario.app.request("/api/conversations/new/submit", {
@@ -440,8 +438,6 @@ async function submitEndpointPrompt(
       scope: {
         kbIds: [],
         hostIds,
-        hostSecurityModes: {},
-        hostSecurityProfiles: profiles,
         webSearch: false,
         subagentEnabled: true,
       },
@@ -484,7 +480,6 @@ describe("controlled_hosts 系统提示词剥离连接三元组", () => {
     const conv = await submitEndpointPrompt(
       scenario,
       [host.id],
-      { [host.id]: "guarded" },
       "帮我看看这台主机的情况",
     );
     await waitEndpointIdle(scenario, conv.durableId);
@@ -492,7 +487,7 @@ describe("controlled_hosts 系统提示词剥离连接三元组", () => {
     expect(prompts).toHaveLength(1);
     const prompt = prompts[0];
     expect(prompt).toContain("<controlled_hosts>");
-    expect(prompt).toContain(`- [${host.id}] hk-edge-01 (effectiveProfile=guarded)`);
+    expect(prompt).toContain(`- [${host.id}] hk-edge-01 (securityProfile=guarded)`);
     // 连接三元组（用户名 / 真实地址 / 非标端口）一律不得进入上游上下文。
     expect(prompt).not.toContain("deploy_user_xyz");
     expect(prompt).not.toContain("deploy_user_xyz@");
@@ -593,7 +588,6 @@ describe("host_exec / host_read_log 端到端连接标识脱敏", () => {
     const conv = await submitEndpointPrompt(
       scenario,
       [primary.id, backup.id],
-      { [primary.id]: "autonomous", [backup.id]: "guarded" },
       "检查 nginx 与网络状态",
     );
     await waitEndpointIdle(scenario, conv.durableId);
@@ -685,7 +679,6 @@ describe("host_exec / host_read_log 端到端连接标识脱敏", () => {
     const conv = await submitEndpointPrompt(
       scenario,
       [host.id],
-      { [host.id]: "autonomous" },
       "检查代理链路",
     );
     await waitEndpointIdle(scenario, conv.durableId);
@@ -747,7 +740,6 @@ describe("host_exec / host_read_log 端到端连接标识脱敏", () => {
     const conv = await submitEndpointPrompt(
       scenario,
       [host.id],
-      { [host.id]: "autonomous" },
       "看看连接状态",
     );
     await waitEndpointIdle(scenario, conv.durableId);
@@ -768,3 +760,6 @@ describe("host_exec / host_read_log 端到端连接标识脱敏", () => {
     expect(preview).not.toContain("1.2.3.4:22");
   });
 });
+
+
+

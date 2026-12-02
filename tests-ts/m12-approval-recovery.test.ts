@@ -58,7 +58,7 @@ describe("审批挂起状态的可恢复性", () => {
           content: "重启 nginx",
           modelProvider: "faux",
           modelId: "faux-reasoner",
-          scope: { kbIds: [], hostIds: [host.id], hostSecurityModes: {}, webSearch: false, subagentEnabled: true },
+          scope: { kbIds: [], hostIds: [host.id], webSearch: false, subagentEnabled: true },
         }),
       });
       const sessionId = ((await submitRes.json()) as any).conversation.id as string;
@@ -86,3 +86,5 @@ describe("审批挂起状态的可恢复性", () => {
     }
   });
 });
+
+

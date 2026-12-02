@@ -4,7 +4,6 @@ const { Client } = ssh2;
 import {
   normalizeSecurityProfile,
   profileToLegacyMode,
-  type HostChannelKey,
   type HostSecurityMode,
   type HostSecurityProfile,
   type SessionDynamicGrant,
@@ -490,7 +489,6 @@ export class HostManager {
       safe_mode: Boolean(row.safe_mode),
       security_mode: (row.security_mode || profileToLegacyMode(securityProfile)) as HostSecurityMode,
       security_profile: securityProfile,
-      allowed_channels: parseJsonArray<HostChannelKey>(row.allowed_channels_json, ["web", "qq_private"]),
       timeout_seconds: Number.isFinite(Number(row.timeout_seconds)) ? Number(row.timeout_seconds) : 30,
       status: (row.status || "inactive") as "active" | "inactive" | "error",
       os_info: String(row.os_info || ""),
@@ -517,7 +515,6 @@ export class HostManager {
       safe_mode: hostRecord.safe_mode,
       security_mode: hostRecord.security_mode,
       security_profile: hostRecord.security_profile,
-      allowed_channels: hostRecord.allowed_channels,
       timeout_seconds: hostRecord.timeout_seconds,
       status: hostRecord.status,
       os_info: hostRecord.os_info,
@@ -546,7 +543,6 @@ export class HostManager {
     safe_mode?: boolean;
     security_mode?: HostSecurityMode;
     security_profile?: HostSecurityProfile;
-    allowed_channels?: HostChannelKey[];
     timeout_seconds?: number;
   }) {
     const validatedProxy = input.proxy_url ? validateProxyUrl(input.proxy_url) : "";
@@ -576,7 +572,6 @@ export class HostManager {
       safe_mode: profile === "observe_only",
       security_mode: secMode,
       security_profile: profile,
-      allowed_channels: input.allowed_channels,
       timeout_seconds: input.timeout_seconds,
     });
     return this.toPublicHost(this.getDecryptedHost(created.id))!;
@@ -597,7 +592,6 @@ export class HostManager {
       safe_mode?: boolean;
       security_mode?: HostSecurityMode;
       security_profile?: HostSecurityProfile;
-      allowed_channels?: HostChannelKey[];
       timeout_seconds?: number;
       status?: "active" | "inactive" | "error";
       os_info?: string;
@@ -643,7 +637,7 @@ export class HostManager {
          SET name = ?, host = ?, port = ?, username = ?, auth_type = ?, credential = ?,
              proxy_url = ?, description = ?, tags_json = ?,
              safe_mode = ?, security_mode = ?, security_profile = ?,
-             allowed_channels_json = ?, timeout_seconds = ?,
+             timeout_seconds = ?,
              status = ?, os_info = ?, updated_at = ?
          WHERE id = ?`,
       )
@@ -660,7 +654,6 @@ export class HostManager {
         nextProfile === "observe_only" ? 1 : 0,
         nextSecMode,
         nextProfile,
-        JSON.stringify(patch.allowed_channels ?? existing.allowed_channels),
         patch.timeout_seconds ?? existing.timeout_seconds,
         patch.status ?? existing.status,
         patch.os_info ?? existing.os_info,

@@ -80,8 +80,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
   app.use("*", cors());
 
   // 未捕获的路由异常默认只会变成一个空的 500 响应，现场线索全部丢失。
-  // 只把详情写进日志：`/v1/*` 在未配置 external_api_token 时不设防，
-  // 把内部错误消息回显给调用方等于把堆栈线索送到外部。
+  // 只把详情写进日志：把内部错误消息回显给调用方等于把堆栈线索送出去。
   app.onError((err, c) => {
     const message = err instanceof Error ? err.message : String(err);
     log.error(`${c.req.method} ${c.req.path} 未捕获异常: ${message}`);
@@ -108,7 +107,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
       ...eff,
       embedding_api_key: maskSecret(eff.embedding_api_key),
       openai_api_key: maskSecret(eff.openai_api_key),
-      external_api_token: maskSecret(eff.external_api_token),
       web_search_api_key: maskSecret(eff.web_search_api_key),
     });
   });
@@ -136,13 +134,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
       if (rawEmbedKey === undefined) {
         db.setSetting("embedding_api_key", rawKey.trim());
       }
-    }
-    if (
-      typeof body.external_api_token === "string" &&
-      !body.external_api_token.includes("****") &&
-      body.external_api_token !== "******"
-    ) {
-      db.setSetting("external_api_token", body.external_api_token.trim());
     }
     if (typeof body.embedding_model === "string" && body.embedding_model.trim()) {
       db.setSetting("embedding_model", body.embedding_model.trim());
@@ -205,7 +196,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     return c.json({
       ...eff,
       openai_api_key: maskSecret(eff.openai_api_key),
-      external_api_token: maskSecret(eff.external_api_token),
       web_search_api_key: maskSecret(eff.web_search_api_key),
     });
   };
@@ -569,6 +559,10 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
       modelId: body.modelId,
       thinkingLevel: body.thinkingLevel,
       scope: body.scope,
+      activateKbIds: Array.isArray(body.activateKbIds) ? body.activateKbIds.map(String) : undefined,
+      activateHostIds: Array.isArray(body.activateHostIds)
+        ? body.activateHostIds.map(String)
+        : undefined,
     });
 
     if (body.wait) {
@@ -1021,7 +1015,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         safe_mode: body.safe_mode,
         security_mode: body.security_mode as HostSecurityMode | undefined,
         security_profile: body.security_profile as HostSecurityProfile | undefined,
-        allowed_channels: body.allowed_channels as HostChannelKey[] | undefined,
         timeout_seconds: body.timeout_seconds,
       });
       return c.json(host, 201);
@@ -1053,7 +1046,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         safe_mode: body.safe_mode,
         security_mode: body.security_mode as HostSecurityMode | undefined,
         security_profile: body.security_profile as HostSecurityProfile | undefined,
-        allowed_channels: body.allowed_channels as HostChannelKey[] | undefined,
         timeout_seconds: body.timeout_seconds,
         status: body.status,
         os_info: body.os_info,
@@ -1112,18 +1104,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
   // ------------------------------------------------------------------
   // Logs API (/api/logs/*)
   // ------------------------------------------------------------------
-  app.get("/api/logs/invocations", (c) => {
-    const limit = Math.min(500, Math.max(1, Number(c.req.query("limit") || 100)));
-    const offset = Math.max(0, Number(c.req.query("offset") || 0));
-    const items = db.listInvocations(limit, offset);
-    return c.json({ items, limit, offset });
-  });
-
-  app.delete("/api/logs/invocations", (c) => {
-    db.clearInvocations();
-    return c.body(null, 204);
-  });
-
   app.get("/api/logs/qqbot/status", (c) => {
     return c.json({
       status: qqBot.status,
@@ -1228,198 +1208,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     return c.body(null, 204);
   });
 
-  // ------------------------------------------------------------------
-  // OpenAI Compatible API (/v1/models & /v1/chat/completions)
-  // ------------------------------------------------------------------
-  app.use("/v1/*", async (c, next) => {
-    const eff = db.getEffectiveSettings();
-    const expectedToken = (eff.external_api_token || "").trim();
-    if (expectedToken) {
-      const authHeader = c.req.header("Authorization") || "";
-      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-      if (token !== expectedToken) {
-        // 记录被拒的调用，但不记录 token 值本身（成功与失败都一样）。
-        db.logInvocation({
-          endpoint: c.req.path,
-          method: c.req.method,
-          model: "-",
-          statusCode: 401,
-          durationMs: 0,
-          errorMsg: "Invalid or missing Bearer token",
-        });
-        return c.json({ error: { message: "Invalid or missing Bearer token", type: "auth_error" } }, 401);
-      }
-    }
-    await next();
-  });
-
-  app.get("/v1/models", (c) => {
-    const now = Math.floor(Date.now() / 1000);
-    const avail = modelsManager.listAvailableModelOptions();
-    return c.json({
-      object: "list",
-      data: [
-        { id: "memoria-agent", object: "model", created: now, owned_by: "memoria-system" },
-        ...avail.map((m) => ({
-          id: `${m.provider}/${m.modelId}`,
-          object: "model",
-          created: now,
-          owned_by: m.provider,
-        })),
-      ],
-    });
-  });
-
-  app.post("/v1/chat/completions", async (c) => {
-    const start = Date.now();
-    const body = await c.req.json().catch(() => ({}));
-    const modelStr = String(body.model || "memoria-agent");
-    const messages = Array.isArray(body.messages) ? body.messages : [];
-    const lastUser = [...messages].reverse().find((m: any) => m.role === "user");
-    const prompt =
-      typeof lastUser?.content === "string"
-        ? lastUser.content
-        : Array.isArray(lastUser?.content)
-          ? lastUser.content
-              .filter((p: any) => p.type === "text")
-              .map((p: any) => p.text)
-              .join("\n")
-          : "";
-
-    if (!prompt.trim()) {
-      db.logInvocation({
-        endpoint: "/v1/chat/completions",
-        method: "POST",
-        model: modelStr,
-        statusCode: 400,
-        durationMs: Math.max(1, Date.now() - start),
-        errorMsg: "No user message found in messages[]",
-      });
-      return c.json({ error: { message: "No user message found in messages[]" } }, 400);
-    }
-
-    let modelProvider: string | undefined;
-    let modelId: string | undefined;
-    if (modelStr.includes("/") && modelStr !== "memoria-agent") {
-      const [p, m] = modelStr.split("/", 2);
-      modelProvider = p;
-      modelId = m;
-    }
-
-    const sessionId = body.conversation_id || body.session_id || undefined;
-    const isExisting = sessionId ? Boolean(db.getConversation(sessionId)) : false;
-    // /v1 无交互通道：新会话默认只挂载显式开放 openai_api 的主机（默认空列表）。
-    const openaiHostIds = hostManager
-      .listPublicHosts()
-      .filter((h) => h.allowed_channels.includes("openai_api"))
-      .map((h) => h.id);
-    const defaultScope = isExisting
-      ? undefined
-      : {
-          kbIds: db.listKBs().map((k) => k.id),
-          hostIds: openaiHostIds,
-        };
-
-    try {
-      const { summary, submission } = await runtime.submitMessage({
-        conversationId: sessionId,
-        content: prompt,
-        modelProvider,
-        modelId,
-        scope: defaultScope,
-        channel: "openai",
-      });
-
-      await submission.wait(BACKGROUND_CONTEXT);
-      const convMsgs = (await runtime.getConversationMessages(summary.id)) ?? [];
-      const lastAsst = [...convMsgs].reverse().find((m) => m.role === "assistant");
-      const reasoning = lastAsst?.trace?.summary?.reasoning || "";
-      const answerText = lastAsst?.content || "";
-      const fullContent = reasoning ? `<thought>\n${reasoning}\n</thought>\n\n${answerText}` : answerText;
-      const usageSummary = lastAsst?.trace?.summary;
-      const promptTokens = usageSummary?.prompt_tokens ?? 0;
-      const completionTokens = usageSummary?.completion_tokens ?? 0;
-      const totalTokens = usageSummary?.total_tokens ?? promptTokens + completionTokens;
-
-      db.logInvocation({
-        endpoint: "/v1/chat/completions",
-        method: "POST",
-        model: modelStr,
-        statusCode: 200,
-        durationMs: Math.max(1, Date.now() - start),
-        promptTokens,
-        completionTokens,
-        totalTokens,
-        sessionId: summary.id,
-      });
-
-      const completionId = `chatcmpl_${submission.id}`;
-      const created = Math.floor(Date.now() / 1000);
-
-      if (body.stream) {
-        return streamSSE(c, async (stream) => {
-          if (reasoning) {
-            await stream.writeSSE({
-              data: JSON.stringify({
-                id: completionId,
-                object: "chat.completion.chunk",
-                created,
-                model: modelStr,
-                choices: [{ index: 0, delta: { role: "assistant", content: `<thought>\n${reasoning}\n</thought>\n\n` }, finish_reason: null }],
-              }),
-            });
-          }
-          await stream.writeSSE({
-            data: JSON.stringify({
-              id: completionId,
-              object: "chat.completion.chunk",
-              created,
-              model: modelStr,
-              choices: [{ index: 0, delta: { content: answerText }, finish_reason: "stop" }],
-            }),
-          });
-          await stream.writeSSE({ data: "[DONE]" });
-        });
-      }
-
-      return c.json({
-        id: completionId,
-        object: "chat.completion",
-        created,
-        model: modelStr,
-        conversation_id: summary.id,
-        choices: [
-          {
-            index: 0,
-            message: {
-              role: "assistant",
-              content: fullContent,
-            },
-            finish_reason: "stop",
-          },
-        ],
-        usage: {
-          prompt_tokens: promptTokens,
-          completion_tokens: completionTokens,
-          total_tokens: totalTokens,
-        },
-      });
-    } catch (err: unknown) {
-      // 失败请求同样要进调用日志，否则面板只在成功时才有数据，
-      // 恰恰在最需要排障的时刻是空的。
-      const message = err instanceof Error ? err.message : String(err);
-      db.logInvocation({
-        endpoint: "/v1/chat/completions",
-        method: "POST",
-        model: modelStr,
-        statusCode: 500,
-        durationMs: Math.max(1, Date.now() - start),
-        sessionId: sessionId ?? null,
-        errorMsg: message,
-      });
-      return c.json({ error: { message, type: "internal_error" } }, 500);
-    }
-  });
-
   return app;
 }
+

@@ -627,7 +627,7 @@ describe("输出凭据脱敏 redactHostOutput", () => {
 });
 
 describe("HostManager 画像字段读写与运行时护栏", () => {
-  it("读写 security_profile / allowed_channels / timeout_seconds，且不再暴露单机目录与规则", () => {
+  it("读写 security_profile / timeout_seconds，且不再暴露单机目录、规则与通道字段", () => {
     const db = new AppDatabase(":memory:");
     try {
       const hm = new HostManager(db);
@@ -636,12 +636,11 @@ describe("HostManager 画像字段读写与运行时护栏", () => {
         host: "10.0.0.5",
         username: "ubuntu",
         security_profile: "autonomous",
-        allowed_channels: ["web", "openai_api"],
         timeout_seconds: 120,
       });
       expect(host.security_profile).toBe("autonomous");
       expect(host.security_mode).toBe("unrestricted");
-      expect(host.allowed_channels).toEqual(["web", "openai_api"]);
+      expect(host).not.toHaveProperty("allowed_channels");
       expect(host.timeout_seconds).toBe(120);
       expect(host).not.toHaveProperty("default_cwd");
       expect(host).not.toHaveProperty("writable_paths");
@@ -651,12 +650,11 @@ describe("HostManager 画像字段读写与运行时护栏", () => {
       const updated = hm.updateHost(host.id, {
         security_profile: "guarded",
         timeout_seconds: 45,
-        allowed_channels: ["web"],
       });
       expect(updated!.security_profile).toBe("guarded");
       expect(updated!.security_mode).toBe("ask_confirmation");
       expect(updated!.timeout_seconds).toBe(45);
-      expect(updated!.allowed_channels).toEqual(["web"]);
+      expect(updated).not.toHaveProperty("allowed_channels");
 
       const decrypted = hm.getDecryptedHost(host.id)!;
       expect(decrypted.security_profile).toBe("guarded");

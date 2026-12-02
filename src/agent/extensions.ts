@@ -8,13 +8,11 @@ import {
   type Extension,
 } from "@earendil-works/pi-durable";
 import {
-  clampProfileToCeiling,
   channelToHostKey,
   normalizeSecurityProfile,
   type ConversationScope,
   type HostAuditVerdict,
   type HostChannelKey,
-  type HostSecurityProfile,
   type SessionDynamicGrant,
 } from "../../shared/types.ts";
 import type { AppDatabase } from "../db/database.ts";
@@ -24,27 +22,49 @@ import type { HybridRagPipeline } from "../rag/hybrid-retriever.ts";
 import { MemoriaScopeDoc, type MemoriaScopeDocState } from "./documents.ts";
 import { executeWebSearch, fetchWebPage } from "./web-search.ts";
 
-/** 归一化读取会话级画像：优先 hostSecurityProfiles，兼容旧 hostSecurityModes。 */
-function resolveSessionProfile(
-  hostId: string,
-  profiles: Record<string, HostSecurityProfile> | undefined,
-  modes: Record<string, string> | undefined,
-): HostSecurityProfile | null {
-  const direct = profiles?.[hostId];
-  if (direct) return normalizeSecurityProfile(direct);
-  const legacy = modes?.[hostId];
-  if (legacy) return normalizeSecurityProfile(legacy);
-  return null;
-}
-
 const AUDIT_PREVIEW_CHARS = 500;
 
 function truncatePreview(text: string): string {
   return text.length > AUDIT_PREVIEW_CHARS ? `${text.slice(0, AUDIT_PREVIEW_CHARS)}…` : text;
 }
 
+/**
+ * 主会话资源发现扩展的系统提示词切片：只声明渐进披露与严格确认铁律，
+ * 绝不包含任何具体知识库名称、主机别名、ID 或数量。
+ */
+const RESOURCE_DISCOVERY_PROMPT = [
+  "你可以按需发现并激活私有资源（知识库与受控主机），但默认对它们保持零知情：未激活的资源不会出现在上下文中，也不提供执行工具。",
+  "",
+  "1. 普通闲聊、通用知识问答或代码编写请直接回答，禁止调用 list_knowledge_bases 或 list_hosts。",
+  "2. 仅当用户意图明确涉及检索私有知识库文档，或连接、部署、排查受控主机（VPS），且目标尚未在当前会话激活时，才调用对应的 list_knowledge_bases 或 list_hosts 查询可用目录。",
+  "3. 严格确认铁律：只有当用户在消息中明确说出了目标知识库或主机的名称或唯一可辨识特征（或明确回复确认了上一轮列出的候选），且唯一匹配时，才允许调用 activate_knowledge_base 或 activate_host 激活并在同一轮继续执行；只要用户未明确指明具体哪一个知识库或哪台主机（即使目录中总共只有 1 个），或存在多个可能匹配项，严禁调用 activate_*，必须先列出候选名称与简介，请用户在下一轮确认。",
+  "4. 激活后的资源会持续驻留当前会话，后续追问无需重复激活；子智能体不提供发现与激活工具，只继承父会话已激活的资源。",
+].join("\n");
+
+const KB_CONFIRM_REMINDER =
+  "严格确认：只有用户在消息中明确点名唯一匹配的知识库，或明确确认了上述候选之一时，才可调用 activate_knowledge_base；用户未明确点名时必须先列出候选请用户确认，禁止自动激活（即使目录中只有 1 个知识库）。";
+
+const HOST_CONFIRM_REMINDER =
+  "严格确认：只有用户在消息中明确点名唯一匹配的受控主机，或明确确认了上述候选之一时，才可调用 activate_host；用户未明确点名时必须先列出候选请用户确认，禁止自动激活（即使目录中只有 1 台主机）。";
+
+/** 从会话作用域文档投影出纯业务作用域（不含历史画像字段）。 */
+function scopeFromDocState(doc: MemoriaScopeDocState): ConversationScope {
+  return {
+    kbIds: [...(doc.kbIds ?? [])],
+    hostIds: [...(doc.hostIds ?? [])],
+    hostDynamicGrants: [...(doc.hostDynamicGrants ?? [])],
+    webSearch: Boolean(doc.webSearch),
+    subagentEnabled: doc.subagentEnabled !== false,
+  };
+}
+
+function uniqueIds(ids: readonly string[]): string[] {
+  return Array.from(new Set(ids.filter((id) => typeof id === "string" && id.trim() !== "")));
+}
+
 export interface MemoriaExtensionsBundle {
   base: Extension;
+  discovery: Extension;
   knowledge: Extension;
   host: Extension;
   web: Extension;
@@ -64,6 +84,7 @@ export function resolveToolAgentMeta(toolName: string): {
     toolName === "kb_search" ||
     toolName === "kb_read" ||
     toolName === "list_knowledge_bases" ||
+    toolName === "activate_knowledge_base" ||
     toolName === "search_knowledge_base" ||
     toolName === "read_knowledge_document" ||
     toolName === "delegate_to_knowledge_agent"
@@ -74,6 +95,7 @@ export function resolveToolAgentMeta(toolName: string): {
     toolName === "host_exec" ||
     toolName === "host_read_log" ||
     toolName === "list_hosts" ||
+    toolName === "activate_host" ||
     toolName === "get_host_info" ||
     toolName === "run_host_command" ||
     toolName === "read_host_log_tail" ||
@@ -271,9 +293,12 @@ export function createMemoriaExtensions(
   pipeline: HybridRagPipeline,
   hostManager: HostManager,
 ): MemoriaExtensionsBundle {
+  /** 由 `createMemoriaExtensions` 末尾回填：发现/激活工具需要按最新作用域重新解析扩展集。 */
+  let bundle!: MemoriaExtensionsBundle;
+
   /**
    * 解析根会话作用域：子会话通过 `rootConversationId` 把审批与主机配置冒泡到根父会话，
-   * 同时从根会话摘要兜底补全通道 / 主机集 / 画像 / 旧模式。
+   * 同时从根会话摘要兜底补全通道 / 主机集。
    * `runGuardedHostOperation` 与 `controlled_hosts` 共用，避免重复实现。
    */
   const resolveHostScopeContext = (
@@ -287,9 +312,35 @@ export function createMemoriaExtensions(
     const channel: HostChannelKey =
       scope?.channel ?? channelToHostKey(rootSummary?.channel ?? ownSummary?.channel ?? "web");
     const hostIds = rootScope?.hostIds ?? scope?.hostIds ?? [];
-    const profiles = rootScope?.hostSecurityProfiles ?? scope?.hostSecurityProfiles ?? {};
-    const modes = rootScope?.hostSecurityModes ?? scope?.hostSecurityModes ?? {};
-    return { ownSummary, rootId, rootSummary, rootScope, channel, hostIds, profiles, modes };
+    return { ownSummary, rootId, rootSummary, rootScope, channel, hostIds };
+  };
+
+  /**
+   * 把增量激活的 ID 写入会话作用域文档并立即重配扩展集：
+   * 同一轮紧随其后的下一 `GenerationTask.prepare` 就能拿到新切片与新工具。
+   */
+  const commitActivation = async (
+    api: any,
+    context: any,
+    mutate: (doc: MemoriaScopeDocState) => void,
+  ): Promise<ConversationScope> => {
+    const currentScope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
+    const ownSummary = db.getConversation(String(api.conversationId));
+    const rootId =
+      currentScope?.rootConversationId ?? ownSummary?.id ?? String(api.conversationId);
+
+    const nextScope = await api.commit(async (tx: any) => {
+      const doc = await tx.doc(MemoriaScopeDoc, api.conversationId);
+      mutate(doc);
+      const next = scopeFromDocState(doc);
+      await configure(tx, api.conversationId, {
+        extensions: resolveExtensionsForScope(next, bundle, { isSubagent: false }),
+      });
+      return next;
+    }, context);
+
+    db.updateConversationMeta(rootId, { scope: nextScope });
+    return nextScope;
   };
 
   const base = defineExtension({
@@ -303,6 +354,187 @@ export function createMemoriaExtensions(
         },
         { tag: false },
       ),
+    ],
+  });
+
+  /**
+   * 主会话常驻的轻量发现与激活扩展：不预注任何实例，只在用户明确点名时增量激活。
+   */
+  const discovery = defineExtension({
+    name: "resource-discovery",
+    sections: [section("resource_discovery", () => RESOURCE_DISCOVERY_PROMPT)],
+    tools: [
+      defineTool({
+        name: "list_knowledge_bases",
+        description:
+          "列出当前系统已登记的知识库目录（仅 id / 名称 / 简介 / 类型 / 是否已在当前会话激活）。仅当用户意图涉及私有知识库且目标尚未激活时调用；普通问答禁止调用。",
+        parameters: Type.Object({}),
+        replay: "safe",
+        execute: async (_args, api, context) => {
+          const scope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
+          const activated = new Set(scope?.kbIds ?? []);
+          const allKbs = db.listKBs();
+          if (allKbs.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: "当前系统尚未创建任何知识库。请如实告知用户，并建议其先在知识库页面创建并上传文档。",
+                },
+              ],
+            };
+          }
+          const lines = allKbs.map(
+            (kb) =>
+              `- [${kb.id}] ${kb.name}${kb.description ? `: ${kb.description}` : ""} (type=${kb.type}, activated=${activated.has(kb.id) ? "yes" : "no"})`,
+          );
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: [
+                  "当前系统已登记以下知识库目录（未激活的知识库不会进入上下文，也不提供检索工具）：",
+                  ...lines,
+                  "",
+                  KB_CONFIRM_REMINDER,
+                ].join("\n"),
+              },
+            ],
+          };
+        },
+      }),
+      defineTool({
+        name: "activate_knowledge_base",
+        description:
+          "把用户已明确点名的知识库激活到当前会话，同一轮即可使用 kb_search / kb_read。未明确点名时严禁调用。",
+        parameters: Type.Object({
+          kb_ids: Type.Array(Type.String({ description: "要激活的知识库 ID 列表" })),
+        }),
+        execute: async (args, api, context) => {
+          const requested = uniqueIds(args.kb_ids ?? []);
+          const allKbs = db.listKBs();
+          const valid = requested.filter((id) => allKbs.some((kb) => kb.id === id));
+          const invalid = requested.filter((id) => !valid.includes(id));
+          if (valid.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `未找到匹配的知识库：${invalid.join(", ") || "(未提供 ID)"}。请先调用 list_knowledge_bases 核对可用目录，禁止臆造 ID。`,
+                },
+              ],
+              isError: true,
+            };
+          }
+
+          await commitActivation(api, context, (doc) => {
+            doc.kbIds = uniqueIds([...(doc.kbIds ?? []), ...valid]);
+          });
+
+          const activated = allKbs.filter((kb) => valid.includes(kb.id));
+          const lines = activated.map(
+            (kb) =>
+              `- [${kb.id}] ${kb.name}${kb.description ? `: ${kb.description}` : ""} (type=${kb.type})`,
+          );
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: [
+                  "已在当前会话激活以下知识库，本轮即可使用 kb_search 与 kb_read 检索：",
+                  ...lines,
+                ].join("\n"),
+              },
+            ],
+          };
+        },
+      }),
+      defineTool({
+        name: "list_hosts",
+        description:
+          "列出当前系统已登记的受控主机目录（仅 id / 别名 / 简介 / 标签 / 安全画像 / 是否已激活，绝不返回地址、端口、用户名或代理）。仅当用户意图涉及受控主机且目标尚未激活时调用；普通问答禁止调用。",
+        parameters: Type.Object({}),
+        replay: "safe",
+        execute: async (_args, api, context) => {
+          const scope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
+          const activated = new Set(scope?.hostIds ?? []);
+          const hosts = hostManager.listPublicHosts();
+          if (hosts.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: "当前系统尚未登记任何受控主机。请如实告知用户，并建议其先在主机管理页面添加。",
+                },
+              ],
+            };
+          }
+          // 严格遵循 ADR-0011：连接标识（host / port / username / proxy_url）绝不进入模型上下文。
+          const lines = hosts.map(
+            (h) =>
+              `- [${h.id}] ${h.name}${h.description ? `: ${h.description}` : ""} (tags=${h.tags.length > 0 ? h.tags.join("/") : "-"}, securityProfile=${normalizeSecurityProfile(h.security_profile)}, activated=${activated.has(h.id) ? "yes" : "no"})`,
+          );
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: [
+                  "当前系统已登记以下受控主机目录（未激活的主机不会进入上下文，也不提供执行工具）：",
+                  ...lines,
+                  "",
+                  HOST_CONFIRM_REMINDER,
+                ].join("\n"),
+              },
+            ],
+          };
+        },
+      }),
+      defineTool({
+        name: "activate_host",
+        description:
+          "把用户已明确点名的受控主机激活到当前会话，同一轮即可使用 host_exec / host_read_log。未明确点名时严禁调用。",
+        parameters: Type.Object({
+          host_ids: Type.Array(Type.String({ description: "要激活的受控主机 ID 列表" })),
+        }),
+        execute: async (args, api, context) => {
+          const requested = uniqueIds(args.host_ids ?? []);
+          const hosts = hostManager.listPublicHosts();
+          const valid = requested.filter((id) => hosts.some((h) => h.id === id));
+          const invalid = requested.filter((id) => !valid.includes(id));
+          if (valid.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `未找到匹配的受控主机：${invalid.join(", ") || "(未提供 ID)"}。请先调用 list_hosts 核对可用目录，禁止臆造 ID。`,
+                },
+              ],
+              isError: true,
+            };
+          }
+
+          await commitActivation(api, context, (doc) => {
+            doc.hostIds = uniqueIds([...(doc.hostIds ?? []), ...valid]);
+          });
+
+          const activated = hosts.filter((h) => valid.includes(h.id));
+          const lines = activated.map(
+            (h) =>
+              `- [${h.id}] ${h.name} (securityProfile=${normalizeSecurityProfile(h.security_profile)})`,
+          );
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: [
+                  "已在当前会话激活以下受控主机，本轮即可使用 host_exec 与 host_read_log：",
+                  ...lines,
+                ].join("\n"),
+              },
+            ],
+          };
+        },
+      }),
     ],
   });
 
@@ -431,9 +663,8 @@ export function createMemoriaExtensions(
   /**
    * host_exec 与 host_read_log 的统一受控执行入口：
    * 1) 解析根会话最新作用域（子会话实时感知运行中途授予的动态授权）；
-   * 2) 通道校验（`allowed_channels`），未开放即 `blocked_channel`；
-   * 3) 统一安全评估，`ask` 走审批（`openai_api` 无交互 0ms Fail-Closed）；
-   * 4) 所有出口分支落盘 `host_audit_logs`（含脱敏截断输出预览）。
+   * 2) 统一安全评估，`ask` 走三态审批；
+   * 3) 所有出口分支落盘 `host_audit_logs`（含脱敏截断输出预览与来源通道）。
    */
   const runGuardedHostOperation = async (
     kind: "host_exec" | "host_read_log",
@@ -449,8 +680,6 @@ export function createMemoriaExtensions(
       rootScope,
       channel: effectiveChannel,
       hostIds,
-      profiles,
-      modes,
     } = resolveHostScopeContext(scope, api.conversationId);
     const grants = (rootScope?.hostDynamicGrants ?? scope?.hostDynamicGrants ?? []) as SessionDynamicGrant[];
     const isChild = rootSummary ? Number(rootSummary.durableId) !== Number(api.conversationId) : false;
@@ -487,7 +716,6 @@ export function createMemoriaExtensions(
         id: targetHost.id,
         securityProfile: targetHost.security_profile,
       },
-      sessionProfile: resolveSessionProfile(targetHost.id, profiles, modes),
       dynamicGrants: grants.filter((g) => g.hostId === targetHost.id),
       globalDangerousPatterns: hostManager.getDangerousPatterns(),
     });
@@ -507,12 +735,6 @@ export function createMemoriaExtensions(
       return { content: [{ type: "text" as const, text }], isError: true };
     };
 
-    if (!targetHost.allowed_channels.includes(effectiveChannel)) {
-      return deny(
-        "blocked_channel",
-        `主机 ${targetHost.name} 未向当前通道（${effectiveChannel}）开放，主机操作已被拒绝。`,
-      );
-    }
     if (!hostIds.includes(args.host_id)) {
       return deny("blocked_policy", `主机 ${args.host_id} 未在当前会话启用。`);
     }
@@ -540,13 +762,6 @@ export function createMemoriaExtensions(
     let rejectReason: string | null = null;
 
     if (assessment.verdict === "ask") {
-      // /v1 等无交互通道：绝不允许挂起等待审批，0ms 立即 Fail-Closed。
-      if (effectiveChannel === "openai_api") {
-        return deny(
-          "blocked_channel",
-          `当前 /v1 无交互通道不支持人工审批，命令 '${commandLabel}' 已被策略拒绝（风险等级 ${assessment.riskTier}）。请仅使用当前安全画像允许的只读或可自动执行指令完成回答。`,
-        );
-      }
       const toolCallId = api.callId ? String(api.callId) : undefined;
       const approval = hostManager.approvalManager.createApproval({
         conversationId: rootId,
@@ -665,23 +880,15 @@ export function createMemoriaExtensions(
     sections: [
       section("controlled_hosts", async (input, context) => {
         const scope = await input.read.snapshot(MemoriaScopeDoc, input.conversationId, context);
-        const { channel, hostIds, profiles, modes } = resolveHostScopeContext(scope, String(input.conversationId));
+        const { hostIds } = resolveHostScopeContext(scope, String(input.conversationId));
         if (hostIds.length === 0) return undefined;
-        const hosts = hostManager
-          .listPublicHosts()
-          .filter((h) => hostIds.includes(h.id) && h.allowed_channels.includes(channel));
+        const hosts = hostManager.listPublicHosts().filter((h) => hostIds.includes(h.id));
         if (hosts.length === 0) return undefined;
-        const lines = hosts.map((h) => {
-          const hostProfile = normalizeSecurityProfile(h.security_profile);
-          const effective = clampProfileToCeiling(
-            hostProfile,
-            resolveSessionProfile(h.id, profiles, modes),
-          );
-          const interactiveNote = channel === "openai_api" ? "，无交互通道：不得请求人工审批" : "";
-          return `- [${h.id}] ${h.name} (effectiveProfile=${effective}${interactiveNote})`;
-        });
+        const lines = hosts.map(
+          (h) => `- [${h.id}] ${h.name} (securityProfile=${normalizeSecurityProfile(h.security_profile)})`,
+        );
         return [
-          `当前会话已挂载以下受控主机（通道=${channel}），可使用 host_exec 与 host_read_log 执行诊断：`,
+          "当前会话已激活以下受控主机，可使用 host_exec 与 host_read_log 执行诊断：",
           ...lines,
           "执行准则：SSH 命令默认在登录用户家目录执行，多项目目录切换请在命令内使用 `cd <目录> && ...`；禁止使用裸 top/less/ping 等交互式命令，请改用批处理写法（如 top -b -n 1、ping -c 4）；需要人工确认的高危操作会进入审批流。",
         ].join("\n");
@@ -817,19 +1024,13 @@ export function createMemoriaExtensions(
           const childScopeConfig: ConversationScope = {
             kbIds: [...(parentScope?.kbIds ?? [])],
             hostIds: [...(parentScope?.hostIds ?? [])],
-            hostSecurityModes: { ...(parentScope?.hostSecurityModes ?? {}) },
-            hostSecurityProfiles: { ...(parentScope?.hostSecurityProfiles ?? {}) },
             hostDynamicGrants: [...(parentScope?.hostDynamicGrants ?? [])],
             webSearch: Boolean(parentScope?.webSearch),
             subagentEnabled: false,
           };
-          const childExtensions = resolveExtensionsForScope(childScopeConfig, {
-            base,
-            knowledge,
-            host,
-            web,
-            subagent,
-            all: [base, knowledge, host, web, subagent],
+          // 子会话严禁挂载发现/激活扩展：只精确继承父会话已激活的资源与动态授权。
+          const childExtensions = resolveExtensionsForScope(childScopeConfig, bundle, {
+            isSubagent: true,
           });
 
           const childId = await api.commit(async (tx) => {
@@ -838,7 +1039,6 @@ export function createMemoriaExtensions(
               const existingScope = await tx.doc(MemoriaScopeDoc, existing.id);
               existingScope.rootConversationId = rootConversationId;
               existingScope.channel = channel;
-              existingScope.hostSecurityProfiles = { ...childScopeConfig.hostSecurityProfiles };
               existingScope.hostDynamicGrants = [...(childScopeConfig.hostDynamicGrants ?? [])];
               return existing.id;
             }
@@ -849,8 +1049,6 @@ export function createMemoriaExtensions(
             const childScope = await tx.doc(MemoriaScopeDoc, created.id);
             childScope.kbIds = childScopeConfig.kbIds;
             childScope.hostIds = childScopeConfig.hostIds;
-            childScope.hostSecurityModes = childScopeConfig.hostSecurityModes;
-            childScope.hostSecurityProfiles = { ...childScopeConfig.hostSecurityProfiles };
             childScope.hostDynamicGrants = [...(childScopeConfig.hostDynamicGrants ?? [])];
             childScope.rootConversationId = rootConversationId;
             childScope.channel = channel;
@@ -915,21 +1113,35 @@ export function createMemoriaExtensions(
     ],
   });
 
-  return {
+  bundle = {
     base,
+    discovery,
     knowledge,
     host,
     web,
     subagent,
-    all: [base, knowledge, host, web, subagent],
+    all: [base, discovery, knowledge, host, web, subagent],
   };
+  return bundle;
 }
 
+/**
+ * 按会话作用域解析扩展集：
+ * 1. 始终包含 `base`；
+ * 2. 主会话（`!options.isSubagent`）始终常驻 `discovery`，子会话严禁挂载；
+ * 3. 仅当已激活知识库 / 主机时挂载对应执行扩展；
+ * 4. `webSearch` 与主会话的 `subagent` 按开关挂载。
+ */
 export function resolveExtensionsForScope(
   scope: ConversationScope,
   bundle: MemoriaExtensionsBundle,
+  options?: { isSubagent?: boolean },
 ): Extension[] {
+  const isSubagent = options?.isSubagent === true;
   const selected: Extension[] = [bundle.base];
+  if (!isSubagent) {
+    selected.push(bundle.discovery);
+  }
   if (scope.kbIds && scope.kbIds.length > 0) {
     selected.push(bundle.knowledge);
   }
@@ -939,7 +1151,7 @@ export function resolveExtensionsForScope(
   if (scope.webSearch) {
     selected.push(bundle.web);
   }
-  if (scope.subagentEnabled !== false) {
+  if (!isSubagent && scope.subagentEnabled !== false) {
     selected.push(bundle.subagent);
   }
   return selected;

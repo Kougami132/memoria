@@ -18,15 +18,10 @@ import {
   type Registry,
 } from "@earendil-works/pi-durable";
 import {
-  clampProfileToCeiling,
   channelToHostKey,
-  normalizeSecurityProfile,
-  profileToLegacyMode,
-  PROFILE_RANK,
   type ConversationScope,
   type ConversationSummary,
   type HostApprovalRecord,
-  type HostSecurityProfile,
   type SessionDynamicGrant,
   type ThinkingLevel,
 } from "../../shared/types.ts";
@@ -170,7 +165,6 @@ export class MemoriaAgentRuntime {
           const scopeDraft = await tx.doc(MemoriaScopeDoc, conv.id);
           scopeDraft.kbIds = [];
           scopeDraft.hostIds = [];
-          scopeDraft.hostSecurityModes = {};
           scopeDraft.webSearch = eff.enable_web_search === "true";
           scopeDraft.subagentEnabled = true;
         },
@@ -197,71 +191,23 @@ export class MemoriaAgentRuntime {
     );
   }
 
-  private hostCeiling(hostId: string): HostSecurityProfile {
-    const host = this.db.getHost(hostId);
-    return normalizeSecurityProfile(host?.security_profile);
-  }
-
-  private collectProfiles(
-    profiles: Record<string, HostSecurityProfile> | undefined,
-    modes: Record<string, string> | undefined,
-  ): Map<string, HostSecurityProfile> {
-    const out = new Map<string, HostSecurityProfile>();
-    for (const [hostId, mode] of Object.entries(modes ?? {})) {
-      out.set(hostId, normalizeSecurityProfile(mode));
-    }
-    for (const [hostId, profile] of Object.entries(profiles ?? {})) {
-      out.set(hostId, normalizeSecurityProfile(profile));
-    }
-    return out;
-  }
-
   /**
-   * 计算会话作用域：对每台主机的会话画像按 `security_profile` 强制钳制（Ceiling），
-   * 当某台主机的有效画像较变更前收紧时，自动清理对应动态授权。
+   * 计算会话作用域：激活集合只增不减，动态授权随主机移除而失效。
    */
   private computeScope(
     next: Partial<ConversationScope> | undefined,
     base: ConversationScope,
-    previous?: ConversationScope,
   ): ConversationScope {
     const n = next ?? {};
-    const hostIds = n.hostIds ?? base.hostIds;
-    const mergedModes = n.hostSecurityModes !== undefined ? { ...n.hostSecurityModes } : { ...(base.hostSecurityModes ?? {}) };
-    const mergedProfiles =
-      n.hostSecurityProfiles !== undefined ? { ...n.hostSecurityProfiles } : { ...(base.hostSecurityProfiles ?? {}) };
-
-    const raw = this.collectProfiles(mergedProfiles, mergedModes);
-    const clamped: Record<string, HostSecurityProfile> = {};
-    for (const [hostId, profile] of raw) {
-      clamped[hostId] = clampProfileToCeiling(this.hostCeiling(hostId), profile);
-    }
-    const legacyModes: Record<string, "read_only" | "ask_confirmation" | "unrestricted"> = {
-      ...mergedModes,
-    };
-    for (const [hostId, profile] of Object.entries(clamped)) {
-      legacyModes[hostId] = profileToLegacyMode(profile);
-    }
-
-    const prevMap = this.collectProfiles(
-      previous?.hostSecurityProfiles,
-      previous?.hostSecurityModes,
+    const hostIds = [...(n.hostIds ?? base.hostIds)];
+    const grants = [...(n.hostDynamicGrants ?? base.hostDynamicGrants ?? [])].filter(
+      (grant: SessionDynamicGrant) => hostIds.includes(grant.hostId),
     );
-    const grants = [...(n.hostDynamicGrants ?? base.hostDynamicGrants ?? [])];
-    const keptGrants = grants.filter((grant: SessionDynamicGrant) => {
-      if (!hostIds.includes(grant.hostId)) return false;
-      const prev = prevMap.get(grant.hostId) ?? this.hostCeiling(grant.hostId);
-      const now = clamped[grant.hostId] ?? this.hostCeiling(grant.hostId);
-      // 收紧（rank 变小）即失去既有动态授权。
-      return PROFILE_RANK[now] >= PROFILE_RANK[prev];
-    });
 
     return {
       kbIds: [...(n.kbIds ?? base.kbIds)],
-      hostIds: [...hostIds],
-      hostSecurityModes: legacyModes,
-      hostSecurityProfiles: clamped,
-      hostDynamicGrants: keptGrants,
+      hostIds,
+      hostDynamicGrants: grants,
       webSearch: n.webSearch ?? base.webSearch,
       subagentEnabled: n.subagentEnabled ?? base.subagentEnabled,
     };
@@ -271,7 +217,7 @@ export class MemoriaAgentRuntime {
     params?: {
       id?: string;
       title?: string;
-      channel?: "web" | "openai" | "qq";
+      channel?: "web" | "qq";
       modelProvider?: string;
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
@@ -287,7 +233,6 @@ export class MemoriaAgentRuntime {
       ...DEFAULT_SCOPE,
       webSearch: eff.enable_web_search === "true",
     };
-    // Ceiling 强制钳制：会话入参不得将主机提权到 security_profile 之上。
     const scope = this.computeScope(params?.scope, baseScope);
     const channel = params?.channel || "web";
 
@@ -306,8 +251,6 @@ export class MemoriaAgentRuntime {
           const doc = await tx.doc(MemoriaScopeDoc, convId);
           doc.kbIds = [...scope.kbIds];
           doc.hostIds = [...scope.hostIds];
-          doc.hostSecurityModes = { ...scope.hostSecurityModes };
-          doc.hostSecurityProfiles = { ...scope.hostSecurityProfiles };
           doc.hostDynamicGrants = [...(scope.hostDynamicGrants ?? [])];
           doc.rootConversationId = params?.id || String(convId);
           doc.channel = channelToHostKey(channel);
@@ -335,7 +278,7 @@ export class MemoriaAgentRuntime {
   async getOrCreateConversation(
     id?: string,
     context: Context = BACKGROUND_CONTEXT,
-    options?: { channel?: "web" | "openai" | "qq" },
+    options?: { channel?: "web" | "qq" },
   ): Promise<{ summary: ConversationSummary; conversation: Conversation }> {
     if (id) {
       const existingMeta = this.db.getConversation(id);
@@ -370,8 +313,8 @@ export class MemoriaAgentRuntime {
     const nextProvider = patch.modelProvider ?? existing.modelProvider;
     const nextModelId = patch.modelId ?? existing.modelId;
     const nextThinking = patch.thinkingLevel ?? existing.thinkingLevel;
-    // 重新钳制会话画像并在收紧时清理对应动态授权。
-    const nextScope: ConversationScope = this.computeScope(patch.scope, existing.scope, existing.scope);
+    // 激活集合只增不减：未显式提供的字段一律沿用会话当前作用域。
+    const nextScope: ConversationScope = this.computeScope(patch.scope, existing.scope);
 
     this.modelsManager.ensureModelRegistered(nextProvider, nextModelId);
     const selectedExtensions = resolveExtensionsForScope(nextScope, this.extensionsBundle);
@@ -380,8 +323,6 @@ export class MemoriaAgentRuntime {
       const doc = await tx.doc(MemoriaScopeDoc, conv.id);
       doc.kbIds = [...nextScope.kbIds];
       doc.hostIds = [...nextScope.hostIds];
-      doc.hostSecurityModes = { ...nextScope.hostSecurityModes };
-      doc.hostSecurityProfiles = { ...nextScope.hostSecurityProfiles };
       doc.hostDynamicGrants = [...(nextScope.hostDynamicGrants ?? [])];
       doc.rootConversationId = doc.rootConversationId ?? existing.id;
       doc.channel = doc.channel ?? channelToHostKey(existing.channel);
@@ -413,7 +354,11 @@ export class MemoriaAgentRuntime {
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
       scope?: Partial<ConversationScope>;
-      channel?: "web" | "openai" | "qq";
+      /** Web `@` 提及随消息附带的知识库增量激活 ID。 */
+      activateKbIds?: string[];
+      /** Web `@` 提及随消息附带的受控主机增量激活 ID。 */
+      activateHostIds?: string[];
+      channel?: "web" | "qq";
     },
     context: Context = BACKGROUND_CONTEXT,
   ) {
@@ -423,15 +368,39 @@ export class MemoriaAgentRuntime {
       { channel: params.channel },
     );
 
-    // 显式指定通道的提交（如 `/v1/chat/completions` 强制 openai）必须把会话文档的执行通道
-    // 同步为本轮通道。否则复用既有 `web` 会话 id 时，安全评估仍读取创建时的 "web"，
-    // 遇 `ask` 会在 /v1 无交互通道错误挂起 300s，或越权访问仅限 Web 的主机。
+    // 显式指定通道的提交（如 QQ 私聊）必须把会话文档的执行通道同步为本轮通道，
+    // 否则复用既有 `web` 会话 id 时，主机审计来源仍记录创建时的通道。
     if (params.channel) {
       const desiredChannel = channelToHostKey(params.channel);
       await conversation.commit(async (tx) => {
         const doc = await tx.doc(MemoriaScopeDoc, conversation.id);
         if (doc.channel !== desiredChannel) doc.channel = desiredChannel;
       }, context);
+    }
+
+    // 增量激活：过滤真实存在的 ID 后与会话当前激活集合取并集，绝不用前端空数组覆盖。
+    const activatedKbIds = (params.activateKbIds ?? []).filter((id) => Boolean(this.db.getKB(id)));
+    const activatedHostIds = (params.activateHostIds ?? []).filter((id) =>
+      Boolean(this.hostManager.getDecryptedHost(id)),
+    );
+    let scopePatch: Partial<ConversationScope> | undefined = params.scope
+      ? { ...params.scope }
+      : undefined;
+    if (activatedKbIds.length > 0) {
+      scopePatch = {
+        ...(scopePatch ?? {}),
+        kbIds: Array.from(
+          new Set([...(scopePatch?.kbIds ?? summary.scope.kbIds), ...activatedKbIds]),
+        ),
+      };
+    }
+    if (activatedHostIds.length > 0) {
+      scopePatch = {
+        ...(scopePatch ?? {}),
+        hostIds: Array.from(
+          new Set([...(scopePatch?.hostIds ?? summary.scope.hostIds), ...activatedHostIds]),
+        ),
+      };
     }
 
     // 会话不固持模型：未显式指定时每次提交都重新解析当前全局默认，
@@ -442,14 +411,15 @@ export class MemoriaAgentRuntime {
     const modelChanged =
       nextProvider !== summary.modelProvider || nextModelId !== summary.modelId;
 
-    if (modelChanged || params.thinkingLevel || params.scope) {
+    // 首轮模型请求前完成激活配置，确保 `@` 直达激活无需额外的目录查询回合。
+    if (modelChanged || params.thinkingLevel || scopePatch) {
       await this.configureConversation(
         summary.id,
         {
           modelProvider: nextProvider,
           modelId: nextModelId,
           thinkingLevel: params.thinkingLevel,
-          scope: params.scope,
+          scope: scopePatch,
         },
         context,
       );

@@ -161,7 +161,7 @@ endobj`;
         content: "为什么 Pod 会报 Exit Code 137？",
         modelProvider: "faux",
         modelId: "faux-reasoner",
-        scope: { kbIds: [kb.id], hostIds: [], hostSecurityModes: {}, webSearch: false, subagentEnabled: true },
+        scope: { kbIds: [kb.id], hostIds: [], webSearch: false, subagentEnabled: true },
         wait: true,
       }),
     });
@@ -215,3 +215,5 @@ endobj`;
     }
   });
 });
+
+

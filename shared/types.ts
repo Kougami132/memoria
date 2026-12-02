@@ -48,8 +48,8 @@ export type OperationRiskTier = "observe" | "mutate" | "forbidden";
 /** 策略裁决结果。 */
 export type PolicyVerdict = "allow" | "ask" | "deny";
 
-/** 主机允许接入的通道标识。 */
-export type HostChannelKey = "web" | "qq_private" | "openai_api";
+/** 主机操作来源通道标识（历史 `openai_api` 审计行仅在读取层兜底展示）。 */
+export type HostChannelKey = "web" | "qq_private";
 
 /** 会话动态授权：基于动作签名的会话内同类操作免重复审批许可。 */
 export type SessionDynamicGrant = {
@@ -181,28 +181,15 @@ export function profileToLegacyMode(profile: HostSecurityProfile): HostSecurityM
 }
 
 /**
- * 把会话通道（`web` / `qq` / `openai` 或主机通道键）归一化为主机 `allowed_channels` 键。
+ * 把会话通道（`web` / `qq`）归一化为主机审计来源通道键。
  */
 export function channelToHostKey(channel?: string | null): HostChannelKey {
-  switch (String(channel ?? "").trim()) {
-    case "qq":
-    case "qq_private":
-      return "qq_private";
-    case "openai":
-    case "openai_api":
-      return "openai_api";
-    default:
-      return "web";
-  }
+  return channel === "qq" || channel === "qq_private" ? "qq_private" : "web";
 }
 
 export interface ConversationScope {
   kbIds: string[];
   hostIds: string[];
-  /** @deprecated 历史字段，读取时应归一化到 `hostSecurityProfiles`。 */
-  hostSecurityModes: Record<string, HostSecurityMode>;
-  /** 会话级安全画像收紧（不得高于主机画像上限）。 */
-  hostSecurityProfiles?: Record<string, HostSecurityProfile>;
   /** 会话动态授权列表。 */
   hostDynamicGrants?: SessionDynamicGrant[];
   webSearch: boolean;
@@ -213,7 +200,7 @@ export interface ConversationSummary {
   id: string;
   durableId: number;
   title: string;
-  channel: "web" | "openai" | "qq";
+  channel: "web" | "qq";
   modelProvider: string;
   modelId: string;
   thinkingLevel: ThinkingLevel;
@@ -236,7 +223,6 @@ export interface SettingsMap {
   embedding_api_key: string;
   openai_base_url: string;
   openai_api_key: string;
-  external_api_token: string;
   embedding_provider: string;
   embedding_model: string;
   llm_model: string;

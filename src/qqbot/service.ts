@@ -575,11 +575,8 @@ export class QQBotService {
     // Normal Agent turn over pi-durable
     const convKey = this.conversationKey(targetId);
     const allKbIds = this.db.listKBs().map((k) => k.id);
-    // QQ 私聊默认仅挂载显式开放 qq_private 通道的主机。
-    const qqHostIds = this.runtime.hostManager
-      .listPublicHosts()
-      .filter((h) => h.allowed_channels.includes("qq_private"))
-      .map((h) => h.id);
+    // 主机不再受通道暴露配置限制：所有已登记主机对 Web 与 QQ 私聊一致可用。
+    const qqHostIds = this.runtime.hostManager.listPublicHosts().map((h) => h.id);
 
     const { summary, submission } = await this.runtime.submitMessage({
       conversationId: convKey,

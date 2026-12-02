@@ -19,6 +19,7 @@ import {
   type HostSecurityProfile,
   type ModelProviderConfig,
   type OperationRiskTier,
+  type SessionDynamicGrant,
   type SettingsMap,
   type ThinkingLevel,
 } from "../../shared/types.ts";
@@ -55,29 +56,37 @@ export const DEFAULT_SYSTEM_PROMPT = `你是一个专业的智能助手。请全
 export const DEFAULT_SCOPE: ConversationScope = {
   kbIds: [],
   hostIds: [],
-  hostSecurityModes: {},
-  hostSecurityProfiles: {},
   hostDynamicGrants: [],
   webSearch: false,
   subagentEnabled: true,
 };
+
+/** `hosts.allowed_channels_json` 物理列默认值：仅保留存量库兼容，不再对外暴露。 */
+const DEFAULT_HOST_ALLOWED_CHANNELS_JSON = '["web","qq_private"]';
 
 function nowIso(): string {
   return new Date().toISOString();
 }
 
 /**
- * 归一化会话作用域：历史存量 `hostSecurityProfiles`（如 `ops_trusted` / `read_only`）
- * 在读取时统一降级为三档画像，避免旧会话绕过新的 3×3 安全矩阵。
+ * 归一化会话作用域：只保留 `{ kbIds, hostIds, hostDynamicGrants, webSearch, subagentEnabled }`，
+ * 历史存量 `scope_json` 中的 `hostSecurityModes` / `hostSecurityProfiles` 静默忽略。
  */
 function normalizeConversationScope(raw: unknown): ConversationScope {
   const parsed =
-    raw && typeof raw === "object" ? (raw as Partial<ConversationScope>) : {};
-  const hostSecurityProfiles: Record<string, HostSecurityProfile> = {};
-  for (const [hostId, profile] of Object.entries(parsed.hostSecurityProfiles ?? {})) {
-    hostSecurityProfiles[hostId] = normalizeSecurityProfile(profile as string);
-  }
-  return { ...DEFAULT_SCOPE, ...parsed, hostSecurityProfiles };
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const stringArray = (value: unknown): string[] =>
+    Array.isArray(value) ? value.map((item) => String(item)) : [];
+  const grants = Array.isArray(parsed.hostDynamicGrants)
+    ? (parsed.hostDynamicGrants as SessionDynamicGrant[])
+    : [];
+  return {
+    kbIds: stringArray(parsed.kbIds),
+    hostIds: stringArray(parsed.hostIds),
+    hostDynamicGrants: grants,
+    webSearch: parsed.webSearch === true,
+    subagentEnabled: parsed.subagentEnabled !== false,
+  };
 }
 
 export function maskSecret(value: string): string {
@@ -491,7 +500,6 @@ export class AppDatabase {
       embedding_api_key: embedApiKey,
       openai_base_url: normalizedEmbedUrl,
       openai_api_key: embedApiKey,
-      external_api_token: overrides.external_api_token ?? process.env.EXTERNAL_API_TOKEN ?? "",
       embedding_provider: overrides.embedding_provider || overrides.default_provider || "default",
       embedding_model: embeddingModel,
       llm_model: llmModel,
@@ -711,7 +719,7 @@ export class AppDatabase {
     id?: string;
     durableId: number;
     title?: string;
-    channel?: "web" | "openai" | "qq";
+    channel?: "web" | "qq";
     modelProvider?: string;
     modelId?: string;
     thinkingLevel?: ThinkingLevel;
@@ -765,7 +773,7 @@ export class AppDatabase {
           id: string;
           durable_id: number;
           title: string;
-          channel: "web" | "openai" | "qq";
+          channel: string;
           model_provider: string;
           model_id: string;
           thinking_level: ThinkingLevel;
@@ -787,7 +795,8 @@ export class AppDatabase {
       id: row.id,
       durableId: Number(row.durable_id),
       title: row.title,
-      channel: row.channel,
+      // 通道收敛为 web / qq：历史 `openai` 行按 web 兜底，避免旧数据渲染报错。
+      channel: row.channel === "qq" ? "qq" : "web",
       modelProvider: row.model_provider,
       modelId: row.model_id,
       thinkingLevel: row.thinking_level,
@@ -797,7 +806,7 @@ export class AppDatabase {
     };
   }
 
-  listConversations(channel?: "web" | "openai" | "qq"): ConversationSummary[] {
+  listConversations(channel?: "web" | "qq"): ConversationSummary[] {
     const rows = (
       channel
         ? this.raw
@@ -1046,7 +1055,6 @@ export class AppDatabase {
     safe_mode?: boolean;
     security_mode?: HostSecurityMode;
     security_profile?: HostSecurityProfile;
-    allowed_channels?: HostChannelKey[];
     timeout_seconds?: number;
   }) {
     const id = `host_${randomUUID().slice(0, 8)}`;
@@ -1090,7 +1098,8 @@ export class AppDatabase {
         safeMode ? 1 : 0,
         securityMode,
         securityProfile,
-        JSON.stringify(input.allowed_channels ?? ["web", "qq_private"]),
+        // 物理列保留默认值：仅用于兼容存量库与旧备份导入，不再参与业务判定。
+        DEFAULT_HOST_ALLOWED_CHANNELS_JSON,
         input.timeout_seconds ?? 30,
         now,
         now,
@@ -1611,7 +1620,6 @@ export class AppDatabase {
       safe_mode: Boolean(r.safe_mode),
       security_mode: (r.security_mode || "ask_confirmation") as HostSecurityMode,
       security_profile: normalizeSecurityProfile(r.security_profile ?? r.security_mode, Boolean(r.safe_mode)),
-      allowed_channels: this.parseJsonArray<HostChannelKey>(r.allowed_channels_json, ["web", "qq_private"]),
       timeout_seconds: Number.isFinite(Number(r.timeout_seconds)) ? Number(r.timeout_seconds) : 30,
       status: (r.status || "inactive") as "active" | "inactive" | "error",
       os_info: r.os_info || "",

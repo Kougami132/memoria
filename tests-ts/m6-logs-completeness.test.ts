@@ -64,65 +64,6 @@ describe("系统日志：行解析", () => {
   });
 });
 
-describe("调用日志：失败路径留痕", () => {
-  async function makeApp() {
-    const db = new AppDatabase(":memory:");
-    const runtime = await MemoriaAgentRuntime.create({ db });
-    return { db, runtime, app: createApp(runtime) };
-  }
-
-  const chat = (app: any, body: unknown, headers: Record<string, string> = {}) =>
-    app.request("/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...headers },
-      body: JSON.stringify(body),
-    });
-
-  it("模型抛错时记录 500 与错误原因", async () => {
-    const { runtime, app } = await makeApp();
-    try {
-      (runtime as any).submitMessage = async () => {
-        throw new Error("model unavailable");
-      };
-
-      const res = await chat(app, { model: "memoria-agent", messages: [{ role: "user", content: "hi" }] });
-      expect(res.status).toBe(500);
-
-      const body = (await (await app.request("/api/logs/invocations")).json()) as any;
-      expect(body.items).toHaveLength(1);
-      expect(body.items[0].status_code).toBe(500);
-      expect(body.items[0].error_msg).toContain("model unavailable");
-    } finally {
-      await runtime.close();
-    }
-  });
-});
-
-describe("调用日志：鉴权拒绝留痕", () => {
-  it("Bearer token 错误时记录 401 且不泄漏 token 明文", async () => {
-    const db = new AppDatabase(":memory:");
-    db.setSetting("external_api_token", "sec_token_999");
-    const runtime = await MemoriaAgentRuntime.create({ db });
-    const app = createApp(runtime);
-    try {
-      const res = await app.request("/v1/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer wrong_token_abc" },
-        body: JSON.stringify({ model: "memoria-agent", messages: [{ role: "user", content: "hi" }] }),
-      });
-      expect(res.status).toBe(401);
-
-      const body = (await (await app.request("/api/logs/invocations")).json()) as any;
-      expect(body.items).toHaveLength(1);
-      expect(body.items[0].status_code).toBe(401);
-      expect(JSON.stringify(body.items[0])).not.toContain("wrong_token_abc");
-      expect(JSON.stringify(body.items[0])).not.toContain("sec_token_999");
-    } finally {
-      await runtime.close();
-    }
-  });
-});
-
 describe("系统日志：服务启动与后台任务写入", () => {
   it("启动后系统日志里出现本次运行的服务生命周期记录", async () => {
     const db = new AppDatabase(":memory:");

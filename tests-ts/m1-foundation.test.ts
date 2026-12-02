@@ -95,7 +95,6 @@ describe("M1: pi-durable TS Foundation, Multi-Provider Settings, Scope Toggles &
         scope: {
           kbIds: [kb.id],
           hostIds: [],
-          hostSecurityModes: {},
           webSearch: false,
           subagentEnabled: true,
         },
@@ -198,7 +197,7 @@ describe("M1: pi-durable TS Foundation, Multi-Provider Settings, Scope Toggles &
         title: "隔离测试",
         modelProvider: "faux",
         modelId: "faux-reasoner",
-        scope: { kbIds: [], hostIds: [], hostSecurityModes: {}, webSearch: false, subagentEnabled: true },
+        scope: { kbIds: [], hostIds: [], webSearch: false, subagentEnabled: true },
       }),
     });
     const conv = (await createRes.json()) as any;
@@ -209,7 +208,7 @@ describe("M1: pi-durable TS Foundation, Multi-Provider Settings, Scope Toggles &
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         thinkingLevel: "low",
-        scope: { kbIds: [kb.id], hostIds: [], hostSecurityModes: {}, webSearch: true, subagentEnabled: true },
+        scope: { kbIds: [kb.id], hostIds: [], webSearch: true, subagentEnabled: true },
       }),
     });
     expect(patchRes.status).toBe(200);
@@ -377,3 +376,5 @@ describe("M1: pi-durable TS Foundation, Multi-Provider Settings, Scope Toggles &
     expect(msgsAfterAbort).toHaveLength(2);
   });
 });
+
+

@@ -317,7 +317,7 @@ describe("M3: Controlled Hosts, AES-GCM Encryption, Proxy Tunneling & pi-durable
         content: "清理根目录",
         modelProvider: "faux",
         modelId: "faux-reasoner",
-        scope: { kbIds: [], hostIds: [host.id], hostSecurityModes: {}, webSearch: false, subagentEnabled: true },
+        scope: { kbIds: [], hostIds: [host.id], webSearch: false, subagentEnabled: true },
         wait: true,
       }),
     });
@@ -349,7 +349,7 @@ describe("M3: Controlled Hosts, AES-GCM Encryption, Proxy Tunneling & pi-durable
         content: "重启 Nginx 服务",
         modelProvider: "faux",
         modelId: "faux-reasoner",
-        scope: { kbIds: [], hostIds: [host.id], hostSecurityModes: {}, webSearch: false, subagentEnabled: true },
+        scope: { kbIds: [], hostIds: [host.id], webSearch: false, subagentEnabled: true },
       }),
     });
     const admitBody = (await admitRes.json()) as any;
@@ -390,3 +390,5 @@ describe("M3: Controlled Hosts, AES-GCM Encryption, Proxy Tunneling & pi-durable
     expect(finalMsgs![1].content).toContain("已获批准并成功重启 Nginx");
   });
 });
+
+

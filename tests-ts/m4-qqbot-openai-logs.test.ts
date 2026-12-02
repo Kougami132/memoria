@@ -4,7 +4,6 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxText,
-  fauxThinking,
   fauxToolCall,
   type FauxProviderHandle,
 } from "@earendil-works/pi-ai/providers/faux";
@@ -13,7 +12,7 @@ import { AppDatabase } from "../src/db/database.ts";
 import { splitMarkdown } from "../src/qqbot/service.ts";
 import { createApp } from "../src/server/app.ts";
 
-describe("M4: QQ Bot Gateway/Policy/Approval, /v1/chat/completions & Audit Logs", () => {
+describe("M4: QQ Bot Gateway/Policy/Approval & Audit Logs", () => {
   let db: AppDatabase;
   let faux: FauxProviderHandle;
   let runtime: MemoriaAgentRuntime;
@@ -39,56 +38,6 @@ describe("M4: QQ Bot Gateway/Policy/Approval, /v1/chat/completions & Audit Logs"
 
   afterEach(async () => {
     await runtime?.close();
-  });
-
-  it("enforces Bearer token on /v1/chat/completions, emits <thought> tags, and logs invocations", async () => {
-    db.setSetting("external_api_token", "sec_token_999");
-
-    // 1. Missing token -> 401
-    const unauthRes = await app.request("/v1/models");
-    expect(unauthRes.status).toBe(401);
-
-    // 2. Valid token -> 200 on /v1/models
-    const modelsRes = await app.request("/v1/models", {
-      headers: { Authorization: "Bearer sec_token_999" },
-    });
-    expect(modelsRes.status).toBe(200);
-    const modelsBody = (await modelsRes.json()) as any;
-    expect(modelsBody.data.some((m: any) => m.id === "memoria-agent")).toBe(true);
-
-    // 3. /v1/chat/completions non-streaming
-    faux.setResponses([
-      fauxAssistantMessage([
-        fauxThinking("正在分析系统健康状态"),
-        fauxText("系统一切正常。"),
-      ]),
-    ]);
-
-    const chatRes = await app.request("/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer sec_token_999",
-      },
-      body: JSON.stringify({
-        model: "faux/faux-reasoner",
-        messages: [{ role: "user", content: "系统状态如何？" }],
-        stream: false,
-      }),
-    });
-    expect(chatRes.status).toBe(200);
-    const chatBody = (await chatRes.json()) as any;
-    expect(chatBody.choices[0].message.content).toContain("<thought>\n正在分析系统健康状态\n</thought>");
-    expect(chatBody.choices[0].message.content).toContain("系统一切正常。");
-
-    // 4. Verify audit log in /api/logs/invocations
-    //    鉴权拒绝同样入账（步骤 1 的 401），因此这里按状态码取成功那条。
-    const logsRes = await app.request("/api/logs/invocations");
-    expect(logsRes.status).toBe(200);
-    const logsBody = (await logsRes.json()) as any;
-    const ok = logsBody.items.find((i: any) => i.status_code === 200);
-    expect(ok.endpoint).toBe("/v1/chat/completions");
-    expect(logsBody.items.some((i: any) => i.status_code === 401)).toBe(true);
   });
 
   it("splits QQ Markdown preserving code fences, enforces allowlist, and approves SSH commands from QQ", async () => {
@@ -164,7 +113,7 @@ describe("M4: QQ Bot Gateway/Policy/Approval, /v1/chat/completions & Audit Logs"
         content: "重启 jellyfin",
         modelProvider: "faux",
         modelId: "faux-reasoner",
-        scope: { kbIds: [], hostIds: [host.id], hostSecurityModes: {}, webSearch: false, subagentEnabled: true },
+        scope: { kbIds: [], hostIds: [host.id], webSearch: false, subagentEnabled: true },
       }),
     });
     const admitBody = (await admitRes.json()) as any;
@@ -198,3 +147,5 @@ describe("M4: QQ Bot Gateway/Policy/Approval, /v1/chat/completions & Audit Logs"
     expect(qqLogsBody.stats.total_events).toBeGreaterThanOrEqual(2);
   });
 });
+
+

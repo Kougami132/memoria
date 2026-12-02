@@ -1,18 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import {
-  fauxAssistantMessage,
-  fauxProvider,
-  fauxText,
-  fauxToolCall,
-  type FauxProviderHandle,
-} from "@earendil-works/pi-ai/providers/faux";
+import { describe, expect, it } from "vitest";
 import {
   DEFAULT_HOST_DANGEROUS_PATTERNS,
   AppDatabase,
 } from "../src/db/database.ts";
 import { HostApprovalManager, analyzeHostOperation, extractActionSignature } from "../src/host/guard.ts";
-import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
-import { createApp } from "../src/server/app.ts";
 import type { HostSecurityProfile, SessionDynamicGrant } from "../shared/types.ts";
 
 function assess(
@@ -233,101 +224,6 @@ describe("修复点5：交互式检测对合并短选项的识别", () => {
 });
 
 // ------------------------------------------------------------------
-// 修复点 3：/v1 复用既有 web 会话 ID 仍 0ms Fail-Closed
-// ------------------------------------------------------------------
-describe("修复点3：/v1 复用既有 web 会话 ID 不挂起、不越权", () => {
-  let db: AppDatabase;
-  let faux: FauxProviderHandle;
-  let runtime: MemoriaAgentRuntime;
-  let app: ReturnType<typeof createApp>;
-  let executed: string[];
-
-  beforeEach(async () => {
-    executed = [];
-    db = new AppDatabase(":memory:");
-    faux = fauxProvider({
-      provider: "faux",
-      models: [{ id: "faux-reasoner", name: "Faux Reasoner", reasoning: true }],
-    });
-    runtime = await MemoriaAgentRuntime.create({
-      db,
-      customProviders: [faux.provider],
-      hostRunner: async (_host, cmd) => {
-        executed.push(cmd);
-        return { exitCode: 0, stdout: `OK: ${cmd}`, stderr: "" };
-      },
-    });
-    db.setSetting("default_provider", "faux");
-    db.setSetting("llm_model", "faux-reasoner");
-    app = createApp(runtime);
-  });
-
-  afterEach(async () => {
-    await runtime?.close();
-  });
-
-  it("向 /v1 传入既有 web 会话 id 触发 ask 命令时 0ms 返回 blocked_channel 且不建审批", async () => {
-    const host = runtime.hostManager.createHost({
-      name: "WEB-ONLY",
-      host: "10.0.2.1",
-      username: "ops",
-      security_profile: "guarded",
-      allowed_channels: ["web", "openai_api"],
-    });
-
-    // 先创建一个 web 通道会话并挂载主机。
-    const created = await app.request("/api/conversations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: "web-session",
-        scope: {
-          kbIds: [],
-          hostIds: [host.id],
-          hostSecurityModes: {},
-          hostSecurityProfiles: { [host.id]: "guarded" },
-          webSearch: false,
-          subagentEnabled: true,
-        },
-      }),
-    });
-    const webConv = (await created.json()) as any;
-    expect(runtime.db.getConversation(webConv.id)!.channel).toBe("web");
-
-    faux.setResponses([
-      fauxAssistantMessage(
-        [fauxToolCall("host_exec", { host_id: host.id, command: "systemctl restart nginx" }, { id: "v1_web_reuse" })],
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage([fauxText("命令被策略拒绝。")]),
-    ]);
-
-    const beforePending = runtime.hostManager.approvalManager.listPendingApprovals().length;
-    const start = Date.now();
-    const res = await app.request("/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "faux/faux-reasoner",
-        conversation_id: webConv.id,
-        messages: [{ role: "user", content: "重启 nginx" }],
-      }),
-    });
-    const elapsed = Date.now() - start;
-
-    expect(res.status).toBe(200);
-    // 绝不允许挂起 300s。
-    expect(elapsed).toBeLessThan(2000);
-    expect(runtime.hostManager.approvalManager.listPendingApprovals().length).toBe(beforePending);
-    expect(executed.length).toBe(0);
-
-    const blocked = db.listHostAuditLogs({ channel: "openai_api", verdict: "blocked_channel" });
-    expect(blocked.total).toBeGreaterThanOrEqual(1);
-    expect(blocked.items[0].command).toContain("systemctl restart nginx");
-  });
-});
-
-// ------------------------------------------------------------------
 // 修复点6：移除越界的 observe 子命令豁免
 // ------------------------------------------------------------------
 describe("修复点6：observe 豁免不得越界到可写子命令", () => {
@@ -396,42 +292,55 @@ describe("修复点7：复合命令 actionSignature 派生自统一风险分析"
 });
 
 // ------------------------------------------------------------------
-// 修复点8：历史会话 scope_json 存量画像自动降级
+// 修复点8：历史会话 scope_json 中的会话画像字段被静默忽略
 // ------------------------------------------------------------------
-describe("修复点8：会话 scope_json 中存量 ops_trusted 自动降级", () => {
-  it("getConversation / listConversations 读取时归一化历史画像", () => {
+describe("修复点8：会话 scope_json 只保留渐进式激活所需字段", () => {
+  it("getConversation / listConversations 读取时丢弃历史 hostSecurityModes / hostSecurityProfiles", () => {
     const db = new AppDatabase(":memory:");
     try {
       const created = db.registerConversation({
         durableId: 1,
         title: "legacy-scope",
         scope: {
-          kbIds: [],
+          kbIds: ["kb_1"],
           hostIds: ["h1", "h2"],
-          hostSecurityModes: {},
-          hostSecurityProfiles: { h1: "ops_trusted", h2: "unrestricted" } as any,
-          webSearch: false,
+          hostDynamicGrants: [
+            { id: "g1", hostId: "h1", signature: "systemctl restart *", createdAt: 1 },
+          ],
+          webSearch: true,
           subagentEnabled: true,
         },
       });
-      expect(created.scope.hostSecurityProfiles).toEqual({
-        h1: "guarded",
-        h2: "autonomous",
-      });
+      // 模拟旧版本写入的画像字段：读取时必须被静默忽略。
+      db.raw
+        .prepare("UPDATE app_conversations SET scope_json = ? WHERE id = ?")
+        .run(
+          JSON.stringify({
+            kbIds: ["kb_1"],
+            hostIds: ["h1", "h2"],
+            hostSecurityModes: { h1: "read_only", h2: "unrestricted" },
+            hostSecurityProfiles: { h1: "ops_trusted", h2: "unrestricted" },
+            webSearch: true,
+            subagentEnabled: true,
+          }),
+          created.id,
+        );
 
-      const reloaded = db.getConversation(created.id)!;
-      expect(reloaded.scope.hostSecurityProfiles).toEqual({
-        h1: "guarded",
-        h2: "autonomous",
-      });
-
-      const listed = db.listConversations().find((c) => c.id === created.id)!;
-      expect(listed.scope.hostSecurityProfiles).toEqual({
-        h1: "guarded",
-        h2: "autonomous",
-      });
+      for (const scope of [
+        db.getConversation(created.id)!.scope,
+        db.listConversations().find((c) => c.id === created.id)!.scope,
+      ]) {
+        expect(scope).not.toHaveProperty("hostSecurityModes");
+        expect(scope).not.toHaveProperty("hostSecurityProfiles");
+        expect(scope.kbIds).toEqual(["kb_1"]);
+        expect(scope.hostIds).toEqual(["h1", "h2"]);
+        expect(scope.webSearch).toBe(true);
+        expect(scope.subagentEnabled).toBe(true);
+        expect(scope.hostDynamicGrants).toEqual([]);
+      }
     } finally {
       db.close();
     }
   });
 });
+

@@ -142,7 +142,7 @@ describe("hosts 增量列自动迁移与存量回填", () => {
       expect(readOnly).not.toHaveProperty("sensitive_paths");
       expect(readOnly).not.toHaveProperty("custom_rules");
       // 保留字段默认值
-      expect(readOnly.allowed_channels).toEqual(["web", "qq_private"]);
+      expect(readOnly).not.toHaveProperty("allowed_channels");
       expect(readOnly.timeout_seconds).toBe(30);
 
       expect(db.getHost("h_unrestricted")!.security_profile).toBe("autonomous");
@@ -192,12 +192,12 @@ describe("hosts 增量列自动迁移与存量回填", () => {
     }
   });
 
-  it("新库 createHost 支持写入三档画像与通道字段，且不再暴露单机目录/规则", () => {
+  it("新库 createHost 支持写入三档画像与超时，且不再暴露单机目录/规则/通道字段", () => {
     const db = new AppDatabase(":memory:");
     try {
       const fresh = db.createHost({ name: "Fresh", host: "1.1.1.1", username: "root" });
       expect(fresh.security_profile).toBe("guarded");
-      expect(fresh.allowed_channels).toEqual(["web", "qq_private"]);
+      expect(fresh).not.toHaveProperty("allowed_channels");
       expect(fresh.timeout_seconds).toBe(30);
 
       const custom = db.createHost({
@@ -205,12 +205,11 @@ describe("hosts 增量列自动迁移与存量回填", () => {
         host: "2.2.2.2",
         username: "ubuntu",
         security_profile: "autonomous",
-        allowed_channels: ["web", "openai_api"],
         timeout_seconds: 120,
       });
       expect(custom.security_profile).toBe("autonomous");
       expect(custom.security_mode).toBe("unrestricted");
-      expect(custom.allowed_channels).toEqual(["web", "openai_api"]);
+      expect(custom).not.toHaveProperty("allowed_channels");
       expect(custom.timeout_seconds).toBe(120);
     } finally {
       db.close();
@@ -348,7 +347,8 @@ describe("host_audit_logs 写入、筛选、统计与容量裁剪", () => {
         ...base,
         hostId: "h2",
         hostName: "Edge",
-        channel: "openai_api",
+        // 历史版本写入的 /v1 通道审计行：读取层仍需容忍。
+        channel: "openai_api" as any,
         command: "iptables -F",
         riskTier: "mutate",
         verdict: "blocked_channel",
