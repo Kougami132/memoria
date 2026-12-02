@@ -138,6 +138,9 @@ export function isLoopbackOrUnspecifiedHost(raw: string | null | undefined): boo
   return false;
 }
 
+/** 已脱敏标签的匹配分支：用于保护替换产物不被重复扫描。 */
+const REDACTION_LABEL_PATTERN = "\\[HOST:[^\\]]*\\]|\\[REDACTED_PROXY\\]";
+
 interface HostEndpointCandidate {
   literal: string;
   replacement: string;
@@ -149,10 +152,53 @@ function escapeRegExpLiteral(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/**
+ * 展开单个连接标识的候选字面量（主机地址与代理地址共用）：
+ * 带端口形式优先，IPv6 额外补充方括号形式，最后回落到裸地址。
+ */
+function expandEndpointLiterals(
+  add: (literal: string, ipv4: boolean) => void,
+  host: string,
+  port: number | null | undefined,
+): void {
+  const ipFamily = net.isIP(host);
+  const ipv4 = ipFamily === 4;
+  const portNumber = Number(port);
+  const hasPort = Number.isInteger(portNumber) && portNumber > 0 && portNumber <= 65535;
+
+  if (hasPort) {
+    add(ipFamily === 6 ? `[${host}]:${portNumber}` : `${host}:${portNumber}`, ipv4);
+  }
+  if (ipFamily === 6) {
+    add(`[${host}]`, false);
+    add(host, false);
+  } else {
+    add(host, ipv4);
+  }
+}
+
+/** 解析 `proxy_url` 中的非回环代理节点；非法 / 不支持的 URL 返回 `undefined`。 */
+function resolveProxyEndpoint(
+  rawProxyUrl: string | null | undefined,
+): { host: string; port: number } | undefined {
+  const proxyUrl = typeof rawProxyUrl === "string" ? rawProxyUrl.trim() : "";
+  if (!proxyUrl) return undefined;
+  try {
+    const parsed = parseAndValidateProxyUrl(proxyUrl);
+    if (!parsed) return undefined;
+    const host = normalizeEndpointHost(parsed.hostname);
+    if (!host || isLoopbackOrUnspecifiedHost(host)) return undefined;
+    return { host, port: Number(parsed.port) };
+  } catch {
+    // 非法 / 不支持的代理 URL 静默忽略，绝不阻断输出出口。
+    return undefined;
+  }
+}
+
 function collectEndpointCandidates(
   targets: ReadonlyArray<HostEndpointTarget>,
 ): HostEndpointCandidate[] {
-  // 键为小写字面量：同一字面量同时命中主机与代理时保留先登记者（主机优先）。
+  // 键为小写字面量：同一字面量只保留首次登记者。
   const byLiteral = new Map<string, HostEndpointCandidate>();
   const add = (literal: string, replacement: string, ipv4: boolean) => {
     const key = literal.toLowerCase();
@@ -160,57 +206,27 @@ function collectEndpointCandidates(
     byLiteral.set(key, { literal, replacement, ipv4 });
   };
 
-  for (const target of targets ?? []) {
-    if (!target) continue;
+  const targetList = (targets ?? []).filter((target): target is HostEndpointTarget =>
+    Boolean(target),
+  );
+
+  // 第一趟：先收集全部主机地址，确保「主机优先于代理」不受 `targets` 顺序影响。
+  for (const target of targetList) {
     const host = normalizeEndpointHost(target.host);
-    if (host && !isLoopbackOrUnspecifiedHost(host)) {
-      const label = `[HOST:${target.name ?? ""}]`;
-      const ipFamily = net.isIP(host);
-      const ipv4 = ipFamily === 4;
-      const port = Number(target.port);
-      const hasPort = Number.isInteger(port) && port > 0 && port <= 65535;
+    if (!host || isLoopbackOrUnspecifiedHost(host)) continue;
+    const label = `[HOST:${target.name ?? ""}]`;
+    expandEndpointLiterals((literal, ipv4) => add(literal, label, ipv4), host, target.port);
+  }
 
-      if (hasPort) {
-        add(ipFamily === 6 ? `[${host}]:${port}` : `${host}:${port}`, label, ipv4);
-      }
-      if (ipFamily === 6) {
-        add(`[${host}]`, label, false);
-        add(host, label, false);
-      } else {
-        add(host, label, ipv4);
-      }
-    }
-
-    const rawProxyUrl = typeof target.proxyUrl === "string" ? target.proxyUrl.trim() : "";
-    if (!rawProxyUrl) continue;
-
-    let proxyHost = "";
-    let proxyPort = 0;
-    try {
-      const parsed = parseAndValidateProxyUrl(rawProxyUrl);
-      if (!parsed) continue;
-      proxyHost = normalizeEndpointHost(parsed.hostname);
-      proxyPort = Number(parsed.port);
-    } catch {
-      // 非法 / 不支持的代理 URL 静默忽略，绝不阻断输出出口。
-      continue;
-    }
-    if (!proxyHost || isLoopbackOrUnspecifiedHost(proxyHost)) continue;
-
-    const proxyLabel = "[REDACTED_PROXY]";
-    const proxyIpFamily = net.isIP(proxyHost);
-    const proxyIpv4 = proxyIpFamily === 4;
-    if (Number.isInteger(proxyPort) && proxyPort > 0 && proxyPort <= 65535) {
-      add(
-        proxyIpFamily === 6 ? `[${proxyHost}]:${proxyPort}` : `${proxyHost}:${proxyPort}`,
-        proxyLabel,
-        proxyIpv4,
-      );
-    }
-    if (proxyIpFamily === 6) {
-      add(`[${proxyHost}]`, proxyLabel, false);
-    }
-    add(proxyHost, proxyLabel, proxyIpv4);
+  // 第二趟：再收集全部代理地址，仅登记未被主机占用的字面量。
+  for (const target of targetList) {
+    const proxy = resolveProxyEndpoint(target.proxyUrl);
+    if (!proxy) continue;
+    expandEndpointLiterals(
+      (literal, ipv4) => add(literal, "[REDACTED_PROXY]", ipv4),
+      proxy.host,
+      proxy.port,
+    );
   }
 
   // 长度降序：更具体的 `host:port` / `[ipv6]:port` 必须先于裸地址尝试。
@@ -218,10 +234,11 @@ function collectEndpointCandidates(
 }
 
 /**
- * 受控主机连接标识（L2）单向脱敏：把 `hosts` 表已登记的非回环主机地址与代理地址
+ * 主机连接标识脱敏：把 `hosts` 表已登记的非回环主机地址与代理地址
  * 按单遍交替正则替换为 `[HOST:<别名>]` / `[REDACTED_PROXY]`。
  *
- * 单遍 `replace` 保证替换产物不会被二次扫描，即便主机别名本身包含原地址片段。
+ * 单遍 `replace` 保证替换产物不会被二次扫描，即便主机别名本身包含原地址片段；
+ * 交替正则最前方的「已脱敏标签」保护分支进一步保证重复调用严格幂等。
  */
 export function redactHostEndpoints(
   text: string | null | undefined,
@@ -237,7 +254,8 @@ export function redactHostEndpoints(
     const right = candidate.ipv4 ? "(?![A-Za-z0-9_-])(?!\\.\\d)" : "(?![A-Za-z0-9_-])";
     return `${left}${body}${right}`;
   });
-  const pattern = new RegExp(alternatives.join("|"), "gi");
+  // 保护分支必须置于最前：已脱敏标签整体原样保留，别名内的地址片段不再被二次扫描。
+  const pattern = new RegExp([REDACTION_LABEL_PATTERN, ...alternatives].join("|"), "gi");
   const replacements = new Map(candidates.map((c) => [c.literal.toLowerCase(), c.replacement]));
 
   return text.replace(pattern, (match) => replacements.get(match.toLowerCase()) ?? match);
@@ -759,14 +777,14 @@ export class HostManager {
         proxyUrl: row.proxy_url ? decryptSecret(String(row.proxy_url)) : "",
       }));
     } catch {
-      // 目标读取失败时退化为仅 L1 凭据脱敏，绝不阻断主机输出出口。
+      // 目标读取失败时退化为仅输出凭据脱敏，绝不阻断主机输出出口。
       return [];
     }
   }
 
   /**
-   * 主机输出统一脱敏出口：先跑既有 L1 凭据规则（URI 内嵌密码等），
-   * 再按 `hosts` 表登记记录做连接标识（L2）单向掩码。
+   * 主机输出统一脱敏出口：先跑既有输出凭据脱敏规则（URI 内嵌密码等），
+   * 再按 `hosts` 表登记记录做主机连接标识脱敏。
    */
   redactOutput(text: string | null | undefined): string {
     return redactHostEndpoints(redactHostOutput(text), this.collectEndpointTargets());

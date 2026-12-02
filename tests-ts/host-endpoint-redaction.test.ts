@@ -130,6 +130,16 @@ describe("redactHostEndpoints 连接标识脱敏纯函数", () => {
     );
   });
 
+  it("跨记录主机优先：代理使用方排在索引 0、跳板主机自身排在索引 1 时仍输出主机标签", () => {
+    const targets: HostEndpointTarget[] = [
+      { name: "业务机", host: "203.0.113.9", port: 22, proxyUrl: "http://proxy.example.net:1080" },
+      { name: "跳板机", host: "proxy.example.net", port: 1080 },
+    ];
+    expect(redactHostEndpoints("proxy.example.net:1080 and proxy.example.net", targets)).toBe(
+      "[HOST:跳板机] and [HOST:跳板机]",
+    );
+  });
+
   it("主机别名含原地址片段时单遍替换不产生嵌套污染", () => {
     const targets: HostEndpointTarget[] = [{ name: "hk-1.2.3.4", host: "1.2.3.4", port: 2222 }];
     expect(redactHostEndpoints("1.2.3.4:2222 / 1.2.3.4", targets)).toBe(
@@ -138,6 +148,14 @@ describe("redactHostEndpoints 连接标识脱敏纯函数", () => {
     // 别名中的 `$&` 等替换模板字符不得被当作模式展开
     const dollarTargets: HostEndpointTarget[] = [{ name: "edge-$&", host: "9.9.9.9", port: 22 }];
     expect(redactHostEndpoints("9.9.9.9:22", dollarTargets)).toBe("[HOST:edge-$&]");
+  });
+
+  it("已脱敏标签幂等：别名含自身地址时重复脱敏不产生嵌套污染", () => {
+    const targets: HostEndpointTarget[] = [{ name: "香港 1.2.3.4", host: "1.2.3.4", port: 22 }];
+    const once = redactHostEndpoints("ssh root@1.2.3.4:22 / 1.2.3.4", targets);
+    expect(once).toBe("ssh root@[HOST:香港 1.2.3.4] / [HOST:香港 1.2.3.4]");
+    expect(redactHostEndpoints(once, targets)).toBe(once);
+    expect(redactHostEndpoints(redactHostEndpoints(once, targets), targets)).toBe(once);
   });
 
   it("非法代理 URL 静默忽略，空输入返回空串", () => {
@@ -185,7 +203,7 @@ describe("isLoopbackOrUnspecifiedHost 豁免判定", () => {
 });
 
 describe("HostManager.redactOutput 统一脱敏出口", () => {
-  it("组合 L1 凭据脱敏与连接标识脱敏（含加密代理地址解密）", () => {
+  it("组合输出凭据脱敏与主机连接标识脱敏（含加密代理地址解密）", () => {
     const db = new AppDatabase(":memory:");
     try {
       const hm = new HostManager(db);
@@ -247,6 +265,20 @@ describe("HostManager.redactOutput 统一脱敏出口", () => {
       expect(hm.redactOutput(err.message)).toBe(
         "无法连接至代理服务器: 连接 [REDACTED_PROXY] 超时",
       );
+    } finally {
+      db.close();
+    }
+  });
+
+  it("redactOutput 幂等：别名含自身地址时重复调用保持单一主机标签", () => {
+    const db = new AppDatabase(":memory:");
+    try {
+      const hm = new HostManager(db);
+      hm.createHost({ name: "香港 1.2.3.4", host: "1.2.3.4", port: 22 });
+
+      const once = hm.redactOutput("root@1.2.3.4:22 / 1.2.3.4");
+      expect(once).toBe("root@[HOST:香港 1.2.3.4] / [HOST:香港 1.2.3.4]");
+      expect(hm.redactOutput(once)).toBe(once);
     } finally {
       db.close();
     }
@@ -327,7 +359,7 @@ describe("HostManager.redactOutput 统一脱敏出口", () => {
   });
 });
 
-describe("redactHostOutput 既有 L1 规则保持不变", () => {
+describe("redactHostOutput 既有输出凭据脱敏规则保持不变", () => {
   it("仅脱敏凭据，不脱敏主机地址与用户名", () => {
     expect(redactHostOutput("ssh root@203.0.113.9:2222")).toBe("ssh root@203.0.113.9:2222");
     expect(redactHostOutput("PASSWORD=x")).toBe("PASSWORD=[REDACTED]");
@@ -335,7 +367,7 @@ describe("redactHostOutput 既有 L1 规则保持不变", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 工单 02：基于 fauxProvider + MemoriaAgentRuntime 的端到端模型上下文验证
+// 基于 fauxProvider + MemoriaAgentRuntime 的端到端模型上下文验证
 // ---------------------------------------------------------------------------
 
 /** 逐条渲染发往上游模型的上下文消息（system 段落合并 content 与 sections）。 */
@@ -424,7 +456,7 @@ async function waitEndpointIdle(scenario: EndpointScenario, durableId: number): 
   await conv!.waitForIdle(BACKGROUND_CONTEXT);
 }
 
-describe("工单02：controlled_hosts 系统提示词剥离连接三元组", () => {
+describe("controlled_hosts 系统提示词剥离连接三元组", () => {
   let scenario: EndpointScenario;
 
   afterEach(async () => {
@@ -469,7 +501,7 @@ describe("工单02：controlled_hosts 系统提示词剥离连接三元组", () 
   });
 });
 
-describe("工单02：host_exec / host_read_log 端到端连接标识脱敏", () => {
+describe("host_exec / host_read_log 端到端连接标识脱敏", () => {
   let scenario: EndpointScenario;
 
   afterEach(async () => {
@@ -673,5 +705,66 @@ describe("工单02：host_exec / host_read_log 端到端连接标识脱敏", () 
     expect(preview).toContain("无法连接至代理服务器");
     expect(preview).toContain("[REDACTED_PROXY]");
     expect(preview).not.toContain("proxy.example.net");
+  });
+
+  it("别名含自身地址时，模型上下文与审计预览均保持单一主机标签而不二次嵌套", async () => {
+    scenario = await createEndpointScenario();
+    const host = scenario.runtime.hostManager.createHost({
+      name: "香港 1.2.3.4",
+      host: "1.2.3.4",
+      port: 22,
+      username: "deploy_user_xyz",
+      security_profile: "autonomous",
+    });
+
+    scenario.runtime.hostManager.setCustomRunner(async () => ({
+      exitCode: 0,
+      stdout: ["connect() failed to 1.2.3.4:22", "ssh -p 22 root@1.2.3.4"].join("\n"),
+      stderr: "",
+    }));
+
+    const prompts: string[] = [];
+    scenario.faux.setResponses([
+      ((context: any) => {
+        prompts.push(transcriptText(context));
+        return fauxAssistantMessage(
+          [
+            fauxToolCall(
+              "host_exec",
+              { host_id: host.id, command: "ss -tnp" },
+              { id: "redact_idempotent" },
+            ),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }) as FauxResponseStep,
+      ((context: any) => {
+        prompts.push(transcriptText(context));
+        return fauxAssistantMessage([fauxText("排障完成")]);
+      }) as FauxResponseStep,
+    ]);
+
+    const conv = await submitEndpointPrompt(
+      scenario,
+      [host.id],
+      { [host.id]: "autonomous" },
+      "看看连接状态",
+    );
+    await waitEndpointIdle(scenario, conv.durableId);
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("[HOST:香港 1.2.3.4]");
+    expect(prompts[1]).not.toContain("[HOST:香港 [HOST:");
+    expect(prompts[1]).not.toContain("1.2.3.4:22");
+    expect(prompts[1]).not.toContain("root@1.2.3.4");
+
+    const audit = scenario.runtime.db
+      .listHostAuditLogs({ hostId: host.id })
+      .items.find((a) => a.tool_name === "host_exec")!;
+    expect(audit).toBeTruthy();
+    const preview = audit.output_preview ?? "";
+    expect(preview).toContain("[HOST:香港 1.2.3.4]");
+    expect(preview).not.toContain("[HOST:香港 [HOST:");
+    expect(preview).not.toContain("1.2.3.4:22");
   });
 });

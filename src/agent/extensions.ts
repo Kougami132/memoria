@@ -43,14 +43,6 @@ function truncatePreview(text: string): string {
   return text.length > AUDIT_PREVIEW_CHARS ? `${text.slice(0, AUDIT_PREVIEW_CHARS)}…` : text;
 }
 
-/**
- * 审计预览与工具返回文本共用同一脱敏出口：先跑 `HostManager.redactOutput`
- * （L1 凭据脱敏 + L2 连接标识脱敏），再按字符上限截断，保证两者口径一致。
- */
-function previewOutput(hostManager: HostManager, text: string | null | undefined): string {
-  return truncatePreview(hostManager.redactOutput(text ?? ""));
-}
-
 export interface MemoriaExtensionsBundle {
   base: Extension;
   knowledge: Extension;
@@ -632,7 +624,8 @@ export function createMemoriaExtensions(
         approvalId,
         exitCode: res.exitCode,
         durationMs: Date.now() - started,
-        outputPreview: previewOutput(hostManager, res.output),
+        // `runOnHost` 的返回值已完成输出凭据脱敏与主机连接标识脱敏，此处只做长度截断。
+        outputPreview: truncatePreview(res.output),
       });
       await api.details(
         {
@@ -650,7 +643,7 @@ export function createMemoriaExtensions(
         isError: res.exitCode !== 0,
       };
     } catch (err: any) {
-      // 外层异常同样必须经过完整脱敏出口（L1 凭据 + L2 连接标识）后才可进入模型上下文与审计预览。
+      // 外层异常同样必须经过完整脱敏出口（输出凭据脱敏 + 主机连接标识脱敏）后才可进入模型上下文与审计预览。
       const message = hostManager.redactOutput(err?.message || String(err));
       db.logHostAudit({
         ...auditBase,
