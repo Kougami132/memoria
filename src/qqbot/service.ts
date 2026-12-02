@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
 import type { AppDatabase } from "../db/database.ts";
@@ -331,6 +332,36 @@ export class QQBotService {
       msgId,
     };
 
+    // `/new` 与审批命令一样必须带外处理：旧会话的串行队列此刻可能正被
+    // 等待审批或长时间运行的一轮占着，排队会导致“新对话”永远开不出来。
+    if (this.isNewConversationCommand(content)) {
+      if (!policy.allowsC2C(userOpenid)) {
+        this.db.logQQBotEvent({
+          category: "message",
+          level: "WARN",
+          eventType: "POLICY_BLOCKED",
+          sourceType: "c2c",
+          sourceId: userOpenid,
+          userName: userOpenid,
+          summary: `拦截未授权用户的 /new 命令: ${userOpenid}`,
+        });
+        return;
+      }
+      void this.handleNewConversationCommand(inbound).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        this.db.logQQBotEvent({
+          category: "message",
+          level: "ERROR",
+          eventType: "MSG_ERROR",
+          sourceType: "c2c",
+          sourceId: userOpenid,
+          summary: `新建会话命令处理失败: ${message.slice(0, 120)}`,
+          details: message,
+        });
+      });
+      return;
+    }
+
     // 审批命令必须带外处理：该会话的串行队列此时正被等待审批的那一轮占着，
     // 若排队会永远等不到。但白名单校验不能因此绕过。
     if (this.parseApprovalCommand(content)) {
@@ -377,9 +408,24 @@ export class QQBotService {
     }
   }
 
-  /** 会话键统一收敛为 `qq_c2c_<userOpenid>`。 */
-  private conversationKey(userOpenid: string): string {
+  /** 存量/默认会话键：`qq_c2c_<userOpenid>`（`/new` 前或未轮转过）。 */
+  private baseConversationId(userOpenid: string): string {
     return `qq_c2c_${userOpenid}`;
+  }
+
+  /** 当前活跃会话键：轮转后为 `qq_c2c_<userOpenid>::<shortId>`。 */
+  private activeConversationId(userOpenid: string): string {
+    return this.db.getQQActiveConversationId(userOpenid);
+  }
+
+  /** 会话键统一收敛为该用户当前活跃会话 ID。 */
+  private conversationKey(userOpenid: string): string {
+    return this.activeConversationId(userOpenid);
+  }
+
+  /** 精确匹配 `/new`（忽略首尾空白、`<@!bot>` 提及与大小写）。 */
+  private isNewConversationCommand(content: string): boolean {
+    return /^\/new$/i.test(stripMention(content));
   }
 
   /**
@@ -457,6 +503,54 @@ export class QQBotService {
     return { allowed: true, replies: [replyText] };
   }
 
+  /**
+   * `/new`：中止旧会话在途运行与挂起审批，保留旧会话历史，切换到一个全新的零披露会话。
+   * 该方法必须带外调用（不进入旧会话串行队列），否则会被等待审批的旧轮次永久阻塞。
+   */
+  private async handleNewConversationCommand(event: QQInboundEvent): Promise<{
+    allowed: boolean;
+    replies: string[];
+  }> {
+    const targetId = event.userOpenid;
+    const currentConvId = this.activeConversationId(targetId);
+    const existing = this.db.getConversation(currentConvId);
+
+    if (existing) {
+      // 先结单唤醒等待器，再中止在途任务；绝不删除旧会话记录，保留供 Web 历史回查。
+      const pending = this.runtime.hostManager.approvalManager.listPendingApprovals(currentConvId);
+      for (const approval of pending) {
+        await this.runtime
+          .respondHostApproval(approval.id, {
+            decision: "reject",
+            reason: "用户开启新对话，已取消原待审批操作",
+          })
+          .catch(() => {});
+      }
+      await this.runtime.abortConversation(currentConvId).catch(() => {});
+    }
+
+    const newConvId = `${this.baseConversationId(targetId)}::${randomUUID().replace(/-/g, "").slice(0, 8)}`;
+    await this.runtime.createConversation({
+      id: newConvId,
+      title: "QQ 私聊",
+      channel: "qq",
+    });
+    this.db.setQQActiveConversationId(targetId, newConvId);
+
+    const reply = "已开启新对话，上下文与已激活资源已重置。";
+    await this.dispatchReply("c2c", targetId, event.msgId, [reply]);
+    this.db.logQQBotEvent({
+      category: "message",
+      level: "INFO",
+      eventType: "NEW_CONVERSATION",
+      sourceType: "c2c",
+      sourceId: targetId,
+      userName: event.userName,
+      summary: `已开启新对话: ${newConvId}`,
+    });
+    return { allowed: true, replies: [reply] };
+  }
+
   /** 同上下文串行执行；超出 maxQueueSize 则拒绝。 */
   private enqueueByContext(key: string, limit: number, task: () => Promise<void>): boolean {
     const state = this.contextQueues.get(key) ?? { pending: 0, tail: Promise.resolve() };
@@ -496,7 +590,9 @@ export class QQBotService {
   private onHostApprovalCreated(record: HostApprovalRecord): void {
     const conversationId = String(record.conversation_id ?? "");
     if (!conversationId.startsWith("qq_c2c_")) return;
-    const openid = conversationId.slice("qq_c2c_".length);
+    // `/new` 轮转后的会话 ID 形如 `qq_c2c_<openid>::<shortId>`：
+    // 先剥离固定前缀再按 `::` 切分，避免把轮转后缀误当成 openid 的一部分。
+    const openid = conversationId.slice("qq_c2c_".length).split("::")[0];
     if (!openid) return;
     const policy = this.getPolicy();
     if (!policy.c2cEnabled) return;
@@ -572,19 +668,19 @@ export class QQBotService {
       return this.handleApprovalCommand(event);
     }
 
+    // `/new` 同样兼容直接调用入口；正常情况下由 onGatewayEvent 带外处理。
+    if (this.isNewConversationCommand(cleanedContent)) {
+      return this.handleNewConversationCommand(event);
+    }
+
     // Normal Agent turn over pi-durable
+    // 与 Web 会话一致保持零披露初始态：不预挂载任何知识库/主机，
+    // 完全复用主会话的自然语言发现、确认与激活链路。
     const convKey = this.conversationKey(targetId);
-    const allKbIds = this.db.listKBs().map((k) => k.id);
-    // 主机不再受通道暴露配置限制：所有已登记主机对 Web 与 QQ 私聊一致可用。
-    const qqHostIds = this.runtime.hostManager.listPublicHosts().map((h) => h.id);
 
     const { summary, submission } = await this.runtime.submitMessage({
       conversationId: convKey,
       content: cleanedContent,
-      scope: {
-        kbIds: allKbIds,
-        hostIds: qqHostIds,
-      },
       channel: "qq",
     });
 

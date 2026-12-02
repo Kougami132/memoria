@@ -543,6 +543,23 @@ export class AppDatabase {
     return defaults;
   }
 
+  /**
+   * 读取某 QQ 用户当前活跃会话 ID。
+   * 未设置或为空时回退到存量约定 `qq_c2c_<userOpenid>`，保证升级后历史会话无缝续接。
+   */
+  getQQActiveConversationId(userOpenid: string): string {
+    const row = this.raw
+      .prepare("SELECT value FROM app_settings WHERE key = ?")
+      .get(`active_session:${userOpenid}`) as { value: string } | undefined;
+    const value = row?.value?.trim();
+    return value || `qq_c2c_${userOpenid}`;
+  }
+
+  /** 持久化某 QQ 用户的活跃会话指针（`/new` 轮转后指向新会话，重启后仍有效）。 */
+  setQQActiveConversationId(userOpenid: string, conversationId: string): void {
+    this.setSetting(`active_session:${userOpenid}`, conversationId);
+  }
+
   // ------------------------------------------------------------------
   // Multi-Model Providers
   // ------------------------------------------------------------------
