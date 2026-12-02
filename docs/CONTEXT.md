@@ -8,12 +8,11 @@
 
 **Memoria** 是一个基于 **`@earendil-works/pi-durable` 与单文件 `node:sqlite`** 构建的全栈 TypeScript **本地优先个人知识库与受控运维 AI Agent 平台**。它结合了：
 - **单文件 SQLite 混合检索 RAG（向量 + FTS5 BM25）与本地目录 / WebDAV Vault 自动同步**：构建零外部依赖的个人长短期外脑。
-- **持久化状态机 Agent 引擎（`pi-durable` Harness）**：支持多模型渠道切换、思考深度（Thinking Level）控制、会话级作用域开关（按需挂载知识库与主机）、运行中实时插话（`steer`）、自动上下文压缩（Compaction）与按需派生隔离的子智能体任务（Subagent）。
-- **安全受控的主机运维与基础设施连接器（Host Connector & Remote Execution）**：基于 `ssh2` 连接池与 HTTP CONNECT / SOCKS5 代理隧道，在三档 `HostSecurityProfile` 安全上限、三级指令风险词法评估、输出凭据脱敏与持久化审批/审计闭环约束下，实现对受控服务器的多项目故障诊断与命令执行。
+- **持久化状态机 Agent 引擎（`pi-durable` Harness）**：支持多模型渠道切换、思考深度（Thinking Level）控制、类 Skill 的渐进式资源激活（默认零实例知情，支持 `@` 直达或自然语言发现确认后在会话内按需解锁知识库与受控主机）、运行中实时插话（`steer`）、自动上下文压缩（Compaction）与按需派生隔离的子智能体任务（Subagent）。
+- **安全受控的主机运维与基础设施连接器（Host Connector & Remote Execution）**：基于 `ssh2` 连接池与 HTTP CONNECT / SOCKS5 代理隧道，在三档 `HostSecurityProfile` 安全基线、三级指令风险词法评估、输出凭据与连接标识脱敏以及持久化审批/审计闭环约束下，实现对受控服务器的多项目故障诊断与命令执行。
 - **统一双向交互接入层**：
-  - **Web SPA**：React 19 + Tailwind 控制台，基于 `pi-durable` 原生快照+增量流（`watchEvents`）实现断线/刷新无缝重连、折叠思考、流式工具与子会话追踪。
-  - **OpenAI 兼容 API** (`/v1/chat/completions`)：供第三方客户端接入统一 Agent 能力（主机访问受单机通道暴露开关与无交互 Fail-Closed 策略保护）。
-  - **QQ 官方 Bot 私聊通道**：基于官方 WebSocket 网关的纯单人私聊（C2C）接入，具备用户白名单、限流熔断、实时主机审批推送与 Markdown 分片渲染能力。
+  - **Web SPA**：React 19 + Tailwind 控制台，基于 `pi-durable` 原生快照+增量流（`watchEvents`）实现断线/刷新无缝重连、输入框 `@` 资源选定、折叠思考、流式工具与子会话追踪。
+  - **QQ 官方 Bot 私聊通道**：基于官方 WebSocket 网关的纯单人私聊（C2C）接入，具备用户白名单、限流熔断、`/new` 会话切换、自然语言资源选定、实时主机审批推送与 Markdown 分片渲染能力。
 
 ---
 
@@ -23,23 +22,23 @@
 | :--- | :--- | :--- |
 | **持久化智能体运行时** | `Harness` (`pi-durable`) | 管理所有会话、模型生成、工具调用任务与状态文档的事务性内核，所有状态变更先落盘 SQLite 再向外广播。 |
 | **会话** | `Conversation` | 唯一的对话与任务上下文容器（彻底统一原 `bot` 与 `agentic` 会话），包含不可变消息记录（`Entry`）与关联状态文档（`Document`）。 |
-| **会话作用域** | `ConversationScope` (`memoria.scope`) | 会话级持久化配置文档，决定当前会话勾选启用的知识库集合（`kbIds`）、受控主机集合（`hostIds`）、会话权限收紧（仅可低于或等于主机安全画像上限）、会话动态授权列表与联网搜索开关（`webSearch`）。 |
+| **渐进式资源激活** | `ProgressiveResourceActivation` | 会话初始对知识库与受控主机保持零实例知情，仅在用户通过 Web `@` 选定或自然语言指名/候选确认后，才将目标资源及对应执行工具增量纳入当前会话作用域。 |
+| **会话作用域** | `ConversationScope` (`memoria.scope`) | 会话级持久化配置文档，记录当前会话已渐进激活的知识库集合（`kbIds`）、受控主机集合（`hostIds`）、会话动态授权列表与联网搜索开关（`webSearch`）。 |
 | **模型与思考配置** | `AgentConfig` (`pi.agent`) | 会话级模型选择（Provider + Model ID）、思考深度（`thinkingLevel`: `off`/`low`/`medium`/`high`）与启用扩展列表。 |
-| **领域扩展** | `Extension` | `pi-durable` 的能力模块化单元（包括 `KnowledgeExtension`、`HostExtension`、`WebExtension`、`SubagentExtension`），封装工具、动态系统提示词切片（`Section`）与拦截钩子（`Hook`）。 |
-| **子智能体委派** | `Subagent` (`delegate_subagent`) | 由当前工具调用任务拥有的隔离子会话（Task-owned Child Conversation），用于处理多步排障或重度检索，仅将最终结论回传主会话。 |
+| **领域扩展** | `Extension` | `pi-durable` 的能力模块化单元（包括发现激活扩展、`KnowledgeExtension`、`HostExtension`、`WebExtension`、`SubagentExtension`），封装工具、动态系统提示词切片（`Section`）与拦截钩子（`Hook`）。 |
+| **子智能体委派** | `Subagent` (`delegate_subagent`) | 由当前工具调用任务拥有的隔离子会话（Task-owned Child Conversation），仅继承父会话已激活的资源与执行工具，用于处理多步排障或重度检索并将结论回传主会话。 |
 | **实时操控与追问** | `Steer` / `FollowUp` | 会话运行中提交的指令：`steer` 在当前工具轮次结束后立即插入并修正运行方向；`followUp` 在本轮回答完成后自动启动下一轮。 |
 | **知识库** | `KnowledgeBase` (`kb`) | 文档逻辑集合，支持 `upload`（手动上传 `.md`/`.txt`/`.pdf`/`.docx`）或 `vault`（绑定外部目录/WebDAV 自动同步）。 |
 | **知识库保险库** | `Vault` | 外部存储源绑定实体（Local 目录或 WebDAV），支持定时 SHA-256 增量扫描与自动重索引。 |
 | **文档与分块** | `Document` / `Chunk` | 知识库中的具体文件与切分片段，在 SQLite 中同时存储 `Float32Array` 向量 BLOB 与 `FTS5` 中文分词全文索引。 |
-| **受控主机** | `Host` | 通过 SSH 接入的受控计算节点，支持安全画像上限、单机执行超时、通道暴露策略与代理隧道穿透，多项目目录切换由命令内动态完成。 |
+| **受控主机** | `Host` | 通过 SSH 接入的受控计算节点，支持安全画像基线、单机执行超时与代理隧道穿透，对 Web 与 QQ 私聊通道一致可用，多项目目录切换由命令内动态完成。 |
 | **主机代理连接** | `HostProxy` (`proxy_url`) | 为受管主机建立的出口隧道，支持 `http://`、`https://`、`socks5://`、`socks5h://`（默认远程 DNS 解析），凭据经 AES-256-GCM 加密存储并脱敏回显。 |
-| **主机安全画像** | `HostSecurityProfile` | 主机不可突破的最高安全权限上限（Ceiling）：`observe_only`（只读观测）、`guarded`（标准受控·默认）、`autonomous`（全权自治）。 |
+| **主机安全画像** | `HostSecurityProfile` | 主机的操作安全授权基线：`observe_only`（只读观测）、`guarded`（标准受控·默认）、`autonomous`（全权自治），直接决定所有会话中对各指令风险等级的默认裁决。 |
 | **安全审批流** | `ApprovalFlow` | 命中需确认指令时，按 `(conversation_id, tool_call_id)` 持久化待审批单（支持 Subagent 向根父会话冒泡与 QQ 私聊实时推送），支持仅本次允许、基于动作签名的会话动态授权以及带指导原因拒绝。 |
 | **模型渠道** | `ModelProvider` | 在系统设置中配置的 LLM 对话厂商端点（OpenAI 兼容 / Anthropic / Gemini）、协议类型、API 密钥与模型列表，所有渠道在系统中平等治理，并支持在线可视化编辑。 |
 | **向量嵌入引擎** | `EmbeddingEngine` | 专供知识库 RAG 的向量化基座配置（`embedding_base_url`, `embedding_api_key`, `embedding_model`），与对话渠道正交解耦，可独立指向本地 Ollama 或外部嵌入服务。 |
-| **外部鉴权凭据** | `ExternalApiSecurity` | 供外部第三方客户端（如 NextChat、沉浸式翻译、Raycast）通过 Bearer Token 访问本系统 API 的访问凭据（`external_api_token`）。 |
 | **笔记库调度器** | `VaultScheduler` | 位于知识库模块的后台轮询调度器，按全局同步周期自动串行扫描开启了 `auto_sync` 的 Vault 仓库并执行增量 RAG 摄取。 |
-| **QQ 私聊网关** | `QQGateway` | 基于腾讯开放平台官方 WebSocket 协议的单人私聊（C2C）异步消息网关，负责心跳、重连、用户白名单策略与实时主机审批交互。 |
+| **QQ 私聊网关** | `QQGateway` | 基于腾讯开放平台官方 WebSocket 协议的单人私聊（C2C）异步消息网关，负责心跳、重连、用户白名单策略、`/new` 会话切换与实时主机审批交互。 |
 
 ---
 
@@ -48,13 +47,13 @@
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
 │                        外部接入层 (Ingress)                             │
-│  React 19 SPA (Vite)  │  OpenAI API (/v1/chat)  │  QQ Bot Gateway (WSS)│
-└───────────────────┬───────────────────┬───────────────────┬────────────┘
-                    │                   │                   │
-┌───────────────────▼───────────────────▼───────────────────▼────────────┐
+│            React 19 SPA (Vite)          │      QQ Bot Gateway (WSS)    │
+└───────────────────────────┬─────────────┴───────────────┬──────────────┘
+                            │                             │
+┌───────────────────────────▼─────────────────────────────▼──────────────┐
 │                   TypeScript 服务端路由与流适配层                       │
-│  /api/conversations (watchEvents SSE · submit · steer · abort · scope) │
-│  /api/knowledge-bases · /api/hosts · /api/settings · /api/logs · /v1   │
+│    /api/conversations (watchEvents SSE · submit · steer · abort)       │
+│    /api/knowledge-bases · /api/hosts · /api/settings · /api/logs       │
 └───────────────────┬───────────────────────────────────────┬────────────┘
                     │                                       │
 ┌───────────────────▼───────────────────────────────────────▼────────────┐
@@ -93,6 +92,7 @@
 - **[ADR-0006](adr/0006-host-proxy-tunneling.md)**: 受控主机支持 `proxy_url`（HTTP CONNECT 与 SOCKS5 远程 DNS 解析）、凭据强加密与分层连通性诊断。
 - **[ADR-0007](adr/0007-pi-durable-typescript-rewrite.md)**: 全面重构为基于 `@earendil-works/pi-durable@1.1.0` 与单文件 `node:sqlite` 的全栈 TypeScript 架构；砍掉冗余 `Chat`/`Bots` 模块，统一为单主 Agent + 会话级作用域开关 + 按需 Subagent；向量与 BM25 检索收敛至单文件 SQLite（`Float32Array` BLOB + `FTS5`）。
 - **[ADR-0008](adr/0008-settings-orthogonality-and-provider-unification.md)**: 系统全局设置职责正交化（拆分独立向量嵌入、对话渠道与外部鉴权凭据）；多模型渠道平等化与在线编辑能力；Vault 笔记库同步管理收敛至知识库页面并补齐后台串行定时轮询器。
-- **[ADR-0009](adr/0009-host-security-profiles-and-ceiling-governance.md)**: 建立主机权限上限（Ceiling）、词法级命令拆解、动作签名动态授权、输出凭据脱敏、持久化审批与审计日志闭环；同步将 QQ 通道彻底收敛为纯单人私聊（C2C），确立主机三通道显式暴露与 `/v1` 无头立即 Fail-Closed 机制（其中 4×5 矩阵与单机路径/规则部分已被 ADR-0010 简化取代）。
-- **[ADR-0010](adr/0010-host-security-policy-simplification.md)** *(最新安全策略简化)*: 面向多项目 VPS 真实运维场景移除 `default_cwd`、`writable_paths`、单机 `sensitive_paths`、单机 `custom_rules` 与全局敏感路径清单，将安全模型收敛为阶梯式「3 档主机安全画像（`只读观测` / `标准受控` / `全权自治`）× 3 级指令风险（`只读查询` / `变更操作` / `红线禁令`）」矩阵，并扩充会话动态授权的动作签名覆盖面。
+- **[ADR-0009](adr/0009-host-security-profiles-and-ceiling-governance.md)**: 建立主机权限上限（Ceiling）、词法级命令拆解、动作签名动态授权、输出凭据脱敏、持久化审批与审计日志闭环；同步将 QQ 通道彻底收敛为纯单人私聊（C2C）（其中 4×5 矩阵与单机路径/规则已被 ADR-0010 取代，`/v1` 通道、单机通道暴露与会话权限收紧已被 ADR-0012 下线）。
+- **[ADR-0010](adr/0010-host-security-policy-simplification.md)**: 面向多项目 VPS 真实运维场景移除 `default_cwd`、`writable_paths`、单机 `sensitive_paths`、单机 `custom_rules` 与全局敏感路径清单，将安全模型收敛为阶梯式「3 档主机安全画像（`只读观测` / `标准受控` / `全权自治`）× 3 级指令风险（`只读查询` / `变更操作` / `红线禁令`）」矩阵，并扩充会话动态授权的动作签名覆盖面。
 - **[ADR-0011](adr/0011-host-endpoint-redaction.md)**: 在不区分模型渠道信任度、不影响排障便利性与其他模块的前提下，剥离 `controlled_hosts` 系统提示词中的 `username@host:port`，并对主机工具回显与连接异常中命中的 `hosts` 已登记主机地址（`[HOST:<主机别名>]`）及代理节点（`[REDACTED_PROXY]`）实施确定性单向脱敏。
+- **[ADR-0012](adr/0012-progressive-resource-activation-and-channel-pruning.md)** *(最新资源编排与通道收敛)*: 将知识库与受控主机切换为类 Skill 的会话级「渐进式资源激活」（初始零实例预注 + 主会话按需发现激活工具 + Web `@` 直达 + 未明确点名时严格确认），移除会话前置勾选栏、常驻胶囊与会话权限收紧；同步下线 `/v1` 兼容接口、`external_api_token`、外部 API 调用日志与主机 `allowed_channels` 配置，QQ 私聊不再默认自动挂载资源并补充 `/new` 会话切换口令。
