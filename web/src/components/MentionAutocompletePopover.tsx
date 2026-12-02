@@ -60,24 +60,73 @@ export function groupMentionTargets(targets: MentionTarget[]): MentionGroup[] {
   ].filter((group) => group.items.length > 0)
 }
 
+/** 提及左边界：行首/字符串开头，或空白与前置标点；严禁紧跟在 `[A-Za-z0-9._-]` 之后（排除邮箱）。 */
+const MENTION_LEFT_BOUNDARY_CHAR = /[\s([{"'，。！？；：]/
+/** 提及右边界严禁紧跟的字符：字母、数字、下划线、连字符（避免 `@prod` 命中 `@prod-staging`）。 */
+const MENTION_RIGHT_FORBIDDEN_CHAR = /[A-Za-z0-9_-]/
+
+function isMentionLeftBoundary(text: string, atIndex: number): boolean {
+  if (atIndex <= 0) return true
+  return MENTION_LEFT_BOUNDARY_CHAR.test(text[atIndex - 1])
+}
+
+function isMentionRightBoundary(text: string, endIndex: number): boolean {
+  if (endIndex >= text.length) return true
+  return !MENTION_RIGHT_FORBIDDEN_CHAR.test(text[endIndex])
+}
+
+interface MentionSpan {
+  start: number
+  end: number
+}
+
+function overlapsConsumed(consumed: MentionSpan[], start: number, end: number): boolean {
+  return consumed.some((span) => start < span.end && end > span.start)
+}
+
 /**
  * 从最终文本中提取仍保留 `@<名称>` 的目标 ID。
  *
- * 同时覆盖浮层选中插入的 `@<名称> ` 与用户手打的 `@<精确名称>`；
- * 若用户在发送前删掉了 `@<名称>`，此处自然提取不到，避免误传已删除对象的 ID。
+ * 同时覆盖浮层选中插入的 `@<名称> `、草稿候选映射集与用户手打的 `@<精确名称>`；
+ * 扫描时施加严格左右词边界并按名称长度降序消费已匹配区间：
+ * - 左边界排除 `ops@prod.com` 这类邮箱误激活；
+ * - 最长优先 + 右边界排除 `@prod-db` 前缀二次命中 `@prod` 及手打不存在的 `@prod-staging`；
+ * - 若用户在发送前删掉了 `@<名称>`，此处自然提取不到，避免误传已删除对象的 ID。
  */
 export function extractActivatedMentionIds(
   text: string,
   targets: MentionTarget[],
+  selected: MentionTarget[] = [],
 ): { kbIds: string[]; hostIds: string[] } {
   const kbIds: string[] = []
   const hostIds: string[] = []
-  // 名称更长的优先，避免较短同名前缀先命中导致歧义。
-  const sorted = [...targets].sort((a, b) => b.name.length - a.name.length)
-  for (const target of sorted) {
-    if (!target.name || !text.includes(`@${target.name}`)) continue
-    const bucket = target.kind === 'kb' ? kbIds : hostIds
-    if (!bucket.includes(target.id)) bucket.push(target.id)
+  // 合并浮层点选的草稿候选与全部资源（后者覆盖用户手打 `@<精确名称>` 的情况）。
+  const candidates = new Map<string, MentionTarget>()
+  for (const target of [...targets, ...selected]) {
+    if (!target?.name) continue
+    candidates.set(`${target.kind}:${target.id}`, target)
+  }
+
+  // 名称更长的优先，避免较短同名前缀先命中导致歧义；已匹配区间必须被消费。
+  const ordered = [...candidates.values()].sort((a, b) => b.name.length - a.name.length)
+  const consumed: MentionSpan[] = []
+  for (const target of ordered) {
+    const mention = `@${target.name}`
+    if (!text.includes(mention)) continue
+    let from = 0
+    while (from <= text.length - mention.length) {
+      const start = text.indexOf(mention, from)
+      if (start < 0) break
+      const end = start + mention.length
+      from = start + 1
+      if (!isMentionLeftBoundary(text, start)) continue
+      if (!isMentionRightBoundary(text, end)) continue
+      if (overlapsConsumed(consumed, start, end)) continue
+      consumed.push({ start, end })
+      const bucket = target.kind === 'kb' ? kbIds : hostIds
+      if (!bucket.includes(target.id)) bucket.push(target.id)
+      break
+    }
   }
   return { kbIds, hostIds }
 }
@@ -94,6 +143,10 @@ export interface UseMentionAutocompleteResult {
   syncFromCaret: (next: string, caret: number) => void
   /** 返回 true 表示该按键已被浮层消费（调用方不得再触发发送）。 */
   handleKeyDown: (event: React.KeyboardEvent<HTMLTextAreaElement>) => boolean
+  /** 当前草稿中由浮层点选记录的候选集合（用于最终发送时精确提取激活 ID）。 */
+  getSelectedTargets: () => MentionTarget[]
+  /** 清空草稿候选集合（发送完成或切换会话时调用）。 */
+  clearSelected: () => void
 }
 
 /**
@@ -108,6 +161,8 @@ export function useMentionAutocomplete(params: {
   const { textareaRef, value, onChange, targets } = params
   const [trigger, setTrigger] = useState<MentionTrigger | null>(null)
   const [activeIndex, setActiveIndex] = useState(0)
+  // 浮层点选过的草稿候选：即使后续名称被手动修改，也只按最终文本中的精确 `@<名称>` 提取。
+  const selectedRef = useRef<Map<string, MentionTarget>>(new Map())
 
   const filtered = useMemo(
     () => (trigger ? filterMentionTargets(targets, trigger.query) : []),
@@ -122,6 +177,14 @@ export function useMentionAutocomplete(params: {
 
   const close = useCallback(() => setTrigger(null), [])
 
+  const getSelectedTargets = useCallback(
+    () => Array.from(selectedRef.current.values()),
+    [],
+  )
+  const clearSelected = useCallback(() => {
+    selectedRef.current.clear()
+  }, [])
+
   const syncFromCaret = useCallback((next: string, caret: number) => {
     setTrigger(resolveMentionTrigger(next, caret))
   }, [])
@@ -133,6 +196,7 @@ export function useMentionAutocomplete(params: {
       const currentTrigger =
         trigger ?? resolveMentionTrigger(current, el?.selectionStart ?? current.length)
       if (!currentTrigger) return
+      selectedRef.current.set(`${target.kind}:${target.id}`, target)
       const mentionEnd = currentTrigger.start + 1 + currentTrigger.query.length
       const next = `${current.slice(0, currentTrigger.start)}@${target.name} ${current.slice(mentionEnd)}`
       const caret = currentTrigger.start + target.name.length + 2
@@ -169,6 +233,11 @@ export function useMentionAutocomplete(params: {
         return true
       }
       if (event.key === 'Enter' || event.key === 'Tab') {
+        // 空过滤结果不拦截按键：关闭空浮层并交还调用方，Enter 应正常触发消息发送。
+        if (filtered.length === 0) {
+          close()
+          return false
+        }
         // 浮层激活时 Enter/Tab 只做补全，绝不直接提交发送消息。
         event.preventDefault()
         const picked = filtered[activeIndex] ?? filtered[0]
@@ -190,6 +259,8 @@ export function useMentionAutocomplete(params: {
     close,
     syncFromCaret,
     handleKeyDown,
+    getSelectedTargets,
+    clearSelected,
   }
 }
 

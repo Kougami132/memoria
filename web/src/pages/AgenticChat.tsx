@@ -357,6 +357,7 @@ export function AgenticChat() {
     const handleGlobalNewChat = () => {
       setMessages([])
       setInput('')
+      mention.clearSelected()
       setActiveStream(null)
       navigate('/agentic-chat')
     }
@@ -374,7 +375,9 @@ export function AgenticChat() {
   // 切换会话时清空草稿并恢复底部跟随，避免把 A 会话没发出去的内容发进 B 会话。
   useEffect(() => {
     setInput('')
+    mention.clearSelected()
     stickToBottomRef.current = true
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId])
 
   const sanitizePolledMessages = (msgs: Message[]): Message[] =>
@@ -486,6 +489,7 @@ export function AgenticChat() {
   const handleCreateSession = () => {
     setMessages([])
     setInput('')
+    mention.clearSelected()
     setActiveStream(null)
     navigate('/agentic-chat')
   }
@@ -761,10 +765,11 @@ export function AgenticChat() {
       sources: [],
     }
 
-    const activated = extractActivatedMentionIds(text, mentionTargets)
+    const activated = extractActivatedMentionIds(text, mentionTargets, mention.getSelectedTargets())
     setMessages((prev) => [...prev, userMsg])
     setInput('')
     mention.close()
+    mention.clearSelected()
     await executeAgentStream(text, activeSessionId || undefined, userMsg.id, activated)
   }
 
@@ -775,7 +780,11 @@ export function AgenticChat() {
     setTimeout(() => setCopiedMessageId(null), 2000)
   }
 
-  const handleEditAndResend = async (messageId: string, newContent: string) => {
+  const handleEditAndResend = async (
+    messageId: string,
+    newContent: string,
+    selectedMentions: MentionTarget[] = [],
+  ) => {
     if (!activeSessionId || isResponding || !newContent.trim()) return
     setEditingMessageId(null)
     try {
@@ -793,7 +802,11 @@ export function AgenticChat() {
         sources: [],
       }
       setMessages([...keptMessages, userMsg])
-      const activated = extractActivatedMentionIds(newContent.trim(), mentionTargets)
+      const activated = extractActivatedMentionIds(
+        newContent.trim(),
+        mentionTargets,
+        selectedMentions,
+      )
       await executeAgentStream(newContent.trim(), activeSessionId, userMsg.id, activated)
     } catch (err) {
       console.error('Failed to edit and resend in agent chat:', err)
@@ -828,9 +841,10 @@ export function AgenticChat() {
     const text = input.trim()
     const sessId = currentSessionIdRef.current || activeSessionId
     if (!text || !sessId) return
-    const activated = extractActivatedMentionIds(text, mentionTargets)
+    const activated = extractActivatedMentionIds(text, mentionTargets, mention.getSelectedTargets())
     setInput('')
     mention.close()
+    mention.clearSelected()
     setMessages((prev) => [
       ...prev,
       {
@@ -1351,7 +1365,7 @@ function ChatMessageItem({
   onStartEdit: (msg: Message) => void
   onCancelEdit: () => void
   onChangeEditContent: (val: string) => void
-  onSaveEdit: (messageId: string, newContent: string) => void
+  onSaveEdit: (messageId: string, newContent: string, selectedMentions?: MentionTarget[]) => void
   onResend: (msg: Message) => void
   onRegenerate: (assistantMsgId: string) => void
   onCopy: (msgId: string, text: string) => void
@@ -1413,7 +1427,10 @@ function ChatMessageItem({
                   if (editMention.handleKeyDown(e)) return
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault()
-                    if (editInput.trim()) onSaveEdit(msg.id, editInput.trim())
+                    if (editInput.trim()) {
+                      onSaveEdit(msg.id, editInput.trim(), editMention.getSelectedTargets())
+                      editMention.clearSelected()
+                    }
                   }
                   if (e.key === 'Escape') onCancelEdit()
                 }}
@@ -1439,7 +1456,11 @@ function ChatMessageItem({
                 </Button>
                 <Button
                   size="sm"
-                  onClick={() => editInput.trim() && onSaveEdit(msg.id, editInput.trim())}
+                  onClick={() => {
+                    if (!editInput.trim()) return
+                    onSaveEdit(msg.id, editInput.trim(), editMention.getSelectedTargets())
+                    editMention.clearSelected()
+                  }}
                   disabled={!editInput.trim()}
                   className="h-7 px-3 text-xs bg-primary text-primary-foreground hover:opacity-90"
                 >

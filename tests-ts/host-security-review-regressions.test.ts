@@ -15,7 +15,6 @@ function assess(
     toolName: "host_exec",
     command,
     host: { id: "h1", securityProfile: profile },
-    sessionProfile: null,
     dynamicGrants: opts?.grants ?? [],
     globalDangerousPatterns: DEFAULT_HOST_DANGEROUS_PATTERNS,
   });

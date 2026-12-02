@@ -356,6 +356,15 @@ export class AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_host_audit_verdict ON host_audit_logs(verdict);
     `);
 
+    // QQ 私聊专属键值表：用于持久化 `active_session:<userOpenid>` 等活跃指针。
+    this.raw.exec(`
+      CREATE TABLE IF NOT EXISTS qqbot_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+
     if (this.hasTable("runtime_settings")) {
       this.raw.exec(`
         INSERT OR IGNORE INTO app_settings (key, value, updated_at)
@@ -545,19 +554,33 @@ export class AppDatabase {
 
   /**
    * 读取某 QQ 用户当前活跃会话 ID。
-   * 未设置或为空时回退到存量约定 `qq_c2c_<userOpenid>`，保证升级后历史会话无缝续接。
+   * 优先读 `qqbot_settings`；未命中时兼容回退查询一次存量 `app_settings`。
+   * 两者都未设置时回退到存量约定 `qq_c2c_<userOpenid>`，保证升级后历史会话无缝续接。
    */
   getQQActiveConversationId(userOpenid: string): string {
+    const key = `active_session:${userOpenid}`;
     const row = this.raw
-      .prepare("SELECT value FROM app_settings WHERE key = ?")
-      .get(`active_session:${userOpenid}`) as { value: string } | undefined;
-    const value = row?.value?.trim();
+      .prepare("SELECT value FROM qqbot_settings WHERE key = ?")
+      .get(key) as { value: string } | undefined;
+    let value = row?.value?.trim();
+    if (!value) {
+      const legacy = this.raw
+        .prepare("SELECT value FROM app_settings WHERE key = ?")
+        .get(key) as { value: string } | undefined;
+      value = legacy?.value?.trim();
+    }
     return value || `qq_c2c_${userOpenid}`;
   }
 
-  /** 持久化某 QQ 用户的活跃会话指针（`/new` 轮转后指向新会话，重启后仍有效）。 */
+  /** 持久化某 QQ 用户的活跃会话指针到 `qqbot_settings`（`/new` 轮转后指向新会话，重启后仍有效）。 */
   setQQActiveConversationId(userOpenid: string, conversationId: string): void {
-    this.setSetting(`active_session:${userOpenid}`, conversationId);
+    const now = nowIso();
+    this.raw
+      .prepare(
+        `INSERT INTO qqbot_settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(`active_session:${userOpenid}`, conversationId, now);
   }
 
   // ------------------------------------------------------------------

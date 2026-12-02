@@ -155,7 +155,11 @@ export class MemoriaAgentRuntime {
         models: modelsManager.models,
         registry,
         settings: {
-          extensions: [extensionsBundle.base, extensionsBundle.subagent],
+          extensions: [
+            extensionsBundle.base,
+            extensionsBundle.discovery,
+            extensionsBundle.subagent,
+          ],
           progress: { partialIntervalMs: 80, outputIntervalMs: 80 },
           toolExecution: "parallel",
           contextRetentionMs: 0,
@@ -386,19 +390,27 @@ export class MemoriaAgentRuntime {
     let scopePatch: Partial<ConversationScope> | undefined = params.scope
       ? { ...params.scope }
       : undefined;
-    if (activatedKbIds.length > 0) {
+    // 严格并集保护：只要调用方传入了 scope.kbIds / hostIds（即便是空数组），也必须与会话既有
+    // 激活集合及本轮 activate* 取并集去重，绝不允许 submitMessage 用空数组覆盖前序轮次已激活资源。
+    const requestedKbIds = params.scope?.kbIds;
+    const requestedHostIds = params.scope?.hostIds;
+    if (requestedKbIds !== undefined || activatedKbIds.length > 0) {
       scopePatch = {
         ...(scopePatch ?? {}),
         kbIds: Array.from(
-          new Set([...(scopePatch?.kbIds ?? summary.scope.kbIds), ...activatedKbIds]),
+          new Set([...(summary.scope.kbIds ?? []), ...(requestedKbIds ?? []), ...activatedKbIds]),
         ),
       };
     }
-    if (activatedHostIds.length > 0) {
+    if (requestedHostIds !== undefined || activatedHostIds.length > 0) {
       scopePatch = {
         ...(scopePatch ?? {}),
         hostIds: Array.from(
-          new Set([...(scopePatch?.hostIds ?? summary.scope.hostIds), ...activatedHostIds]),
+          new Set([
+            ...(summary.scope.hostIds ?? []),
+            ...(requestedHostIds ?? []),
+            ...activatedHostIds,
+          ]),
         ),
       };
     }
@@ -411,8 +423,15 @@ export class MemoriaAgentRuntime {
     const modelChanged =
       nextProvider !== summary.modelProvider || nextModelId !== summary.modelId;
 
+    // 存量升级会话（升级前创建，可能未挂载 discovery 扩展）：即便本轮模型未变且未传 scope，
+    // 也要在提交前补齐主会话发现工具，无需用户先 `/new` 即可使用 list_* / activate_*。
+    const currentExtensions = (await conversation.agent(context)).extensions;
+    const hasDiscovery = currentExtensions.some(
+      (extension) => extension.name === this.extensionsBundle.discovery.name,
+    );
+
     // 首轮模型请求前完成激活配置，确保 `@` 直达激活无需额外的目录查询回合。
-    if (modelChanged || params.thinkingLevel || scopePatch) {
+    if (modelChanged || params.thinkingLevel || scopePatch || !hasDiscovery) {
       await this.configureConversation(
         summary.id,
         {

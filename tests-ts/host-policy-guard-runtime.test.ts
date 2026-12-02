@@ -23,7 +23,6 @@ import {
 import type { HostSecurityProfile, SessionDynamicGrant } from "../shared/types.ts";
 
 interface AssessOptions {
-  sessionProfile?: HostSecurityProfile | null;
   grants?: SessionDynamicGrant[];
   hostId?: string;
 }
@@ -33,7 +32,6 @@ function assess(command: string, profile: HostSecurityProfile, opts?: AssessOpti
     toolName: "host_exec",
     command,
     host: { id: opts?.hostId ?? "h1", securityProfile: profile },
-    sessionProfile: opts?.sessionProfile ?? null,
     dynamicGrants: opts?.grants ?? [],
     globalDangerousPatterns: DEFAULT_HOST_DANGEROUS_PATTERNS,
   });
@@ -77,23 +75,6 @@ describe("画像 × 风险矩阵 (3×3)", () => {
       guarded: { observe: "allow", mutate: "ask", forbidden: "deny" },
       autonomous: { observe: "allow", mutate: "allow", forbidden: "deny" },
     });
-  });
-
-  it("会话画像只允许向下收紧，不得越权提权", () => {
-    expect(
-      assess("systemctl restart nginx", "guarded", { sessionProfile: "observe_only" }).effectiveProfile,
-    ).toBe("observe_only");
-    expect(
-      assess("systemctl restart nginx", "observe_only", { sessionProfile: "autonomous" }).effectiveProfile,
-    ).toBe("observe_only");
-    // guarded 主机被会话收紧为 observe_only 后，mutate 被拒。
-    expect(
-      assess("systemctl restart nginx", "guarded", { sessionProfile: "observe_only" }).verdict,
-    ).toBe("deny");
-    // autonomous 主机被会话收紧为 guarded 后，mutate 转为审批。
-    expect(
-      assess("systemctl restart nginx", "autonomous", { sessionProfile: "guarded" }).verdict,
-    ).toBe("ask");
   });
 });
 

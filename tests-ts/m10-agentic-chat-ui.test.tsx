@@ -621,4 +621,55 @@ describe("AgenticChat @ 提及浮层与增量激活", () => {
     expect(h.state.streamCalls).toHaveLength(1);
     expect(h.state.streamCalls[0][3].activateHostIds).toEqual(["h1"]);
   });
+
+  it("存在 prod 与 prod-db 两台主机时，@prod-db 按最长匹配只激活 prod-db，不误激活 prod", async () => {
+    h.state.hosts = [
+      { ...hostFixtures[0], id: "h1", name: "prod" },
+      { ...hostFixtures[0], id: "h2", name: "prod-db", description: "研发数据库", tags: ["db"] },
+    ];
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "@prod-db 看下数据库负载");
+    await flush();
+    await submitMainForm();
+
+    expect(h.state.streamCalls).toHaveLength(1);
+    const options = h.state.streamCalls[0][3];
+    expect(options.activateHostIds).toEqual(["h2"]);
+  });
+
+  it("邮箱 ops@prod.com 不会被误识别为主机 prod 的提及", async () => {
+    h.state.hosts = [{ ...hostFixtures[0], id: "h1", name: "prod" }];
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "请联系 ops@prod.com 排查");
+    await flush();
+    await submitMainForm();
+
+    expect(h.state.streamCalls).toHaveLength(1);
+    const options = h.state.streamCalls[0][3];
+    expect(options.activateHostIds ?? []).toEqual([]);
+  });
+
+  it("@不存在词 无任何候选时按 Enter 不拦截，关闭空浮层并正常发送消息", async () => {
+    renderChat("/agentic-chat/s1");
+    await waitForText("你好！我是 AI Agent 助手");
+
+    const textarea = mainTextarea();
+    await typeInto(textarea, "@不存在词");
+    await flush();
+    expect(mentionPopover()).toBeTruthy();
+    expect(mentionPopover()!.textContent).toContain("没有匹配");
+
+    await pressKey(textarea, "Enter");
+    await flush();
+
+    expect(mentionPopover()).toBeNull();
+    expect(h.state.streamCalls).toHaveLength(1);
+    expect(h.state.streamCalls[0][0]).toBe("@不存在词");
+  });
 });

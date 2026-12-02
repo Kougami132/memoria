@@ -156,29 +156,7 @@ export function normalizeOperationRiskTier(raw?: string | null): OperationRiskTi
   }
 }
 
-/** 按主机画像上限钳制会话画像，绝不允许向上提权。 */
-export function clampProfileToCeiling(
-  hostProfile: HostSecurityProfile,
-  sessionProfile?: HostSecurityProfile | null,
-): HostSecurityProfile {
-  if (!sessionProfile) return hostProfile;
-  return PROFILE_RANK[sessionProfile] <= PROFILE_RANK[hostProfile] ? sessionProfile : hostProfile;
-}
-
-/**
- * 把四档安全画像转换为历史三级兼容枚举。
- * 仅供旧调用方 / 序列化兼容使用，安全判定请使用画像本身。
- */
-export function profileToLegacyMode(profile: HostSecurityProfile): HostSecurityMode {
-  switch (profile) {
-    case "observe_only":
-      return "read_only";
-    case "autonomous":
-      return "unrestricted";
-    default:
-      return "ask_confirmation";
-  }
-}
+/** 会话安全画像降权已下线：有效画像直接取主机自身画像。 */
 
 /**
  * 把会话通道（`web` / `qq`）归一化为主机审计来源通道键。

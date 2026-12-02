@@ -623,6 +623,19 @@ describe("工单02：QQ 私聊零默认挂载、自然语言激活与会话轮�
     expect(rejected.reject_reason).toBe("先导出线程栈");
     expect(sent.some((s) => s.targetId === "user_open_id_01" && s.text.includes("已拒绝主机"))).toBe(true);
   });
+
+  it("活跃会话指针存储在 qqbot_settings，并兼容回退读取存量 app_settings", async () => {
+    db.setQQActiveConversationId("store_user", "qq_c2c_store_user::abc12345");
+    const stored = db.raw
+      .prepare("SELECT value FROM qqbot_settings WHERE key = ?")
+      .get("active_session:store_user") as { value: string } | undefined;
+    expect(stored?.value).toBe("qq_c2c_store_user::abc12345");
+    expect(db.getQQActiveConversationId("store_user")).toBe("qq_c2c_store_user::abc12345");
+
+    // 升级前存量指针只写在 app_settings：读取时回退兼容一次。
+    db.setSetting("active_session:legacy_user", "qq_c2c_legacy_user::legacy01");
+    expect(db.getQQActiveConversationId("legacy_user")).toBe("qq_c2c_legacy_user::legacy01");
+  });
 });
 
 

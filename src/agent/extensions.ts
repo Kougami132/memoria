@@ -315,6 +315,52 @@ export function createMemoriaExtensions(
     return { ownSummary, rootId, rootSummary, rootScope, channel, hostIds };
   };
 
+  type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
+
+  /**
+   * 解析激活目标的 ID：空列表或包含任何不存在的 ID 时一律严格报错，
+   * 绝不执行部分静默激活；全部有效时返回去重后的 ID 列表。
+   */
+  const validateActivationIds = (
+    requestedRaw: readonly string[] | undefined,
+    existingIds: readonly string[],
+    resourceLabel: string,
+    listToolName: string,
+  ): { ok: true; valid: string[] } | { ok: false; result: ToolResult } => {
+    const requested = uniqueIds(requestedRaw ?? []);
+    if (requested.length === 0) {
+      return {
+        ok: false,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: `未提供${resourceLabel} ID。请先调用 ${listToolName} 核对可用目录，禁止臆造 ID。`,
+            },
+          ],
+          isError: true,
+        },
+      };
+    }
+    const existing = new Set(existingIds);
+    const invalid = requested.filter((id) => !existing.has(id));
+    if (invalid.length > 0) {
+      return {
+        ok: false,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: `包含无效的${resourceLabel} ID：${invalid.join(", ")}。请先调用 ${listToolName} 核对可用目录，禁止臆造 ID。`,
+            },
+          ],
+          isError: true,
+        },
+      };
+    }
+    return { ok: true, valid: requested };
+  };
+
   /**
    * 把增量激活的 ID 写入会话作用域文档并立即重配扩展集：
    * 同一轮紧随其后的下一 `GenerationTask.prepare` 就能拿到新切片与新工具。
@@ -329,18 +375,17 @@ export function createMemoriaExtensions(
     const rootId =
       currentScope?.rootConversationId ?? ownSummary?.id ?? String(api.conversationId);
 
-    const nextScope = await api.commit(async (tx: any) => {
+    return api.commit(async (tx: any) => {
       const doc = await tx.doc(MemoriaScopeDoc, api.conversationId);
       mutate(doc);
       const next = scopeFromDocState(doc);
+      // 状态文档与会话索引在同一事务回调内更新，避免二者短暂不一致。
+      db.updateConversationMeta(rootId, { scope: next });
       await configure(tx, api.conversationId, {
         extensions: resolveExtensionsForScope(next, bundle, { isSubagent: false }),
       });
       return next;
     }, context);
-
-    db.updateConversationMeta(rootId, { scope: nextScope });
-    return nextScope;
   };
 
   const base = defineExtension({
@@ -411,27 +456,20 @@ export function createMemoriaExtensions(
           kb_ids: Type.Array(Type.String({ description: "要激活的知识库 ID 列表" })),
         }),
         execute: async (args, api, context) => {
-          const requested = uniqueIds(args.kb_ids ?? []);
           const allKbs = db.listKBs();
-          const valid = requested.filter((id) => allKbs.some((kb) => kb.id === id));
-          const invalid = requested.filter((id) => !valid.includes(id));
-          if (valid.length === 0) {
-            return {
-              content: [
-                {
-                  type: "text" as const,
-                  text: `未找到匹配的知识库：${invalid.join(", ") || "(未提供 ID)"}。请先调用 list_knowledge_bases 核对可用目录，禁止臆造 ID。`,
-                },
-              ],
-              isError: true,
-            };
-          }
+          const validation = validateActivationIds(
+            args.kb_ids,
+            allKbs.map((kb) => kb.id),
+            "知识库",
+            "list_knowledge_bases",
+          );
+          if (!validation.ok) return validation.result;
 
           await commitActivation(api, context, (doc) => {
-            doc.kbIds = uniqueIds([...(doc.kbIds ?? []), ...valid]);
+            doc.kbIds = uniqueIds([...(doc.kbIds ?? []), ...validation.valid]);
           });
 
-          const activated = allKbs.filter((kb) => valid.includes(kb.id));
+          const activated = allKbs.filter((kb) => validation.valid.includes(kb.id));
           const lines = activated.map(
             (kb) =>
               `- [${kb.id}] ${kb.name}${kb.description ? `: ${kb.description}` : ""} (type=${kb.type})`,
@@ -497,27 +535,20 @@ export function createMemoriaExtensions(
           host_ids: Type.Array(Type.String({ description: "要激活的受控主机 ID 列表" })),
         }),
         execute: async (args, api, context) => {
-          const requested = uniqueIds(args.host_ids ?? []);
           const hosts = hostManager.listPublicHosts();
-          const valid = requested.filter((id) => hosts.some((h) => h.id === id));
-          const invalid = requested.filter((id) => !valid.includes(id));
-          if (valid.length === 0) {
-            return {
-              content: [
-                {
-                  type: "text" as const,
-                  text: `未找到匹配的受控主机：${invalid.join(", ") || "(未提供 ID)"}。请先调用 list_hosts 核对可用目录，禁止臆造 ID。`,
-                },
-              ],
-              isError: true,
-            };
-          }
+          const validation = validateActivationIds(
+            args.host_ids,
+            hosts.map((h) => h.id),
+            "受控主机",
+            "list_hosts",
+          );
+          if (!validation.ok) return validation.result;
 
           await commitActivation(api, context, (doc) => {
-            doc.hostIds = uniqueIds([...(doc.hostIds ?? []), ...valid]);
+            doc.hostIds = uniqueIds([...(doc.hostIds ?? []), ...validation.valid]);
           });
 
-          const activated = hosts.filter((h) => valid.includes(h.id));
+          const activated = hosts.filter((h) => validation.valid.includes(h.id));
           const lines = activated.map(
             (h) =>
               `- [${h.id}] ${h.name} (securityProfile=${normalizeSecurityProfile(h.security_profile)})`,

@@ -1,7 +1,5 @@
 import {
-  clampProfileToCeiling,
   normalizeSecurityProfile,
-  profileToLegacyMode,
   type HostSecurityMode,
   type HostSecurityProfile,
   type OperationRiskTier,
@@ -35,6 +33,18 @@ export {
 export type { HostApprovalRecord } from "../../shared/types.ts";
 
 export const MAX_OUTPUT_CHARS = 8000;
+
+/** 把三档画像映射为历史三级物理列兼容值（仅用于旧字段回写，不参与安全裁决）。 */
+function legacyModeFromProfile(profile: HostSecurityProfile): HostSecurityMode {
+  switch (profile) {
+    case "observe_only":
+      return "read_only";
+    case "autonomous":
+      return "unrestricted";
+    default:
+      return "ask_confirmation";
+  }
+}
 
 /** 3×3 阶梯裁决矩阵：三档主机安全画像 × 三级指令风险。 */
 export const PROFILE_RISK_MATRIX: Record<
@@ -100,8 +110,6 @@ export interface AnalyzeHostOperationInput {
   command?: string;
   path?: string;
   host?: HostOperationHostContext;
-  /** 会话级收紧画像（不得高于主机上限）。 */
-  sessionProfile?: HostSecurityProfile | null;
   dynamicGrants?: SessionDynamicGrant[];
   globalDangerousPatterns?: string[];
 }
@@ -131,11 +139,8 @@ export interface HostOperationAssessment {
  */
 export function analyzeHostOperation(input: AnalyzeHostOperationInput): HostOperationAssessment {
   const host = input.host ?? {};
-  const hostProfile = normalizeSecurityProfile(
-    (host.securityProfile ?? host.security_mode ?? undefined) as string | undefined,
-    host.safe_mode === true,
-  );
-  const effectiveProfile = clampProfileToCeiling(hostProfile, input.sessionProfile ?? null);
+  // 有效安全画像直接取主机自身画像，不再接受会话级降权投影。
+  const effectiveProfile = normalizeSecurityProfile(host.securityProfile);
 
   const forbiddenRegexes = compilePatterns(
     input.globalDangerousPatterns ?? DEFAULT_HOST_DANGEROUS_PATTERNS,
@@ -204,7 +209,6 @@ export interface CommandGuardOptions {
   maxOutputChars?: number;
   hostId?: string;
   profile?: HostSecurityProfile;
-  sessionProfile?: HostSecurityProfile | null;
   dynamicGrants?: SessionDynamicGrant[];
 }
 
@@ -214,14 +218,13 @@ export class CommandGuard {
   readonly dangerousPatterns: string[];
   readonly maxOutputChars: number;
   readonly hostContext: HostOperationHostContext;
-  private readonly sessionProfile: HostSecurityProfile | null;
   private readonly dynamicGrants: SessionDynamicGrant[];
 
   constructor(options?: CommandGuardOptions) {
     if (options?.securityMode) {
       this.securityMode = options.securityMode;
     } else if (options?.profile) {
-      this.securityMode = profileToLegacyMode(options.profile);
+      this.securityMode = legacyModeFromProfile(options.profile);
     } else {
       this.securityMode = options?.safeMode ? "read_only" : "ask_confirmation";
     }
@@ -234,7 +237,6 @@ export class CommandGuard {
       security_mode: options?.securityMode,
       safe_mode: options?.safeMode,
     };
-    this.sessionProfile = options?.sessionProfile ?? null;
     this.dynamicGrants = options?.dynamicGrants ?? [];
   }
 
@@ -243,7 +245,6 @@ export class CommandGuard {
       toolName: "host_exec",
       command,
       host: this.hostContext,
-      sessionProfile: this.sessionProfile,
       dynamicGrants: this.dynamicGrants,
       globalDangerousPatterns: this.dangerousPatterns,
     });
@@ -289,28 +290,4 @@ export class CommandGuard {
     const omitted = text.length - this.maxOutputChars;
     return `${truncated}\n\n... [Output truncated: ${omitted} characters omitted] ...`;
   }
-}
-
-/**
- * 解析旧接口下的主机安全模式：先归一化为三档画像，按主机画像上限钳制会话画像，
- * 再转回历史三级兼容枚举，彻底堵死旧接口反向提权可能。
- */
-export function resolveHostSecurityMode(
-  hostInfo:
-    | {
-        security_mode?: HostSecurityMode;
-        security_profile?: HostSecurityProfile;
-        safe_mode?: boolean;
-      }
-    | undefined,
-  sessionSecurityModes: Record<string, HostSecurityMode> | undefined,
-  hostId: string,
-): HostSecurityMode {
-  const hostProfile = normalizeSecurityProfile(
-    hostInfo?.security_profile ?? hostInfo?.security_mode,
-    hostInfo?.safe_mode === true,
-  );
-  const sessionRaw = sessionSecurityModes?.[hostId];
-  const sessionProfile = sessionRaw ? normalizeSecurityProfile(sessionRaw) : null;
-  return profileToLegacyMode(clampProfileToCeiling(hostProfile, sessionProfile));
 }

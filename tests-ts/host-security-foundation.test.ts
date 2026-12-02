@@ -5,7 +5,6 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PROFILE_RANK,
-  clampProfileToCeiling,
   normalizeOperationRiskTier,
   normalizeSecurityProfile,
   type HostSecurityProfile,
@@ -71,18 +70,6 @@ describe("主机安全画像与指令风险领域类型", () => {
     expect(normalizeOperationRiskTier("unknown")).toBe("observe");
     expect(normalizeOperationRiskTier(undefined)).toBe("observe");
     expect(normalizeOperationRiskTier(null)).toBe("observe");
-  });
-
-  it("clampProfileToCeiling 只允许向下收紧、绝不允许越限提权", () => {
-    // 低上限主机 + 高会话入参 -> 钳制在主机上限
-    expect(clampProfileToCeiling("observe_only", "autonomous")).toBe("observe_only");
-    expect(clampProfileToCeiling("guarded", "autonomous")).toBe("guarded");
-    // 高上限主机 + 低会话入参 -> 会话收紧生效
-    expect(clampProfileToCeiling("autonomous", "observe_only")).toBe("observe_only");
-    expect(clampProfileToCeiling("autonomous", "guarded")).toBe("guarded");
-    // 无会话入参 -> 保持主机画像
-    expect(clampProfileToCeiling("guarded", null)).toBe("guarded");
-    expect(clampProfileToCeiling("guarded", undefined)).toBe("guarded");
   });
 });
 

@@ -3,7 +3,6 @@ import ssh2, { type ConnectConfig } from "ssh2";
 const { Client } = ssh2;
 import {
   normalizeSecurityProfile,
-  profileToLegacyMode,
   type HostSecurityMode,
   type HostSecurityProfile,
   type SessionDynamicGrant,
@@ -14,7 +13,6 @@ import {
   CommandGuard,
   HostApprovalManager,
   ensureNonInteractiveSudo,
-  resolveHostSecurityMode,
 } from "./guard.ts";
 import {
   createProxyTunnelSocket,
@@ -39,6 +37,18 @@ export const MAX_STREAM_BYTES = 256 * 1024;
 const MIN_HOST_TIMEOUT_MS = 5_000;
 const MAX_HOST_TIMEOUT_MS = 600_000;
 const DEFAULT_HOST_TIMEOUT_MS = 30_000;
+
+/** 把三档画像映射为历史 `hosts.security_mode` 物理列兼容值（仅局部写盘映射，不参与安全裁决）。 */
+function legacySecurityMode(profile: HostSecurityProfile): HostSecurityMode {
+  switch (profile) {
+    case "observe_only":
+      return "read_only";
+    case "autonomous":
+      return "unrestricted";
+    default:
+      return "ask_confirmation";
+  }
+}
 
 export type HostTransportRunner = (
   hostRecord: {
@@ -487,7 +497,7 @@ export class HostManager {
       description: String(row.description || ""),
       tags,
       safe_mode: Boolean(row.safe_mode),
-      security_mode: (row.security_mode || profileToLegacyMode(securityProfile)) as HostSecurityMode,
+      security_mode: (row.security_mode || legacySecurityMode(securityProfile)) as HostSecurityMode,
       security_profile: securityProfile,
       timeout_seconds: Number.isFinite(Number(row.timeout_seconds)) ? Number(row.timeout_seconds) : 30,
       status: (row.status || "inactive") as "active" | "inactive" | "error",
@@ -557,7 +567,7 @@ export class HostManager {
           : input.safe_mode
             ? "observe_only"
             : "autonomous");
-    const secMode: HostSecurityMode = input.security_mode ?? profileToLegacyMode(profile);
+    const secMode: HostSecurityMode = input.security_mode ?? legacySecurityMode(profile);
 
     const created = this.db.createHost({
       name: input.name,
@@ -628,7 +638,7 @@ export class HostManager {
         ? patch.safe_mode
           ? "read_only"
           : "ask_confirmation"
-        : profileToLegacyMode(nextProfile));
+        : legacySecurityMode(nextProfile));
 
     const now = new Date().toISOString();
     this.db.raw
@@ -737,22 +747,16 @@ export class HostManager {
 
   createGuardForHost(
     hostId: string,
-    sessionSecurityModes?: Record<string, HostSecurityMode>,
-    extra?: { sessionProfile?: HostSecurityProfile | null; dynamicGrants?: SessionDynamicGrant[] },
+    _sessionSecurityModes?: Record<string, HostSecurityMode>,
+    extra?: { dynamicGrants?: SessionDynamicGrant[] },
   ): CommandGuard {
     const host = this.getDecryptedHost(hostId);
-    const legacyMode = resolveHostSecurityMode(host, sessionSecurityModes, hostId);
-    const sessionProfile =
-      extra?.sessionProfile ??
-      (sessionSecurityModes && sessionSecurityModes[hostId]
-        ? normalizeSecurityProfile(sessionSecurityModes[hostId])
-        : null);
+    const profile: HostSecurityProfile = host?.security_profile ?? "guarded";
     return new CommandGuard({
-      securityMode: legacyMode,
-      profile: host?.security_profile ?? normalizeSecurityProfile(legacyMode),
+      securityMode: legacySecurityMode(profile),
+      profile,
       dangerousPatterns: this.getDangerousPatterns(),
       hostId,
-      sessionProfile,
       dynamicGrants: extra?.dynamicGrants ?? [],
     });
   }

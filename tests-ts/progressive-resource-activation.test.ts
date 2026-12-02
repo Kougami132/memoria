@@ -707,3 +707,235 @@ describe("工单01：通道下线与主机通道收敛", () => {
     expect(audits.items.some((a) => a.verdict === "blocked_channel")).toBe(false);
   });
 });
+
+describe("工单02：存量会话 discovery 补齐与 submitMessage 严格并集保护", () => {
+  let scenario: Scenario;
+
+  beforeEach(async () => {
+    scenario = await createScenario();
+  });
+
+  afterEach(async () => {
+    await scenario?.runtime.close();
+  });
+
+  it("升级前创建的存量主会话即便本轮未换模型且未传 scope，也会自动补齐 discovery 扩展", async () => {
+    const created = await scenario.runtime.createConversation({ title: "存量会话" });
+    const handle = await scenario.runtime.harness.conversation(
+      created.summary.durableId as any,
+      BACKGROUND_CONTEXT,
+    );
+    // 模拟升级前：只挂了 base + subagent，缺少主会话 discovery 扩展。
+    await handle!.configure(
+      {
+        extensions: [
+          scenario.runtime.extensionsBundle.base,
+          scenario.runtime.extensionsBundle.subagent,
+        ],
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    scenario.faux.setResponses([
+      captureStep(scenario.steps, () => fauxAssistantMessage([fauxText("你好。")])),
+    ]);
+    await scenario.runtime.submitMessage({
+      conversationId: created.summary.id,
+      content: "你好",
+      modelProvider: "faux",
+      modelId: "faux-reasoner",
+    });
+    await waitIdle(scenario, Number(created.summary.durableId));
+
+    expect(scenario.steps).toHaveLength(1);
+    expect(scenario.steps[0].tools).toContain("list_hosts");
+    expect(scenario.steps[0].tools).toContain("activate_host");
+    expect(scenario.steps[0].prompt).toContain("<resource_discovery>");
+  });
+
+  it("submitMessage 收到显式空数组 scope 时仍与会话已激活资源取并集，绝不覆盖", async () => {
+    const host = scenario.runtime.hostManager.createHost({
+      name: "hk-edge-01",
+      host: "203.0.113.77",
+      username: "deploy_user_xyz",
+      security_profile: "autonomous",
+    });
+
+    scenario.faux.setResponses([
+      captureStep(scenario.steps, () => fauxAssistantMessage([fauxText("已激活。")])),
+    ]);
+    const conv = await submit(scenario, { content: "开始", activateHostIds: [host.id] });
+    await waitIdle(scenario, conv.durableId);
+    expect(scenario.runtime.db.getConversation(conv.id)!.scope.hostIds).toEqual([host.id]);
+
+    // 第 2 轮刻意传入空数组 scope（模拟前端未感知已激活资源）：必须取并集而非清空。
+    scenario.steps.length = 0;
+    scenario.faux.setResponses([
+      captureStep(scenario.steps, () => fauxAssistantMessage([fauxText("继续。")])),
+    ]);
+    await submit(
+      scenario,
+      { content: "继续", scope: { kbIds: [], hostIds: [], webSearch: true } },
+      conv.id,
+    );
+    await waitIdle(scenario, conv.durableId);
+
+    const scope = scenario.runtime.db.getConversation(conv.id)!.scope;
+    expect(scope.hostIds).toEqual([host.id]);
+    expect(scope.webSearch).toBe(true);
+    expect(scenario.steps[0].tools).toContain("host_exec");
+    expect(scenario.steps[0].prompt).toContain("<controlled_hosts>");
+  });
+});
+
+describe("工单01：activate_* 空或混合无效 ID 严格报错", () => {
+  let scenario: Scenario;
+
+  beforeEach(async () => {
+    scenario = await createScenario();
+  });
+
+  afterEach(async () => {
+    await scenario?.runtime.close();
+  });
+
+  it("activate_host 混合有效与无效 ID 时整体报错且不执行部分激活", async () => {
+    const host = scenario.runtime.hostManager.createHost({
+      name: "hk-edge-01",
+      host: "203.0.113.77",
+      username: "deploy_user_xyz",
+      security_profile: "autonomous",
+    });
+
+    scenario.faux.setResponses([
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage([fauxToolCall("list_hosts", {}, { id: "list_mix" })], {
+          stopReason: "toolUse",
+        }),
+      ),
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage(
+          [fauxToolCall("activate_host", { host_ids: [host.id, "bad_host"] }, { id: "act_mix" })],
+          { stopReason: "toolUse" },
+        ),
+      ),
+      captureStep(scenario.steps, () => fauxAssistantMessage([fauxText("未激活任何主机。")])),
+    ]);
+
+    const conv = await submit(scenario, { content: "激活主机" });
+    await waitIdle(scenario, conv.durableId);
+
+    expect(scenario.runtime.db.getConversation(conv.id)!.scope.hostIds).toEqual([]);
+    const output = toolOutputs(await scenario.runtime.getConversationMessages(conv.id)).join("\n");
+    expect(output).toContain("包含无效的受控主机 ID");
+    expect(output).toContain("bad_host");
+    // 未发生部分激活，后续步骤不得解锁执行工具。
+    expect(scenario.steps[2].tools).not.toContain("host_exec");
+    expect(scenario.steps[2].prompt).not.toContain("<controlled_hosts>");
+  });
+
+  it("activate_knowledge_base 空 ID 列表直接报错且不激活", async () => {
+    scenario.db.createKB({ name: "运维手册", description: "Nginx 排障指南" });
+
+    scenario.faux.setResponses([
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage([fauxToolCall("list_knowledge_bases", {}, { id: "list_empty_args" })], {
+          stopReason: "toolUse",
+        }),
+      ),
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage(
+          [fauxToolCall("activate_knowledge_base", { kb_ids: [] }, { id: "act_empty_args" })],
+          { stopReason: "toolUse" },
+        ),
+      ),
+      captureStep(scenario.steps, () => fauxAssistantMessage([fauxText("未激活知识库。")])),
+    ]);
+
+    const conv = await submit(scenario, { content: "激活知识库" });
+    await waitIdle(scenario, conv.durableId);
+
+    expect(scenario.runtime.db.getConversation(conv.id)!.scope.kbIds).toEqual([]);
+    const output = toolOutputs(await scenario.runtime.getConversationMessages(conv.id)).join("\n");
+    expect(output).toContain("未提供知识库 ID");
+    expect(scenario.steps[2].tools).not.toContain("kb_search");
+  });
+});
+
+describe("工单01：单实例未点名确认后同轮激活（完整两轮）", () => {
+  let scenario: Scenario;
+
+  beforeEach(async () => {
+    scenario = await createScenario();
+  });
+
+  afterEach(async () => {
+    await scenario?.runtime.close();
+  });
+
+  it("仅 1 台主机 + 1 个知识库时，第 1 轮列候选确认，第 2 轮自然语言确认后同轮 activate_host -> host_exec", async () => {
+    const host = scenario.runtime.hostManager.createHost({
+      name: "hk-edge-01",
+      host: "203.0.113.77",
+      username: "deploy_user_xyz",
+      description: "香港边缘节点",
+      security_profile: "autonomous",
+    });
+    scenario.db.createKB({ name: "运维手册", description: "Nginx 排障指南" });
+
+    // 第 1 轮：用户未点名，模型只能列出候选并请求确认，严禁激活。
+    scenario.faux.setResponses([
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage([fauxToolCall("list_hosts", {}, { id: "r1_list_hosts" })], {
+          stopReason: "toolUse",
+        }),
+      ),
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage([fauxToolCall("list_knowledge_bases", {}, { id: "r1_list_kb" })], {
+          stopReason: "toolUse",
+        }),
+      ),
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage([fauxText("当前只有主机 hk-edge-01 和知识库 运维手册，请确认要操作哪一个？")]),
+      ),
+    ]);
+
+    const conv = await submit(scenario, { content: "帮我部署一下" });
+    await waitIdle(scenario, conv.durableId);
+
+    expect(scenario.steps).toHaveLength(3);
+    expect(scenario.steps[2].prompt).toContain("hk-edge-01");
+    expect(scenario.steps[2].prompt).toContain("运维手册");
+    expect(scenario.steps[2].prompt).toContain("禁止自动激活");
+    expect(scenario.steps[2].tools).not.toContain("host_exec");
+    expect(scenario.steps[2].tools).not.toContain("kb_search");
+    const scopeRound1 = scenario.runtime.db.getConversation(conv.id)!.scope;
+    expect(scopeRound1.hostIds).toEqual([]);
+    expect(scopeRound1.kbIds).toEqual([]);
+
+    // 第 2 轮：用户自然语言确认唯一主机 -> 同轮 activate_host -> host_exec。
+    scenario.steps.length = 0;
+    scenario.faux.setResponses([
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage(
+          [fauxToolCall("activate_host", { host_ids: [host.id] }, { id: "r2_activate" })],
+          { stopReason: "toolUse" },
+        ),
+      ),
+      captureStep(scenario.steps, () =>
+        fauxAssistantMessage(
+          [fauxToolCall("host_exec", { host_id: host.id, command: "uptime" }, { id: "r2_exec" })],
+          { stopReason: "toolUse" },
+        ),
+      ),
+      captureStep(scenario.steps, () => fauxAssistantMessage([fauxText("hk-edge-01 负载正常。")])),
+    ]);
+    await submit(scenario, { content: "就确认 hk-edge-01 这台主机，帮我看下负载" }, conv.id);
+    await waitIdle(scenario, conv.durableId);
+
+    expect(scenario.steps[1].tools).toContain("host_exec");
+    expect(scenario.steps[1].prompt).toContain("<controlled_hosts>");
+    expect(scenario.executed.some((cmd) => cmd.includes("uptime"))).toBe(true);
+    expect(scenario.runtime.db.getConversation(conv.id)!.scope.hostIds).toEqual([host.id]);
+  });
+});
