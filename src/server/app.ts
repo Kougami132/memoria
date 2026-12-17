@@ -10,6 +10,10 @@ import type {
   HostChannelKey,
   HostSecurityMode,
   HostSecurityProfile,
+  McpCredentialCreateInput,
+  McpCredentialCreateResponse,
+  McpCredentialScopeMode,
+  McpCredentialUpdateInput,
   ModelProviderConfig,
   OperationRiskTier,
   ThinkingLevel,
@@ -18,6 +22,11 @@ import { normalizeOperationRiskTier } from "../../shared/types.ts";
 import { maskSecret } from "../db/database.ts";
 import { createLogger, resolveLogPath } from "../logging.ts";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
+import {
+  generateMcpToken,
+  handleMcpRequest,
+  pruneCredentialHostIds,
+} from "../mcp/host-channel.ts";
 import { browseLocalPath, normalizeWebdavPath, WebDAVVaultConnector } from "../vault/syncer.ts";
 
 const LOG_TAIL_BUFFER_BYTES = 512 * 1024;
@@ -1062,6 +1071,94 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     if (!ok) return c.json({ detail: "Host not found" }, 404);
     return c.body(null, 204);
   });
+
+  // ------------------------------------------------------------------
+  // MCP External Access Credentials & Stateless Host Gateway
+  // ------------------------------------------------------------------
+  app.get("/api/mcp/credentials", (c) => {
+    const items = db.listMcpCredentials().map((cred) => ({
+      ...cred,
+      host_ids: cred.scope_mode === "all" ? [] : pruneCredentialHostIds(db, cred.host_ids),
+    }));
+    return c.json(items);
+  });
+
+  app.post("/api/mcp/credentials", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as Partial<McpCredentialCreateInput> | null;
+    if (!body || typeof body !== "object") {
+      return c.json({ detail: "请求体必须是 JSON 对象" }, 400);
+    }
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) return c.json({ detail: "凭证名称不能为空" }, 400);
+    const scopeMode: McpCredentialScopeMode = body.scope_mode ?? "subset";
+    if (scopeMode !== "subset" && scopeMode !== "all") {
+      return c.json({ detail: "scope_mode 仅支持 subset 或 all" }, 400);
+    }
+    const requested = Array.isArray(body.host_ids)
+      ? Array.from(new Set(body.host_ids.map(String)))
+      : [];
+    const hostIds = pruneCredentialHostIds(db, requested);
+    if (scopeMode === "subset" && hostIds.length === 0) {
+      return c.json({ detail: "指定受控主机子集（subset）模式至少需要绑定 1 台真实存在的受控主机" }, 400);
+    }
+    const { token, tokenHash, tokenMask } = generateMcpToken();
+    const created = db.createMcpCredential({
+      name,
+      tokenHash,
+      tokenMask,
+      scopeMode,
+      hostIds: scopeMode === "all" ? [] : hostIds,
+    });
+    const payload: McpCredentialCreateResponse = { ...created, token };
+    return c.json(payload, 201);
+  });
+
+  const updateMcpCredentialHandler = async (c: any) => {
+    const id = c.req.param("id");
+    const existing = db.getMcpCredential(id);
+    if (!existing) return c.json({ detail: "Credential not found" }, 404);
+    const body = (await c.req.json().catch(() => null)) as Partial<McpCredentialUpdateInput> | null;
+    if (!body || typeof body !== "object") {
+      return c.json({ detail: "请求体必须是 JSON 对象" }, 400);
+    }
+    let name = existing.name;
+    if (body.name !== undefined) {
+      const trimmed = typeof body.name === "string" ? body.name.trim() : "";
+      if (!trimmed) return c.json({ detail: "凭证名称不能为空" }, 400);
+      name = trimmed;
+    }
+    const scopeMode: McpCredentialScopeMode = body.scope_mode ?? existing.scope_mode;
+    if (scopeMode !== "subset" && scopeMode !== "all") {
+      return c.json({ detail: "scope_mode 仅支持 subset 或 all" }, 400);
+    }
+    let hostIds = pruneCredentialHostIds(db, existing.host_ids);
+    if (body.host_ids !== undefined) {
+      if (!Array.isArray(body.host_ids)) {
+        return c.json({ detail: "host_ids 必须是受控主机 ID 数组" }, 400);
+      }
+      hostIds = pruneCredentialHostIds(db, Array.from(new Set(body.host_ids.map(String))));
+    }
+    if (scopeMode === "subset" && hostIds.length === 0) {
+      return c.json({ detail: "指定受控主机子集（subset）模式至少需要绑定 1 台真实存在的受控主机" }, 400);
+    }
+    const updated = db.updateMcpCredential(id, {
+      name,
+      scopeMode,
+      hostIds: scopeMode === "all" ? [] : hostIds,
+    });
+    return c.json(updated);
+  };
+  app.patch("/api/mcp/credentials/:id", updateMcpCredentialHandler);
+  app.put("/api/mcp/credentials/:id", updateMcpCredentialHandler);
+
+  app.delete("/api/mcp/credentials/:id", (c) => {
+    const ok = db.deleteMcpCredential(c.req.param("id"));
+    if (!ok) return c.json({ detail: "Credential not found" }, 404);
+    return c.body(null, 204);
+  });
+
+  // 无状态 Streamable HTTP MCP 主机网关：唯一入口固定 Bearer 鉴权。
+  app.all("/mcp", (c) => handleMcpRequest(c.req.raw, { db, hostManager }));
 
   app.post("/api/hosts/:id/test", async (c) => {
     const id = c.req.param("id");

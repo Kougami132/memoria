@@ -49,7 +49,42 @@ export type OperationRiskTier = "observe" | "mutate" | "forbidden";
 export type PolicyVerdict = "allow" | "ask" | "deny";
 
 /** 主机操作来源通道标识（历史 `openai_api` 审计行仅在读取层兜底展示）。 */
-export type HostChannelKey = "web" | "qq_private";
+export type HostChannelKey = "web" | "qq_private" | "mcp";
+
+/** 外部接入凭证的主机可见范围模式：`subset` 仅限显式勾选子集，`all` 动态跟随全部受控主机。 */
+export type McpCredentialScopeMode = "subset" | "all";
+
+/** 外部接入凭证公开视图：绝不包含明文令牌或令牌哈希。 */
+export interface McpCredentialPublicView {
+  id: string;
+  name: string;
+  /** 掩码展示前缀（如 `mem_mcp_xxxx****yyyy`）。 */
+  token_mask: string;
+  scope_mode: McpCredentialScopeMode;
+  /** 有效授权受控主机 ID 列表（`all` 模式为空数组，表示动态跟随全部受控主机）。 */
+  host_ids: string[];
+  created_at: string;
+  last_used_at: string | null;
+}
+
+/** 创建外部接入凭证入参。 */
+export interface McpCredentialCreateInput {
+  name: string;
+  scope_mode?: McpCredentialScopeMode;
+  host_ids?: string[];
+}
+
+/** 创建外部接入凭证响应：仅本次响应携带一次性明文令牌。 */
+export interface McpCredentialCreateResponse extends McpCredentialPublicView {
+  token: string;
+}
+
+/** 更新外部接入凭证入参（不轮换令牌）。 */
+export interface McpCredentialUpdateInput {
+  name?: string;
+  scope_mode?: McpCredentialScopeMode;
+  host_ids?: string[];
+}
 
 /** 会话动态授权：基于动作签名的会话内同类操作免重复审批许可。 */
 export type SessionDynamicGrant = {

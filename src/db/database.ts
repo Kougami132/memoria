@@ -17,6 +17,8 @@ import {
   type HostChannelKey,
   type HostSecurityMode,
   type HostSecurityProfile,
+  type McpCredentialPublicView,
+  type McpCredentialScopeMode,
   type ModelProviderConfig,
   type OperationRiskTier,
   type SessionDynamicGrant,
@@ -354,6 +356,18 @@ export class AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_host_audit_timestamp ON host_audit_logs(timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_host_audit_host ON host_audit_logs(host_id);
       CREATE INDEX IF NOT EXISTS idx_host_audit_verdict ON host_audit_logs(verdict);
+
+      CREATE TABLE IF NOT EXISTS mcp_credentials (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_mask TEXT NOT NULL,
+        scope_mode TEXT NOT NULL DEFAULT 'subset',
+        host_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        last_used_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_credentials_created ON mcp_credentials(created_at DESC);
     `);
 
     // QQ 私聊专属键值表：用于持久化 `active_session:<userOpenid>` 等活跃指针。
@@ -1153,6 +1167,95 @@ export class AppDatabase {
   }
 
   // ------------------------------------------------------------------
+  // MCP External Access Credentials (外部接入凭证：仅存单向 SHA-256 哈希与掩码)
+  // ------------------------------------------------------------------
+  private formatCredentialRow(r: any): McpCredentialPublicView {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      token_mask: String(r.token_mask ?? ""),
+      scope_mode: (r.scope_mode === "all" ? "all" : "subset") as McpCredentialScopeMode,
+      host_ids: this.parseJsonArray<string>(r.host_ids_json, []).map(String),
+      created_at: String(r.created_at),
+      last_used_at: r.last_used_at ? String(r.last_used_at) : null,
+    };
+  }
+
+  listMcpCredentials(): McpCredentialPublicView[] {
+    const rows = this.raw
+      .prepare("SELECT * FROM mcp_credentials ORDER BY created_at DESC, rowid DESC")
+      .all() as any[];
+    return rows.map((r) => this.formatCredentialRow(r));
+  }
+
+  getMcpCredential(id: string): McpCredentialPublicView | undefined {
+    const row = this.raw.prepare("SELECT * FROM mcp_credentials WHERE id = ?").get(id);
+    return row ? this.formatCredentialRow(row) : undefined;
+  }
+
+  findMcpCredentialByTokenHash(tokenHash: string): McpCredentialPublicView | undefined {
+    const row = this.raw
+      .prepare("SELECT * FROM mcp_credentials WHERE token_hash = ?")
+      .get(tokenHash);
+    return row ? this.formatCredentialRow(row) : undefined;
+  }
+
+  createMcpCredential(input: {
+    name: string;
+    tokenHash: string;
+    tokenMask: string;
+    scopeMode: McpCredentialScopeMode;
+    hostIds: string[];
+  }): McpCredentialPublicView {
+    const id = `mcpcred_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const now = nowIso();
+    this.raw
+      .prepare(
+        `INSERT INTO mcp_credentials (
+           id, name, token_hash, token_mask, scope_mode, host_ids_json, created_at, last_used_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.tokenHash,
+        input.tokenMask,
+        input.scopeMode,
+        JSON.stringify(input.hostIds),
+        now,
+      );
+    return this.getMcpCredential(id)!;
+  }
+
+  updateMcpCredential(
+    id: string,
+    patch: { name?: string; scopeMode?: McpCredentialScopeMode; hostIds?: string[] },
+  ): McpCredentialPublicView | undefined {
+    const existing = this.getMcpCredential(id);
+    if (!existing) return undefined;
+    this.raw
+      .prepare(
+        "UPDATE mcp_credentials SET name = ?, scope_mode = ?, host_ids_json = ? WHERE id = ?",
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.scopeMode ?? existing.scope_mode,
+        JSON.stringify(patch.hostIds ?? existing.host_ids),
+        id,
+      );
+    return this.getMcpCredential(id);
+  }
+
+  deleteMcpCredential(id: string): boolean {
+    const res = this.raw.prepare("DELETE FROM mcp_credentials WHERE id = ?").run(id);
+    return Number(res.changes) > 0;
+  }
+
+  touchMcpCredentialLastUsed(id: string, timestamp = nowIso()): void {
+    this.raw.prepare("UPDATE mcp_credentials SET last_used_at = ? WHERE id = ?").run(timestamp, id);
+  }
+
+  // ------------------------------------------------------------------
   // Invocation & QQBot Audit Logs
   // ------------------------------------------------------------------
   logInvocation(entry: {
@@ -1572,9 +1675,11 @@ export class AppDatabase {
       args.push(params.verdict);
     }
     if (params?.search) {
-      clauses.push("(command LIKE ? OR host_name LIKE ? OR output_preview LIKE ?)");
+      clauses.push(
+        "(command LIKE ? OR host_name LIKE ? OR output_preview LIKE ? OR session_id LIKE ?)",
+      );
       const like = `%${params.search}%`;
-      args.push(like, like, like);
+      args.push(like, like, like, like);
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
