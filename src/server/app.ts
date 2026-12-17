@@ -19,7 +19,7 @@ import type {
   ThinkingLevel,
 } from "../../shared/types.ts";
 import { normalizeOperationRiskTier } from "../../shared/types.ts";
-import { maskSecret } from "../db/database.ts";
+import { maskSecret, type AppDatabase } from "../db/database.ts";
 import { createLogger, resolveLogPath } from "../logging.ts";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
 import {
@@ -79,6 +79,48 @@ export function parseSystemLogLines(rawText: string) {
   }
   if (current) items.push(current);
   return items;
+}
+
+type McpCredentialInputParseResult =
+  | { ok: true; name: string; scopeMode: McpCredentialScopeMode; hostIds: string[] }
+  | { ok: false; detail: string };
+
+/** 外部接入凭证入参校验：创建与更新共用同一套分支与错误文案。 */
+function parseMcpCredentialInput(
+  db: AppDatabase,
+  body: unknown,
+  defaults: { name: string | null; scopeMode: McpCredentialScopeMode; hostIds: string[] },
+): McpCredentialInputParseResult {
+  if (!body || typeof body !== "object") {
+    return { ok: false, detail: "请求体必须是 JSON 对象" };
+  }
+  const input = body as Partial<McpCredentialCreateInput> & Partial<McpCredentialUpdateInput>;
+
+  let name = defaults.name;
+  if (name === null || input.name !== undefined) {
+    const trimmed = typeof input.name === "string" ? input.name.trim() : "";
+    if (!trimmed) return { ok: false, detail: "凭证名称不能为空" };
+    name = trimmed;
+  }
+
+  const scopeMode: McpCredentialScopeMode = input.scope_mode ?? defaults.scopeMode;
+  if (scopeMode !== "subset" && scopeMode !== "all") {
+    return { ok: false, detail: "scope_mode 仅支持 subset 或 all" };
+  }
+
+  let hostIds = defaults.hostIds;
+  if (input.host_ids !== undefined) {
+    if (!Array.isArray(input.host_ids)) {
+      return { ok: false, detail: "host_ids 必须是受控主机 ID 数组" };
+    }
+    hostIds = pruneCredentialHostIds(db, Array.from(new Set(input.host_ids.map(String))));
+  }
+
+  if (scopeMode === "subset" && hostIds.length === 0) {
+    return { ok: false, detail: "指定受控主机子集（subset）模式至少需要绑定 1 台真实存在的受控主机" };
+  }
+
+  return { ok: true, name: name ?? "", scopeMode, hostIds: scopeMode === "all" ? [] : hostIds };
 }
 
 export function createApp(runtime: MemoriaAgentRuntime): Hono {
@@ -1084,30 +1126,20 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
   });
 
   app.post("/api/mcp/credentials", async (c) => {
-    const body = (await c.req.json().catch(() => null)) as Partial<McpCredentialCreateInput> | null;
-    if (!body || typeof body !== "object") {
-      return c.json({ detail: "请求体必须是 JSON 对象" }, 400);
-    }
-    const name = typeof body.name === "string" ? body.name.trim() : "";
-    if (!name) return c.json({ detail: "凭证名称不能为空" }, 400);
-    const scopeMode: McpCredentialScopeMode = body.scope_mode ?? "subset";
-    if (scopeMode !== "subset" && scopeMode !== "all") {
-      return c.json({ detail: "scope_mode 仅支持 subset 或 all" }, 400);
-    }
-    const requested = Array.isArray(body.host_ids)
-      ? Array.from(new Set(body.host_ids.map(String)))
-      : [];
-    const hostIds = pruneCredentialHostIds(db, requested);
-    if (scopeMode === "subset" && hostIds.length === 0) {
-      return c.json({ detail: "指定受控主机子集（subset）模式至少需要绑定 1 台真实存在的受控主机" }, 400);
-    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = parseMcpCredentialInput(db, body, {
+      name: null,
+      scopeMode: "subset",
+      hostIds: [],
+    });
+    if (!parsed.ok) return c.json({ detail: parsed.detail }, 400);
     const { token, tokenHash, tokenMask } = generateMcpToken();
     const created = db.createMcpCredential({
-      name,
+      name: parsed.name,
       tokenHash,
       tokenMask,
-      scopeMode,
-      hostIds: scopeMode === "all" ? [] : hostIds,
+      scopeMode: parsed.scopeMode,
+      hostIds: parsed.hostIds,
     });
     const payload: McpCredentialCreateResponse = { ...created, token };
     return c.json(payload, 201);
@@ -1117,34 +1149,17 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     const id = c.req.param("id");
     const existing = db.getMcpCredential(id);
     if (!existing) return c.json({ detail: "Credential not found" }, 404);
-    const body = (await c.req.json().catch(() => null)) as Partial<McpCredentialUpdateInput> | null;
-    if (!body || typeof body !== "object") {
-      return c.json({ detail: "请求体必须是 JSON 对象" }, 400);
-    }
-    let name = existing.name;
-    if (body.name !== undefined) {
-      const trimmed = typeof body.name === "string" ? body.name.trim() : "";
-      if (!trimmed) return c.json({ detail: "凭证名称不能为空" }, 400);
-      name = trimmed;
-    }
-    const scopeMode: McpCredentialScopeMode = body.scope_mode ?? existing.scope_mode;
-    if (scopeMode !== "subset" && scopeMode !== "all") {
-      return c.json({ detail: "scope_mode 仅支持 subset 或 all" }, 400);
-    }
-    let hostIds = pruneCredentialHostIds(db, existing.host_ids);
-    if (body.host_ids !== undefined) {
-      if (!Array.isArray(body.host_ids)) {
-        return c.json({ detail: "host_ids 必须是受控主机 ID 数组" }, 400);
-      }
-      hostIds = pruneCredentialHostIds(db, Array.from(new Set(body.host_ids.map(String))));
-    }
-    if (scopeMode === "subset" && hostIds.length === 0) {
-      return c.json({ detail: "指定受控主机子集（subset）模式至少需要绑定 1 台真实存在的受控主机" }, 400);
-    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = parseMcpCredentialInput(db, body, {
+      name: existing.name,
+      scopeMode: existing.scope_mode,
+      hostIds: pruneCredentialHostIds(db, existing.host_ids),
+    });
+    if (!parsed.ok) return c.json({ detail: parsed.detail }, 400);
     const updated = db.updateMcpCredential(id, {
-      name,
-      scopeMode,
-      hostIds: scopeMode === "all" ? [] : hostIds,
+      name: parsed.name,
+      scopeMode: parsed.scopeMode,
+      hostIds: parsed.hostIds,
     });
     return c.json(updated);
   };

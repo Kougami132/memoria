@@ -8,12 +8,13 @@ import {
 } from "../../shared/types.ts";
 import type { AppDatabase } from "../db/database.ts";
 import type { HostManager } from "../host/executor.ts";
-import { MAX_OUTPUT_CHARS, analyzeHostOperation } from "../host/guard.ts";
+import { analyzeHostOperation, truncateHostOutput } from "../host/guard.ts";
 
 const MCP_TOKEN_PREFIX = "mem_mcp_";
 const MCP_TOKEN_RANDOM_BYTES = 24;
 
 const AUDIT_PREVIEW_CHARS = 500;
+const AUDIT_IDENTIFIER_MAX_CHARS = 120;
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
@@ -48,7 +49,7 @@ const HOST_CONFIRM_REMINDER =
   "严格确认：当用户未明确指名目标受控主机时（即使上述可见目录仅有 1 台受控主机），必须先列出候选主机请用户确认，再调用 host_read_log 或 host_exec，禁止盲目猜测执行。";
 
 /** 未命中与未授权统一使用同一文案：不回显任何主机标识，杜绝存在性侧信道探测。 */
-const HOST_TARGET_UNAVAILABLE_TEXT =
+export const HOST_TARGET_UNAVAILABLE_TEXT =
   "目标受控主机不存在或当前外部接入凭证未授权访问，请先调用 list_hosts 核对可见受控主机目录（可使用受控主机 id 或可见范围内的唯一别名）。";
 
 const MCP_TOOL_NAMES = new Set(["list_hosts", "host_read_log", "host_exec"]);
@@ -153,12 +154,6 @@ function truncatePreview(text: string): string {
   return text.length > AUDIT_PREVIEW_CHARS ? `${text.slice(0, AUDIT_PREVIEW_CHARS)}…` : text;
 }
 
-function truncateOutput(text: string): string {
-  if (text.length <= MAX_OUTPUT_CHARS) return text;
-  const omitted = text.length - MAX_OUTPUT_CHARS;
-  return `${text.slice(0, MAX_OUTPUT_CHARS)}\n\n... [Output truncated: ${omitted} characters omitted] ...`;
-}
-
 function jsonResponse(body: unknown, status = 200, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -260,7 +255,7 @@ async function runHostTool(
   const started = Date.now();
   const { db, hostManager, credential } = ctx;
   const sessionId = formatCredentialSessionId(credential);
-  const interpreter = hostManager.redactOutput.bind(hostManager);
+  const redact = hostManager.redactOutput.bind(hostManager);
 
   const linesRaw = Number(args.lines);
   const lines = Number.isFinite(linesRaw)
@@ -275,10 +270,11 @@ async function runHostTool(
   const baseAudit = {
     sessionId,
     channel: "mcp" as const,
-    hostId: args.hostIdentifier,
-    hostName: args.hostIdentifier,
+    // 未命中/未授权时审计仍记原始入参，故先脱敏再限长，防止超长或敏感标识直落入库。
+    hostId: redact(args.hostIdentifier).slice(0, AUDIT_IDENTIFIER_MAX_CHARS),
+    hostName: redact(args.hostIdentifier).slice(0, AUDIT_IDENTIFIER_MAX_CHARS),
     toolName: kind,
-    command: interpreter(commandLabel),
+    command: redact(commandLabel),
   };
 
   const deny = (
@@ -286,7 +282,8 @@ async function runHostTool(
     verdict: HostAuditVerdict,
     text: string,
   ): ToolCallResult => {
-    const safeText = interpreter(text);
+    // 被拒文本同样经过脱敏与最大字符截断，避免超长命令原样回显。
+    const safeText = truncateHostOutput(redact(text));
     db.logHostAudit({
       ...audit,
       verdict,
@@ -297,18 +294,27 @@ async function runHostTool(
   };
 
   if (!resolution.ok) {
+    // 寻址失败时尚未确定目标主机：按默认 guarded 画像 + 全局红线规则如实定级该命令的词法风险。
+    const lexAssessment = analyzeHostOperation({
+      toolName: kind,
+      command: kind === "host_exec" ? (args.command ?? "") : undefined,
+      path: kind === "host_read_log" ? path : undefined,
+      host: {},
+      globalDangerousPatterns: hostManager.getDangerousPatterns(),
+    });
+    const unresolvedAudit = {
+      ...baseAudit,
+      riskTier: lexAssessment.riskTier,
+      effectiveProfile: lexAssessment.effectiveProfile,
+    };
     if (resolution.kind === "ambiguous") {
       return deny(
-        { ...baseAudit, riskTier: "observe", effectiveProfile: "guarded" },
+        unresolvedAudit,
         "blocked_policy",
         `目标别名匹配到多台可见受控主机，无法安全定位，请改用受控主机 id 调用（候选 id：${resolution.candidates.join(", ")}）。`,
       );
     }
-    return deny(
-      { ...baseAudit, riskTier: "observe", effectiveProfile: "guarded" },
-      "blocked_policy",
-      HOST_TARGET_UNAVAILABLE_TEXT,
-    );
+    return deny(unresolvedAudit, "blocked_policy", HOST_TARGET_UNAVAILABLE_TEXT);
   }
 
   const targetHost = resolution.host;
@@ -368,7 +374,7 @@ async function runHostTool(
         : (args.command ?? "");
     const res = await hostManager.runOnHost(targetHost.id, execCommand);
     // `runOnHost` 已做脱敏，此处幂等再兜底一次后写入审计预览与返回文本。
-    const output = interpreter(res.output);
+    const output = redact(res.output);
     db.logHostAudit({
       ...audit,
       verdict: "auto_allowed",
@@ -376,13 +382,13 @@ async function runHostTool(
       durationMs: Date.now() - started,
       outputPreview: truncatePreview(output),
     });
-    const truncated = truncateOutput(output);
+    const truncated = truncateHostOutput(output);
     return {
       content: [{ type: "text", text: truncated || "(命令执行成功，无标准输出)" }],
       isError: res.exitCode !== 0,
     };
   } catch (err: any) {
-    const message = interpreter(err?.message || String(err));
+    const message = redact(err?.message || String(err));
     db.logHostAudit({
       ...audit,
       verdict: "auto_allowed",
@@ -391,7 +397,7 @@ async function runHostTool(
       outputPreview: truncatePreview(message),
     });
     return {
-      content: [{ type: "text", text: `受控主机命令执行异常: ${message}` }],
+      content: [{ type: "text", text: truncateHostOutput(`受控主机命令执行异常: ${message}`) }],
       isError: true,
     };
   }
@@ -406,6 +412,10 @@ async function processMessage(
   }
   const rawId = raw.id;
   const hasId = Object.prototype.hasOwnProperty.call(raw, "id") && rawId !== undefined;
+  // JSON-RPC 2.0 / MCP 请求 ID 仅允许字符串或数字（null 也不是合法请求 ID）。
+  if (hasId && typeof rawId !== "string" && typeof rawId !== "number") {
+    return errorResponse(null, -32600, "Invalid Request");
+  }
   const id = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
 
   if (raw.jsonrpc !== "2.0" || typeof raw.method !== "string" || raw.method.trim() === "") {

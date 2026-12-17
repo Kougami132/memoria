@@ -109,6 +109,180 @@ function HostScopeBadges({
   )
 }
 
+const HOST_SCOPE_OPTIONS: Array<{
+  value: McpCredentialScopeMode
+  createLabel: string
+  createHint: string
+  editLabel: string
+}> = [
+  {
+    value: 'subset',
+    createLabel: '指定受控主机子集（默认）',
+    createHint: '仅授权显式勾选的受控主机；后续新增的受控主机不会自动暴露给该凭证。',
+    editLabel: '指定受控主机子集',
+  },
+  {
+    value: 'all',
+    createLabel: '全部受控主机（含后续新增）',
+    createHint: '动态跟随系统当前已登记的全部受控主机，后续新增主机自动可见。',
+    editLabel: '全部受控主机（含后续新增）',
+  },
+]
+
+function HostProfileBadge({ host }: { host: Host }) {
+  const profile = resolveHostProfile(host)
+  return (
+    <span
+      className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-medium ${PROFILE_BADGE_CLASS[profile]}`}
+    >
+      {PROFILE_LABEL[profile]}
+    </span>
+  )
+}
+
+interface HostScopeSelectorProps {
+  variant: 'create' | 'edit'
+  scopeMode: McpCredentialScopeMode
+  onScopeModeChange: (mode: McpCredentialScopeMode) => void
+  hosts: Host[]
+  selectedHostIds: string[]
+  onToggleHost: (id: string) => void
+  emptySelectionHint: string
+}
+
+/** 创建与编辑共用的「主机范围模式 + 受控主机多选列表」子组件。 */
+function HostScopeSelector({
+  variant,
+  scopeMode,
+  onScopeModeChange,
+  hosts,
+  selectedHostIds,
+  onToggleHost,
+  emptySelectionHint,
+}: HostScopeSelectorProps) {
+  const isCreate = variant === 'create'
+  const radioName = isCreate ? 'mcp-create-scope' : 'mcp-edit-scope'
+  const radios = HOST_SCOPE_OPTIONS.map((option) =>
+    isCreate ? (
+      <label
+        key={option.value}
+        className="flex items-start gap-2.5 p-3 rounded-xl border border-border/70 bg-accent/20 hover:bg-accent/40 cursor-pointer"
+      >
+        <input
+          type="radio"
+          name={radioName}
+          value={option.value}
+          checked={scopeMode === option.value}
+          onChange={() => onScopeModeChange(option.value)}
+          className="mt-0.5 h-4 w-4 accent-primary"
+        />
+        <div className="space-y-0.5">
+          <span className="text-xs font-medium text-foreground block">{option.createLabel}</span>
+          <span className="text-[11px] text-muted-foreground block leading-relaxed">
+            {option.createHint}
+          </span>
+        </div>
+      </label>
+    ) : (
+      <label key={option.value} className="flex items-center gap-2 text-xs cursor-pointer">
+        <input
+          type="radio"
+          name={radioName}
+          value={option.value}
+          checked={scopeMode === option.value}
+          onChange={() => onScopeModeChange(option.value)}
+          className="h-4 w-4 accent-primary"
+        />
+        <span>{option.editLabel}</span>
+      </label>
+    ),
+  )
+
+  return (
+    <>
+      {isCreate ? (
+        <div className="space-y-2">
+          <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+            主机可见范围
+          </Label>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">{radios}</div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">{radios}</div>
+      )}
+
+      {scopeMode === 'subset' &&
+        (isCreate ? (
+          <div className="space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+              <Server className="w-3.5 h-3.5" />
+              <span>选择可见受控主机</span>
+            </div>
+            {hosts.length === 0 ? (
+              <div className="p-3 rounded-xl border border-dashed border-border text-xs text-muted-foreground">
+                暂无已登记受控主机，请先在「主机管理」添加受控主机。
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {hosts.map((host) => (
+                  <label
+                    key={host.id}
+                    className="flex items-start gap-2.5 p-2.5 rounded-xl border border-border/70 bg-background hover:bg-accent/30 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      value={host.id}
+                      checked={selectedHostIds.includes(host.id)}
+                      onChange={() => onToggleHost(host.id)}
+                      className="mt-0.5 h-4 w-4 accent-primary"
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-medium text-foreground">{host.name}</span>
+                        <HostProfileBadge host={host} />
+                      </div>
+                      {host.tags?.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {host.tags.map((tag) => (
+                            <Badge key={tag} variant="secondary" className="text-[10px]">
+                              {tag}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </label>
+                ))}
+              </div>
+            )}
+            {selectedHostIds.length === 0 && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">{emptySelectionHint}</p>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {hosts.map((host) => (
+              <label key={host.id} className="flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  value={host.id}
+                  checked={selectedHostIds.includes(host.id)}
+                  onChange={() => onToggleHost(host.id)}
+                  className="h-4 w-4 accent-primary"
+                />
+                <span>{host.name}</span>
+                <HostProfileBadge host={host} />
+              </label>
+            ))}
+            {selectedHostIds.length === 0 && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">{emptySelectionHint}</p>
+            )}
+          </div>
+        ))}
+    </>
+  )
+}
+
 export default function McpAccessTab() {
   const qc = useQueryClient()
   const { data: credentialsData, isLoading: credentialsLoading } = useQuery({
@@ -151,7 +325,7 @@ export default function McpAccessTab() {
   const canEdit =
     Boolean(editName.trim()) && (editScopeMode === 'all' || editHostIds.length > 0)
 
-  const toggleId = (ids: string[], id: string) =>
+  const toggleHostId = (ids: string[], id: string) =>
     ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id]
 
   const handleCreate = async () => {
@@ -311,107 +485,15 @@ export default function McpAccessTab() {
             />
           </div>
 
-          <div className="space-y-2">
-            <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-              主机可见范围
-            </Label>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-border/70 bg-accent/20 hover:bg-accent/40 cursor-pointer">
-                <input
-                  type="radio"
-                  name="mcp-create-scope"
-                  value="subset"
-                  checked={createScopeMode === 'subset'}
-                  onChange={() => setCreateScopeMode('subset')}
-                  className="mt-0.5 h-4 w-4 accent-primary"
-                />
-                <div className="space-y-0.5">
-                  <span className="text-xs font-medium text-foreground block">
-                    指定受控主机子集（默认）
-                  </span>
-                  <span className="text-[11px] text-muted-foreground block leading-relaxed">
-                    仅授权显式勾选的受控主机；后续新增的受控主机不会自动暴露给该凭证。
-                  </span>
-                </div>
-              </label>
-              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-border/70 bg-accent/20 hover:bg-accent/40 cursor-pointer">
-                <input
-                  type="radio"
-                  name="mcp-create-scope"
-                  value="all"
-                  checked={createScopeMode === 'all'}
-                  onChange={() => setCreateScopeMode('all')}
-                  className="mt-0.5 h-4 w-4 accent-primary"
-                />
-                <div className="space-y-0.5">
-                  <span className="text-xs font-medium text-foreground block">
-                    全部受控主机（含后续新增）
-                  </span>
-                  <span className="text-[11px] text-muted-foreground block leading-relaxed">
-                    动态跟随系统当前已登记的全部受控主机，后续新增主机自动可见。
-                  </span>
-                </div>
-              </label>
-            </div>
-          </div>
-
-          {createScopeMode === 'subset' && (
-            <div className="space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                <Server className="w-3.5 h-3.5" />
-                <span>选择可见受控主机</span>
-              </div>
-              {hosts.length === 0 ? (
-                <div className="p-3 rounded-xl border border-dashed border-border text-xs text-muted-foreground">
-                  暂无已登记受控主机，请先在「主机管理」添加受控主机。
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                  {hosts.map((host) => {
-                    const profile = resolveHostProfile(host)
-                    return (
-                      <label
-                        key={host.id}
-                        className="flex items-start gap-2.5 p-2.5 rounded-xl border border-border/70 bg-background hover:bg-accent/30 cursor-pointer"
-                      >
-                        <input
-                          type="checkbox"
-                          value={host.id}
-                          checked={createHostIds.includes(host.id)}
-                          onChange={() => setCreateHostIds((ids) => toggleId(ids, host.id))}
-                          className="mt-0.5 h-4 w-4 accent-primary"
-                        />
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-xs font-medium text-foreground">{host.name}</span>
-                            <span
-                              className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-medium ${PROFILE_BADGE_CLASS[profile]}`}
-                            >
-                              {PROFILE_LABEL[profile]}
-                            </span>
-                          </div>
-                          {host.tags?.length > 0 && (
-                            <div className="flex flex-wrap gap-1">
-                              {host.tags.map((tag) => (
-                                <Badge key={tag} variant="secondary" className="text-[10px]">
-                                  {tag}
-                                </Badge>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </label>
-                    )
-                  })}
-                </div>
-              )}
-              {createHostIds.length === 0 && (
-                <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                  请至少勾选 1 台受控主机（未选主机时无法创建凭证）
-                </p>
-              )}
-            </div>
-          )}
+          <HostScopeSelector
+            variant="create"
+            scopeMode={createScopeMode}
+            onScopeModeChange={setCreateScopeMode}
+            hosts={hosts}
+            selectedHostIds={createHostIds}
+            onToggleHost={(id) => setCreateHostIds((ids) => toggleHostId(ids, id))}
+            emptySelectionHint="请至少勾选 1 台受控主机（未选主机时无法创建凭证）"
+          />
 
           {createError && (
             <div role="alert" className="text-xs text-destructive bg-destructive/10 p-2.5 rounded-xl border border-destructive/20 break-all">
@@ -437,7 +519,7 @@ export default function McpAccessTab() {
       <Card className="rounded-2xl border-border bg-card shadow-xs">
         <CardHeader className="pb-3">
           <div className="flex items-center gap-2">
-            <LockIcon />
+            <ShieldCheck className="w-4 h-4 text-foreground" />
             <CardTitle className="text-base font-semibold">已签发的外部接入凭证</CardTitle>
           </div>
           <CardDescription>
@@ -474,64 +556,15 @@ export default function McpAccessTab() {
                             className="rounded-xl border-border bg-background"
                           />
                         </div>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                          <label className="flex items-center gap-2 text-xs cursor-pointer">
-                            <input
-                              type="radio"
-                              name="mcp-edit-scope"
-                              value="subset"
-                              checked={editScopeMode === 'subset'}
-                              onChange={() => setEditScopeMode('subset')}
-                              className="h-4 w-4 accent-primary"
-                            />
-                            <span>指定受控主机子集</span>
-                          </label>
-                          <label className="flex items-center gap-2 text-xs cursor-pointer">
-                            <input
-                              type="radio"
-                              name="mcp-edit-scope"
-                              value="all"
-                              checked={editScopeMode === 'all'}
-                              onChange={() => setEditScopeMode('all')}
-                              className="h-4 w-4 accent-primary"
-                            />
-                            <span>全部受控主机（含后续新增）</span>
-                          </label>
-                        </div>
-                        {editScopeMode === 'subset' && (
-                          <div className="space-y-2">
-                            {hosts.map((host) => {
-                              const profile = resolveHostProfile(host)
-                              return (
-                                <label
-                                  key={host.id}
-                                  className="flex items-center gap-2 text-xs cursor-pointer"
-                                >
-                                  <input
-                                    type="checkbox"
-                                    value={host.id}
-                                    checked={editHostIds.includes(host.id)}
-                                    onChange={() =>
-                                      setEditHostIds((ids) => toggleId(ids, host.id))
-                                    }
-                                    className="h-4 w-4 accent-primary"
-                                  />
-                                  <span>{host.name}</span>
-                                  <span
-                                    className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-medium ${PROFILE_BADGE_CLASS[profile]}`}
-                                  >
-                                    {PROFILE_LABEL[profile]}
-                                  </span>
-                                </label>
-                              )
-                            })}
-                            {editHostIds.length === 0 && (
-                              <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                                请至少勾选 1 台受控主机
-                              </p>
-                            )}
-                          </div>
-                        )}
+                        <HostScopeSelector
+                          variant="edit"
+                          scopeMode={editScopeMode}
+                          onScopeModeChange={setEditScopeMode}
+                          hosts={hosts}
+                          selectedHostIds={editHostIds}
+                          onToggleHost={(id) => setEditHostIds((ids) => toggleHostId(ids, id))}
+                          emptySelectionHint="请至少勾选 1 台受控主机"
+                        />
                         {editError && (
                           <div role="alert" className="text-xs text-destructive break-all">
                             {editError}
@@ -732,8 +765,4 @@ export default function McpAccessTab() {
       )}
     </div>
   )
-}
-
-function LockIcon() {
-  return <ShieldCheck className="w-4 h-4 text-foreground" />
 }

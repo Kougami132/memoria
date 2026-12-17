@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import type { HostTransportRunner } from "../src/host/executor.ts";
+import { MAX_OUTPUT_CHARS } from "../src/host/guard.ts";
+import { HOST_TARGET_UNAVAILABLE_TEXT } from "../src/mcp/host-channel.ts";
 import { createApp } from "../src/server/app.ts";
 
 interface McpScenario {
@@ -476,6 +478,26 @@ describe("工单02：Streamable HTTP MCP 协议与鉴权边界", () => {
     expect(unknownTool.json.error.code).toBe(-32602);
   });
 
+  it("显式非字符串/非数字 id（含 id: null）按 Invalid Request 返回 400 与 -32600；纯通知仍为 202", async () => {
+    for (const rawId of [null, true, { nested: 1 }, [1]]) {
+      const res = await mcpRequest(scenario, token, {
+        jsonrpc: "2.0",
+        id: rawId,
+        method: "ping",
+      });
+      expect(res.status).toBe(400);
+      expect(res.json).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+    }
+
+    // 无 id 属性仍为合法纯通知
+    const notification = await mcpRequest(scenario, token, {
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    });
+    expect(notification.status).toBe(202);
+    expect(notification.text).toBe("");
+  });
+
   it("tools/list 固定暴露三个受控主机原语且不含任何受控主机实例信息", async () => {
     const res = await mcpRequest(scenario, token, {
       jsonrpc: "2.0",
@@ -624,6 +646,49 @@ describe("工单02：可见主机范围与 ID / 别名双模寻址", () => {
       command: "uptime",
     }, "c5");
     expect(deniedAlias.text).toBe(deniedMissing.text);
+  });
+
+  it("未授权主机上传入 mutate / forbidden 命令仍返回统一拒绝文案，但审计如实记录词法 riskTier", async () => {
+    scenario = await createMcpScenario();
+    const allowed = await createHost(scenario, {
+      name: "prod-api",
+      host: "203.0.113.10",
+      username: "ops",
+      security_profile: "guarded",
+    });
+    const hidden = await createHost(scenario, {
+      name: "secret-prod",
+      host: "203.0.113.20",
+      username: "ops",
+      security_profile: "autonomous",
+    });
+    const cred = await createCredential(scenario, { name: "codex", host_ids: [allowed.id] });
+    const token = cred.json.token;
+
+    const mutate = await callTool(scenario, token, "host_exec", {
+      host_id: hidden.id,
+      command: "systemctl restart nginx",
+    }, "c_mutate");
+    expect(mutate.isError).toBe(true);
+    expect(mutate.text).toBe(HOST_TARGET_UNAVAILABLE_TEXT);
+
+    const forbidden = await callTool(scenario, token, "host_exec", {
+      host_id: hidden.id,
+      command: "rm -rf /",
+    }, "c_forbidden");
+    expect(forbidden.isError).toBe(true);
+    expect(forbidden.text).toBe(HOST_TARGET_UNAVAILABLE_TEXT);
+
+    const audits = scenario.db.listHostAuditLogs({ channel: "mcp", limit: 10 });
+    const mutateAudit = audits.items.find(
+      (a) => a.tool_name === "host_exec" && a.command.includes("systemctl restart nginx"),
+    );
+    expect(mutateAudit?.risk_tier).toBe("mutate");
+    expect(mutateAudit?.verdict).toBe("blocked_policy");
+    const forbiddenAudit = audits.items.find((a) => a.command.includes("rm -rf /"));
+    expect(forbiddenAudit?.risk_tier).toBe("forbidden");
+    expect(forbiddenAudit?.verdict).toBe("blocked_policy");
+    expect(scenario.executed).toHaveLength(0);
   });
 
   it("可见范围内同名主机别名歧义时拒绝执行并列出候选 id，按 id 仍可正常调用", async () => {
@@ -819,6 +884,42 @@ describe("工单02：3×3 主机安全画像 × 词法风险矩阵与无交互 F
     const audits = scenario.db.listHostAuditLogs({ channel: "mcp", limit: 100 });
     expect(audits.items.filter((a) => a.verdict === "blocked_forbidden")).toHaveLength(9);
     expect(audits.items.filter((a) => a.verdict === "blocked_interactive")).toHaveLength(9);
+  });
+
+  it("超长被阻断命令的错误回显同样经过最大字符截断保护", async () => {
+    const hugeCommand = `systemctl restart ${'x'.repeat(MAX_OUTPUT_CHARS + 400)}`;
+    const res = await callTool(scenario, token, "host_exec", {
+      host_id: guardedHost.id,
+      command: hugeCommand,
+    }, "c_huge");
+    expect(res.isError).toBe(true);
+    expect(res.text.length).toBeLessThan(hugeCommand.length);
+    expect(res.text.length).toBeLessThanOrEqual(MAX_OUTPUT_CHARS + 200);
+    expect(res.text).toContain("characters omitted] ...");
+    expect(scenario.executed).toHaveLength(0);
+
+    // 红线死令与寻址失败的拒绝文本同样截断。
+    const hugeForbidden = `rm -rf / ${'y'.repeat(MAX_OUTPUT_CHARS + 400)}`;
+    const forbiddenRes = await callTool(scenario, token, "host_exec", {
+      host_id: guardedHost.id,
+      command: hugeForbidden,
+    }, "c_huge_forbidden");
+    expect(forbiddenRes.isError).toBe(true);
+    expect(forbiddenRes.text).toContain("characters omitted] ...");
+
+    const unresolvedRes = await callTool(scenario, token, "host_exec", {
+      host_id: `host_missing_${'z'.repeat(MAX_OUTPUT_CHARS + 400)}`,
+      command: `systemctl restart ${'w'.repeat(MAX_OUTPUT_CHARS + 400)}`,
+    }, "c_huge_unresolved");
+    expect(unresolvedRes.isError).toBe(true);
+    expect(unresolvedRes.text).toBe(HOST_TARGET_UNAVAILABLE_TEXT);
+    // 寻址失败时审计 host_id / host_name 不允许原样落库超长标识。
+    const unresolvedAudit = scenario.db
+      .listHostAuditLogs({ channel: "mcp", limit: 10 })
+      .items.find((a) => a.command.includes("systemctl restart www"));
+    expect(unresolvedAudit).toBeTruthy();
+    expect(unresolvedAudit!.host_id.length).toBeLessThanOrEqual(120);
+    expect(unresolvedAudit!.host_name.length).toBeLessThanOrEqual(120);
   });
 });
 

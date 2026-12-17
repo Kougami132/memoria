@@ -34,6 +34,18 @@ export type { HostApprovalRecord } from "../../shared/types.ts";
 
 export const MAX_OUTPUT_CHARS = 8000;
 
+/** 统一的主机输出/错误回显截断：超长时保留前缀并标注省略字符数。 */
+export function truncateHostOutput(
+  text?: string | null,
+  maxChars: number = MAX_OUTPUT_CHARS,
+): string {
+  if (!text) return "";
+  if (text.length <= maxChars) return text;
+  const truncated = text.slice(0, maxChars);
+  const omitted = text.length - maxChars;
+  return `${truncated}\n\n... [Output truncated: ${omitted} characters omitted] ...`;
+}
+
 /** 把三档画像映射为历史三级物理列兼容值（仅用于旧字段回写，不参与安全裁决）。 */
 function legacyModeFromProfile(profile: HostSecurityProfile): HostSecurityMode {
   switch (profile) {
@@ -284,10 +296,6 @@ export class CommandGuard {
   }
 
   truncateOutput(text?: string | null): string {
-    if (!text) return "";
-    if (text.length <= this.maxOutputChars) return text;
-    const truncated = text.slice(0, this.maxOutputChars);
-    const omitted = text.length - this.maxOutputChars;
-    return `${truncated}\n\n... [Output truncated: ${omitted} characters omitted] ...`;
+    return truncateHostOutput(text, this.maxOutputChars);
   }
 }
