@@ -98,16 +98,18 @@ export function resolveHostProfile(host?: {
   )
 }
 
-/** 主机接入通道标签（仅保留 web / qq_private；`openai_api` 已随 /v1 渠道下线）。 */
+/** 主机接入通道标签（web / qq_private / mcp；`openai_api` 已随 /v1 渠道下线）。 */
 export const CHANNEL_LABEL: Record<HostChannelKey, string> = {
   web: 'Web',
   qq_private: 'QQ 私聊',
+  mcp: 'MCP',
 }
 
 /** Logs 审计页使用的更完整通道标签。 */
 export const CHANNEL_LABEL_LONG: Record<HostChannelKey, string> = {
   web: 'Web 控制台',
   qq_private: 'QQ 私聊',
+  mcp: 'MCP 通道',
 }
 
 /**

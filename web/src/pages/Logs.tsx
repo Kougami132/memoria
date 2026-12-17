@@ -692,6 +692,7 @@ export default function Logs() {
                   <option value="all">全部通道</option>
                   <option value="web">Web 控制台</option>
                   <option value="qq_private">QQ 私聊</option>
+                  <option value="mcp">MCP 通道</option>
                 </select>
 
                 {/* Risk tier filter */}
@@ -838,7 +839,12 @@ export default function Logs() {
                                 <div className="space-y-2 text-[11px] font-mono">
                                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-zinc-500">
                                     <span>审计 ID: {item.id}</span>
-                                    {item.session_id && <span>会话: {item.session_id}</span>}
+                                    {item.session_id && (
+                                      <span>
+                                        {item.channel === 'mcp' ? '凭证归属' : '会话'}:{' '}
+                                        {item.session_id}
+                                      </span>
+                                    )}
                                     <span>
                                       生效画像:{' '}
                                       {HOST_PROFILE_LABEL[normalizeSecurityProfile(item.effective_profile)]}

@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { Sliders, Database, Server, Globe, Radio, Cpu } from 'lucide-react'
+import { Sliders, Database, Server, Globe, Radio, Cpu, Key } from 'lucide-react'
 import * as api from '@/api'
 import GeneralSettingsTab from './settings/GeneralSettingsTab'
 import ModelsTab from './settings/ModelsTab'
@@ -9,8 +9,9 @@ import KnowledgeAgentTab from './settings/KnowledgeAgentTab'
 import HostAgentTab from './settings/HostAgentTab'
 import WebAgentTab from './settings/WebAgentTab'
 import QQBotTab from './settings/QQBotTab'
+import McpAccessTab from './settings/McpAccessTab'
 
-const VALID_TABS = ['general', 'models', 'knowledge-agent', 'host-agent', 'web-agent', 'qq-bot'] as const
+const VALID_TABS = ['general', 'models', 'knowledge-agent', 'host-agent', 'web-agent', 'qq-bot', 'mcp'] as const
 type TabKey = typeof VALID_TABS[number]
 
 interface TabItem {
@@ -26,6 +27,7 @@ const TABS: TabItem[] = [
   { id: 'host-agent', label: '主机运维', icon: Server },
   { id: 'web-agent', label: '联网搜索', icon: Globe },
   { id: 'qq-bot', label: 'QQ 机器人', icon: Radio },
+  { id: 'mcp', label: 'MCP 接入', icon: Key },
 ]
 
 export default function Settings() {
@@ -119,6 +121,10 @@ export default function Settings() {
 
       <div className={activeTab === 'qq-bot' ? 'block' : 'hidden'}>
         <QQBotTab qqSettings={qqSettings} />
+      </div>
+
+      <div className={activeTab === 'mcp' ? 'block' : 'hidden'}>
+        <McpAccessTab />
       </div>
     </div>
   )

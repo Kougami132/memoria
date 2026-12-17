@@ -283,13 +283,17 @@ describe("web/src/lib/host-security.ts 全站唯一安全元数据", () => {
     expect("RECOMMENDED_HOST_SENSITIVE_PATHS" in settingsConstants).toBe(false);
   });
 
-  it("通道标签仅保留 web / qq_private，历史未知通道字符串原样兜底", () => {
-    expect(Object.keys(CHANNEL_LABEL).sort()).toEqual(["qq_private", "web"]);
-    expect(Object.keys(CHANNEL_LABEL_LONG).sort()).toEqual(["qq_private", "web"]);
+  it("通道标签支持 web / qq_private / mcp，历史未知通道字符串原样兜底", () => {
+    expect(Object.keys(CHANNEL_LABEL).sort()).toEqual(["mcp", "qq_private", "web"]);
+    expect(Object.keys(CHANNEL_LABEL_LONG).sort()).toEqual(["mcp", "qq_private", "web"]);
     expect(CHANNEL_LABEL_LONG.web).toBe("Web 控制台");
     expect(CHANNEL_LABEL_LONG.qq_private).toBe("QQ 私聊");
+    expect(CHANNEL_LABEL.mcp).toBe("MCP");
+    expect(CHANNEL_LABEL_LONG.mcp).toBe("MCP 通道");
     expect(channelLabel("web")).toBe("Web");
     expect(channelLabelLong("qq_private")).toBe("QQ 私聊");
+    expect(channelLabel("mcp")).toBe("MCP");
+    expect(channelLabelLong("mcp")).toBe("MCP 通道");
     // 存量审计行可能残留已下线的 openai_api，必须原样兜底而非抛错 / 显示 undefined
     expect(channelLabel("openai_api")).toBe("openai_api");
     expect(channelLabelLong("openai_api")).toBe("openai_api");
@@ -908,6 +912,7 @@ describe("Logs.tsx 主机审计 Tab 与深链接", () => {
       "全部通道",
       "Web 控制台",
       "QQ 私聊",
+      "MCP 通道",
     ]);
     expect(channelSelect.querySelector('option[value="openai_api"]')).toBeNull();
     expect(container.textContent).not.toContain("外部 /v1");
