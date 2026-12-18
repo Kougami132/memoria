@@ -10,5 +10,6 @@ dist/
 .eggs/
 .ace-tool/
 .claude/worktrees/
+.pi/mcp.json
 .scratch/
 task-prompt.md
