@@ -621,12 +621,16 @@ export class MemoriaAgentRuntime {
     let currentTurnSpans: NonNullable<FormattedMessage["trace"]>["spans"] = [];
     let currentTurnSources: FormattedMessage["sources"] = [];
     let currentTurnTokens = { prompt: 0, completion: 0, total: 0 };
+    // 本回合已落盘请求中「最新一条非空 text」：在途轮询/刷新时的主气泡回显，
+    // 绝不用于落定消息的顶层 content（落定严格取最后一次无工具调用请求的 text）。
+    let latestTurnText = "";
     const contextMessages: Array<Record<string, unknown>> = [];
 
     const toolCallSpanMap = new Map<string, NonNullable<FormattedMessage["trace"]>["spans"][number]>();
 
     // 重试期间每次失败尝试都会落一条 stopReason="error" 的助手条目；只把最后一次保留为一条失败消息。
     let pendingError: { entryId: number; message: string } | undefined;
+    let lastAssistantEntryId: number | undefined;
 
     const flushAssistantTurn = (
       entryId: number,
@@ -685,6 +689,7 @@ export class MemoriaAgentRuntime {
       currentTurnSpans = [];
       currentTurnSources = [];
       currentTurnTokens = { prompt: 0, completion: 0, total: 0 };
+      latestTurnText = "";
       toolCallSpanMap.clear();
     };
 
@@ -747,6 +752,7 @@ export class MemoriaAgentRuntime {
           continue;
         }
         pendingError = undefined;
+        lastAssistantEntryId = Number(entry.id);
 
         let genUsage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
         if (asst.usage) {
@@ -782,6 +788,7 @@ export class MemoriaAgentRuntime {
         const endedMs = startedMs !== undefined ? startedMs + durationMs : undefined;
         const genThinking = genThinkingParts.join("\n\n").trim();
         const genText = textParts.join("\n").trim();
+        if (genText) latestTurnText = genText;
         const genOutput: Record<string, unknown> = {};
         if (genThinking) genOutput.thought = genThinking;
         if (genToolCalls.length > 0) genOutput.tool_calls = genToolCalls;
@@ -897,12 +904,19 @@ export class MemoriaAgentRuntime {
       const blocks = Array.isArray(partialMsg?.content) ? partialMsg.content : [];
       const liveThinkingParts: string[] = [];
       const textParts: string[] = [];
+      const liveToolCalls: Array<{ id: string; name: string; arguments: unknown }> = [];
       for (const b of blocks) {
         if (b.type === "thinking" && b.thinking) {
           currentTurnReasoning.push(b.thinking);
           liveThinkingParts.push(b.thinking);
         } else if (b.type === "text" && b.text) {
           textParts.push(b.text);
+        } else if (b.type === "toolCall") {
+          liveToolCalls.push({
+            id: b.id || `call_live_${inFlightId}`,
+            name: b.name,
+            arguments: b.arguments,
+          });
         }
       }
       const hasRunningTools =
@@ -924,6 +938,7 @@ export class MemoriaAgentRuntime {
         const liveText = textParts.join("\n").trim();
         const liveOut: Record<string, unknown> = {};
         if (liveThought) liveOut.thought = liveThought;
+        if (liveToolCalls.length > 0) liveOut.tool_calls = liveToolCalls;
         if (liveText) liveOut.content = liveText;
         if (liveUsage) liveOut.usage = liveUsage;
         currentTurnSpans.push({
@@ -1014,7 +1029,9 @@ export class MemoriaAgentRuntime {
       const firstApproval = mergedApprovals[0];
       flushAssistantTurn(
         inFlightId,
-        textParts.join("\n"),
+        // 在途主气泡回显：在飞请求已吐出非空 text 则取在飞 text，
+        // 否则（正在思考或执行工具）回退取本回合最近一条已落盘的非空请求 text。
+        textParts.join("\n").trim() || latestTurnText,
         firstApproval ? "pending_approval" : "streaming",
         firstApproval ? { ...firstApproval, pending_approvals: mergedApprovals } : undefined,
         "inflight_",
@@ -1043,6 +1060,17 @@ export class MemoriaAgentRuntime {
     } else {
       // 重试仍在进行时不要提前宣告失败；只有这一轮彻底结束才落失败消息。
       flushPendingError();
+      // 工具循环中途被中止（interrupted）：不存在无工具调用的收尾回复，
+      // 顶层 content 必须保持为空，前序带工具调用请求的中途文本仅留在 trace.spans 分段中。
+      if (currentTurnSpans.length > 0) {
+        flushAssistantTurn(
+          lastAssistantEntryId ?? 0,
+          "",
+          "interrupted",
+          undefined,
+          "interrupted_",
+        );
+      }
     }
 
     return messages;

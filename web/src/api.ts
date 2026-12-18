@@ -531,8 +531,13 @@ export const submitToConversation = (
  */
 export function createStreamTextReconciler() {
   let committedThought = ''
+  // 运行态底部主气泡：始终保留「截至当前有返回非空 text 的模型请求中最新那一条」的 text。
+  // 中途请求（含工具调用）的 text 归档进过程卡片后仍保留在这里，直到后续请求吐出新的非空 text。
   let committedAnswer = ''
-  const live = new Map<number, { kind: 'thought' | 'answer'; text: string }>()
+  type LiveBlock =
+    | { kind: 'thought' | 'answer'; text: string }
+    | { kind: 'toolcall'; call: { id: string; name: string; arguments: unknown } }
+  const live = new Map<number, LiveBlock>()
   let renderedThought = ''
   let renderedAnswer = ''
 
@@ -545,6 +550,18 @@ export function createStreamTextReconciler() {
     }
     return parts.join(sep)
   }
+  /** 在飞请求已观测到的工具调用：存在即说明该请求的 `text` 属于中途过渡文本。 */
+  const liveToolCalls = () => {
+    const calls: Array<{ id: string; name: string; arguments: unknown }> = []
+    for (const [, block] of [...live].sort((a, b) => a[0] - b[0])) {
+      if (block.kind === 'toolcall') calls.push(block.call)
+    }
+    return calls
+  }
+  const toolCallBlock = (block: any): LiveBlock | null =>
+    block?.type === 'toolCall'
+      ? { kind: 'toolcall', call: { id: block.id ?? '', name: block.name, arguments: block.arguments } }
+      : null
   /** 用一条权威消息重置在飞块（`snapshot` / `message_start` / `block` / `message` / `message_end`）。 */
   const loadBlocks = (message: any) => {
     live.clear()
@@ -556,6 +573,9 @@ export function createStreamTextReconciler() {
         live.set(index, { kind: 'thought', text: block.thinking })
       } else if (block.type === 'text' && typeof block.text === 'string') {
         live.set(index, { kind: 'answer', text: block.text })
+      } else {
+        const tool = toolCallBlock(block)
+        if (tool) live.set(index, tool)
       }
     })
   }
@@ -574,10 +594,17 @@ export function createStreamTextReconciler() {
           const kind = ch.type === 'thinking_start' ? 'thought' : 'answer'
           const text = (kind === 'thought' ? ch.block?.thinking : ch.block?.text) ?? ''
           live.set(ch.contentIndex, { kind, text })
+        } else if (ch.type === 'toolcall_start') {
+          const tool = toolCallBlock(ch.block)
+          if (tool) live.set(ch.contentIndex, tool)
         } else if (ch.type === 'block') {
           if (ch.block?.type === 'thinking') live.set(ch.contentIndex, { kind: 'thought', text: ch.block.thinking ?? '' })
           else if (ch.block?.type === 'text') live.set(ch.contentIndex, { kind: 'answer', text: ch.block.text ?? '' })
-          else live.delete(ch.contentIndex)
+          else {
+            const tool = toolCallBlock(ch.block)
+            if (tool) live.set(ch.contentIndex, tool)
+            else live.delete(ch.contentIndex)
+          }
         } else if (ch.type === 'message') {
           loadBlocks(ch.message)
         }
@@ -588,7 +615,9 @@ export function createStreamTextReconciler() {
       const turn = (committed: string, current: string, sep: string) =>
         committed && current ? `${committed}${sep}${current}` : committed + current
       const wantThought = turn(committedThought, liveText('thought'), '\n\n')
-      const wantAnswer = turn(committedAnswer, liveText('answer'), '\n')
+      // 跨轮不拼接：在飞请求有非空 text 就用它（首个非空字整体覆盖旧请求文本），
+      // 否则（在飞请求只思考/只调工具、尚未吐字）继续保留上一条非空请求的 text。
+      const wantAnswer = liveText('answer') || committedAnswer
       for (const [kind, want, rendered] of [
         ['thought', wantThought, renderedThought],
         ['answer', wantAnswer, renderedAnswer],
@@ -602,7 +631,7 @@ export function createStreamTextReconciler() {
           : { type, delta: want, replace: true }
       }
     },
-    /** 一轮结束：把已渲染文本固化为后续轮次的前缀。 */
+    /** 一轮结束：思维链固化为后续轮次的前缀；回答保留最新一条非空请求文本。 */
     commit() {
       committedThought = renderedThought
       committedAnswer = renderedAnswer
@@ -614,8 +643,11 @@ export function createStreamTextReconciler() {
     ): Record<string, unknown> | null {
       const thought = liveText('thought').trim()
       const content = liveText('answer').trim()
+      const toolCalls = liveToolCalls()
       const out: Record<string, unknown> = {}
       if (thought) out.thought = thought
+      // 一旦在飞请求出现 toolCall，立即标记该请求的 text 已归档为「中途过渡文本」。
+      if (toolCalls.length > 0) out.tool_calls = toolCalls
       if (content) out.content = content
       if (usage) out.usage = usage
       return Object.keys(out).length > 0 ? out : null

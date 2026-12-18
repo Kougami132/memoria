@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking } from "@earendil-works/pi-ai/providers/faux";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxThinking,
+  fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
@@ -129,6 +135,40 @@ describe("Web 流式 CoT/回答：与落库记录逐字一致", () => {
 
       expect(ui.thought).toBe(assistant.trace.summary.reasoning);
       expect(ui.answer).toBe(assistant.content);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("多轮工具循环：thought 仍跨轮拼接，answer 只跟随最新一条非空请求文本", async () => {
+    const { faux, runtime, submit, streamUi, persisted } = await setup(80);
+    try {
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxThinking("第 1 轮：先列一下受控主机"),
+            fauxText("我先确认一下已登记的主机列表。"),
+            fauxToolCall("list_hosts", {}, { id: "call_list_1" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [
+            fauxThinking("第 2 轮：只思考并再调一次工具"),
+            fauxToolCall("list_hosts", {}, { id: "call_list_2" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage([fauxThinking("第 3 轮：可以给出结论"), fauxText("当前没有已登记的受控主机。")]),
+      ]);
+      const sessionId = await submit("看看有哪些主机");
+      const ui = await streamUi(sessionId);
+      const assistant = (await persisted(sessionId)).find((m) => m.role === "assistant" && m.content);
+
+      expect(assistant.content).toBe("当前没有已登记的受控主机。");
+      expect(ui.answer).toBe(assistant.content);
+      expect(ui.answer).not.toContain("我先确认一下已登记的主机列表。");
+      expect(ui.thought).toBe(assistant.trace.summary.reasoning);
     } finally {
       await runtime.close();
     }
