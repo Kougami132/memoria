@@ -419,6 +419,20 @@ describe("Agent Tracing 完整性回归测试（LLM generation、新工具映射
       expect(html).toContain("远程执行受控命令");
       expect(html).toContain("KnowledgeAgent");
       expect(html).toContain("HostAgent");
+      // 恰好 1 个无 thinking 的 generation span：思考回填到该唯一分段（位于工具上方），绝不追加幽灵分段
+      const segments = [
+        ...container.querySelectorAll(
+          '[data-testid="process-card-body"] > [data-testid="process-segment"]',
+        ),
+      ];
+      expect(segments).toHaveLength(1);
+      expect(
+        [
+          ...segments[0].querySelectorAll(
+            '[data-testid="process-thinking"], [data-testid="process-tool"]',
+          ),
+        ].map((el) => el.getAttribute("data-testid")),
+      ).toEqual(["process-thinking", "process-tool", "process-tool"]);
     } finally {
       act(() => root.unmount());
       container.remove();

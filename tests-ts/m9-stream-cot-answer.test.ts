@@ -50,11 +50,16 @@ async function setup(tokensPerSecond?: number) {
     const text = createStreamTextReconciler();
     let thought = "";
     let answer = "";
+    // 逐帧归约结果快照：用于校验过渡态不会闪现空白/回退值。
+    const answerSnapshots: string[] = [];
     // 与 AgenticChat.tsx 的消费方式一致：replace 整体替换，否则追加。
     const apply = () => {
       for (const ev of text.reconcile()) {
         if (ev.type === "thought_delta") thought = ev.replace ? ev.delta! : thought + ev.delta!
-        else if (ev.type === "answer_delta") answer = ev.replace ? ev.delta! : answer + ev.delta!
+        else if (ev.type === "answer_delta") {
+          answer = ev.replace ? ev.delta! : answer + ev.delta!
+          answerSnapshots.push(answer);
+        }
       }
     };
     try {
@@ -92,7 +97,7 @@ async function setup(tokensPerSecond?: number) {
     } finally {
       clearTimeout(timer);
     }
-    return { thought, answer };
+    return { thought, answer, answerSnapshots };
   };
 
   const persisted = async (sessionId: string) => {
@@ -168,6 +173,45 @@ describe("Web 流式 CoT/回答：与落库记录逐字一致", () => {
       expect(assistant.content).toBe("当前没有已登记的受控主机。");
       expect(ui.answer).toBe(assistant.content);
       expect(ui.answer).not.toContain("我先确认一下已登记的主机列表。");
+      expect(ui.thought).toBe(assistant.trace.summary.reasoning);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("后续请求只吐出纯空白 text 块再调工具：不把上一条非空请求文本清空", async () => {
+    const { faux, runtime, submit, streamUi, persisted } = await setup(80);
+    const INTERMEDIATE = "我先确认一下已登记的主机列表。";
+    const FINAL_REPLY = "当前没有已登记的受控主机。";
+    try {
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxThinking("第 1 轮：先列一下受控主机"),
+            fauxText(INTERMEDIATE),
+            fauxToolCall("list_hosts", {}, { id: "call_ws_1" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage(
+          [
+            fauxThinking("第 2 轮：纯空白文本块后继续调工具"),
+            fauxText("\n\n"),
+            fauxToolCall("list_hosts", {}, { id: "call_ws_2" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage([fauxThinking("第 3 轮：可以给出结论"), fauxText(FINAL_REPLY)]),
+      ]);
+      const sessionId = await submit("看看有哪些主机");
+      const ui = await streamUi(sessionId);
+      const assistant = (await persisted(sessionId)).find((m) => m.role === "assistant" && m.content);
+
+      // 主气泡在任一帧都不得被纯空白文本块洗成空白
+      expect(ui.answerSnapshots.filter((v) => v.length > 0 && v.trim().length === 0)).toEqual([]);
+      expect(ui.answerSnapshots.some((v) => v === INTERMEDIATE)).toBe(true);
+      expect(ui.answer).toBe(FINAL_REPLY);
+      expect(assistant.content).toBe(FINAL_REPLY);
       expect(ui.thought).toBe(assistant.trace.summary.reasoning);
     } finally {
       await runtime.close();

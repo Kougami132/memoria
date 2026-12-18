@@ -97,6 +97,71 @@ export interface FormattedMessage {
   } | null;
 }
 
+type TokenUsage = {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+};
+
+type ToolCallRequest = { id: string; name: string; arguments: unknown };
+
+/** generation span 的 `data.output` 结构（与 Web 端 `GenerationSpanOutput` 保持一致）。 */
+interface GenerationSpanOutput {
+  thought?: string;
+  tool_calls?: ToolCallRequest[];
+  content?: string;
+  usage?: TokenUsage;
+}
+
+/** 将模型侧 usage 归一化为 span 用的 Token 统计（全零时返回 null）。 */
+function normalizeUsage(input: unknown, output: unknown, total?: unknown): TokenUsage | null {
+  const prompt = Number(input ?? 0);
+  const completion = Number(output ?? 0);
+  const sum = Number(total ?? prompt + completion);
+  return prompt > 0 || completion > 0 || sum > 0
+    ? { prompt_tokens: prompt, completion_tokens: completion, total_tokens: sum }
+    : null;
+}
+
+/** 解析一次助手消息的思考 / 文本 / 工具调用块（已落盘与在飞共用同一套切分规则）。 */
+function parseAssistantBlocks(
+  blocks: readonly any[],
+  fallbackCallId: string,
+): { thinkingParts: string[]; textParts: string[]; toolCalls: ToolCallRequest[] } {
+  const thinkingParts: string[] = [];
+  const textParts: string[] = [];
+  const toolCalls: ToolCallRequest[] = [];
+  for (const block of blocks) {
+    if (block?.type === "thinking" && block.thinking) {
+      thinkingParts.push(block.thinking);
+    } else if (block?.type === "text" && block.text) {
+      textParts.push(block.text);
+    } else if (block?.type === "toolCall") {
+      toolCalls.push({
+        id: block.id || fallbackCallId,
+        name: block.name,
+        arguments: block.arguments,
+      });
+    }
+  }
+  return { thinkingParts, textParts, toolCalls };
+}
+
+/** 组装 generation span 的 `data.output`（无任何字段时返回 null）。 */
+function buildGenerationSpanOutput(
+  thought: string,
+  text: string,
+  toolCalls: ToolCallRequest[],
+  usage: TokenUsage | null,
+): GenerationSpanOutput | null {
+  const output: GenerationSpanOutput = {};
+  if (thought) output.thought = thought;
+  if (toolCalls.length > 0) output.tool_calls = toolCalls;
+  if (text) output.content = text;
+  if (usage) output.usage = usage;
+  return Object.keys(output).length > 0 ? output : null;
+}
+
 export class MemoriaAgentRuntime {
   readonly db: AppDatabase;
   readonly pipeline: HybridRagPipeline;
@@ -713,6 +778,18 @@ export class MemoriaAgentRuntime {
         }
       } else if (entry.kind === "pi.user") {
         flushPendingError();
+        // 工具循环中途被中止（未回滚）后用户又发了新提问：前序未收尾轮次必须先独立结算为
+        // interrupted，否则它的分段、中途文本与最新文本会整个嫁接到下一条提问的回合上。
+        if (currentTurnSpans.length > 0 || currentTurnReasoning.length > 0) {
+          flushAssistantTurn(
+            lastAssistantEntryId ?? Number(entry.id),
+            "",
+            "interrupted",
+            undefined,
+            "interrupted_",
+          );
+          lastAssistantEntryId = undefined;
+        }
         const userMsg = entry.model?.[0] as any;
         const text =
           typeof userMsg?.content === "string"
@@ -738,11 +815,6 @@ export class MemoriaAgentRuntime {
       } else if (entry.kind === "pi.assistant") {
         const asst = entry.model?.[0] as any;
         if (!asst) continue;
-        const blocks = Array.isArray(asst.content) ? asst.content : [];
-        const genThinkingParts: string[] = [];
-        const textParts: string[] = [];
-        const genToolCalls: Array<{ id: string; name: string; arguments: unknown }> = [];
-        let hasToolCalls = false;
 
         if (asst.stopReason === "error") {
           pendingError = {
@@ -754,46 +826,30 @@ export class MemoriaAgentRuntime {
         pendingError = undefined;
         lastAssistantEntryId = Number(entry.id);
 
-        let genUsage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
-        if (asst.usage) {
-          const inp = Number(asst.usage.input ?? 0);
-          const out = Number(asst.usage.output ?? 0);
-          const tot = Number(asst.usage.totalTokens ?? inp + out);
-          currentTurnTokens.prompt += inp;
-          currentTurnTokens.completion += out;
-          currentTurnTokens.total += tot;
-          if (inp > 0 || out > 0 || tot > 0) {
-            genUsage = { prompt_tokens: inp, completion_tokens: out, total_tokens: tot };
-          }
-        }
+        const blocks = Array.isArray(asst.content) ? asst.content : [];
+        const { thinkingParts, textParts, toolCalls } = parseAssistantBlocks(
+          blocks,
+          `call_${entry.id}`,
+        );
+        currentTurnReasoning.push(...thinkingParts);
+        const hasToolCalls = toolCalls.length > 0;
 
-        for (const block of blocks) {
-          if (block.type === "thinking" && block.thinking) {
-            currentTurnReasoning.push(block.thinking);
-            genThinkingParts.push(block.thinking);
-          } else if (block.type === "text" && block.text) {
-            textParts.push(block.text);
-          } else if (block.type === "toolCall") {
-            hasToolCalls = true;
-            genToolCalls.push({
-              id: block.id || `call_${entry.id}`,
-              name: block.name,
-              arguments: block.arguments,
-            });
+        let genUsage: TokenUsage | null = null;
+        if (asst.usage) {
+          genUsage = normalizeUsage(asst.usage.input, asst.usage.output, asst.usage.totalTokens);
+          if (genUsage) {
+            currentTurnTokens.prompt += genUsage.prompt_tokens;
+            currentTurnTokens.completion += genUsage.completion_tokens;
+            currentTurnTokens.total += genUsage.total_tokens;
           }
         }
 
         const startedMs = typeof asst.timestamp === "number" ? asst.timestamp : undefined;
         const durationMs = typeof asst.durationMs === "number" ? asst.durationMs : 0;
         const endedMs = startedMs !== undefined ? startedMs + durationMs : undefined;
-        const genThinking = genThinkingParts.join("\n\n").trim();
+        const genThinking = thinkingParts.join("\n\n").trim();
         const genText = textParts.join("\n").trim();
         if (genText) latestTurnText = genText;
-        const genOutput: Record<string, unknown> = {};
-        if (genThinking) genOutput.thought = genThinking;
-        if (genToolCalls.length > 0) genOutput.tool_calls = genToolCalls;
-        if (genText) genOutput.content = genText;
-        if (genUsage) genOutput.usage = genUsage;
 
         currentTurnSpans.push({
           id: `gen_${entry.id}`,
@@ -809,17 +865,17 @@ export class MemoriaAgentRuntime {
           usage: genUsage,
           data: {
             input: [...contextMessages],
-            output: Object.keys(genOutput).length > 0 ? genOutput : genText || null,
+            output: buildGenerationSpanOutput(genThinking, genText, toolCalls, genUsage),
           },
         });
 
         contextMessages.push({
           role: "assistant",
           ...(genText ? { content: genText } : {}),
-          ...(genToolCalls.length > 0 ? { tool_calls: genToolCalls } : {}),
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
         });
 
-        for (const tc of genToolCalls) {
+        for (const tc of toolCalls) {
           const roleMeta = resolveToolAgentMeta(tc.name);
           const span: NonNullable<FormattedMessage["trace"]>["spans"][number] = {
             id: tc.id,
@@ -879,14 +935,16 @@ export class MemoriaAgentRuntime {
             }
             const maybeUsage = (toolMsg.details as any)?.usage;
             if (maybeUsage && typeof maybeUsage === "object") {
-              const p = Number(maybeUsage.prompt_tokens ?? 0);
-              const c = Number(maybeUsage.completion_tokens ?? 0);
-              const t = Number(maybeUsage.total_tokens ?? p + c);
-              if (p > 0 || c > 0 || t > 0) {
-                span.usage = { prompt_tokens: p, completion_tokens: c, total_tokens: t };
-                currentTurnTokens.prompt += p;
-                currentTurnTokens.completion += c;
-                currentTurnTokens.total += t;
+              const usage = normalizeUsage(
+                maybeUsage.prompt_tokens,
+                maybeUsage.completion_tokens,
+                maybeUsage.total_tokens,
+              );
+              if (usage) {
+                span.usage = usage;
+                currentTurnTokens.prompt += usage.prompt_tokens;
+                currentTurnTokens.completion += usage.completion_tokens;
+                currentTurnTokens.total += usage.total_tokens;
               }
             }
           }
@@ -902,45 +960,24 @@ export class MemoriaAgentRuntime {
       const inFlightId = Number(live?.run?.inputs?.[live.run.inputs.length - 1]) || 0;
       const partialMsg = live?.generation?.message;
       const blocks = Array.isArray(partialMsg?.content) ? partialMsg.content : [];
-      const liveThinkingParts: string[] = [];
-      const textParts: string[] = [];
-      const liveToolCalls: Array<{ id: string; name: string; arguments: unknown }> = [];
-      for (const b of blocks) {
-        if (b.type === "thinking" && b.thinking) {
-          currentTurnReasoning.push(b.thinking);
-          liveThinkingParts.push(b.thinking);
-        } else if (b.type === "text" && b.text) {
-          textParts.push(b.text);
-        } else if (b.type === "toolCall") {
-          liveToolCalls.push({
-            id: b.id || `call_live_${inFlightId}`,
-            name: b.name,
-            arguments: b.arguments,
-          });
-        }
-      }
+      const { thinkingParts: liveThinkingParts, textParts, toolCalls: liveToolCalls } =
+        parseAssistantBlocks(blocks, `call_live_${inFlightId}`);
+      currentTurnReasoning.push(...liveThinkingParts);
       const hasRunningTools =
         Array.isArray(live?.tools) && live.tools.some((t: any) => t.status !== "done");
       if (live?.generation || (live?.run && !hasRunningTools)) {
-        const inp = Number(partialMsg?.usage?.input ?? 0);
-        const out = Number(partialMsg?.usage?.output ?? 0);
-        const tot = Number(partialMsg?.usage?.totalTokens ?? inp + out);
-        const liveUsage =
-          inp > 0 || out > 0 || tot > 0
-            ? { prompt_tokens: inp, completion_tokens: out, total_tokens: tot }
-            : null;
+        const liveUsage = normalizeUsage(
+          partialMsg?.usage?.input,
+          partialMsg?.usage?.output,
+          partialMsg?.usage?.totalTokens,
+        );
         if (liveUsage) {
-          currentTurnTokens.prompt += inp;
-          currentTurnTokens.completion += out;
-          currentTurnTokens.total += tot;
+          currentTurnTokens.prompt += liveUsage.prompt_tokens;
+          currentTurnTokens.completion += liveUsage.completion_tokens;
+          currentTurnTokens.total += liveUsage.total_tokens;
         }
         const liveThought = liveThinkingParts.join("\n\n").trim();
         const liveText = textParts.join("\n").trim();
-        const liveOut: Record<string, unknown> = {};
-        if (liveThought) liveOut.thought = liveThought;
-        if (liveToolCalls.length > 0) liveOut.tool_calls = liveToolCalls;
-        if (liveText) liveOut.content = liveText;
-        if (liveUsage) liveOut.usage = liveUsage;
         currentTurnSpans.push({
           id: `gen_live_${inFlightId}_${live?.generation?.attempt ?? 1}`,
           type: "generation",
@@ -957,7 +994,7 @@ export class MemoriaAgentRuntime {
           usage: liveUsage,
           data: {
             input: [...contextMessages],
-            output: Object.keys(liveOut).length > 0 ? liveOut : null,
+            output: buildGenerationSpanOutput(liveThought, liveText, liveToolCalls, liveUsage),
           },
         });
       }

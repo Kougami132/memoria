@@ -27,11 +27,11 @@ declare global {
 }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const T1 = "第一轮：需要先看运行时间。";
-const T2 = "第二轮：再确认一下负载情况。";
-const T3 = "第三轮：信息齐了，可以给出结论。";
-const A = "我先在受控主机上确认一下运行状态。";
-const B = "主机已连续运行三十八天，负载一切正常。";
+const ROUND1_THOUGHT = "第一轮：需要先看运行时间。";
+const ROUND2_THOUGHT = "第二轮：再确认一下负载情况。";
+const ROUND3_THOUGHT = "第三轮：信息齐了，可以给出结论。";
+const INTERMEDIATE_TEXT = "我先在受控主机上确认一下运行状态。";
+const FINAL_REPLY_TEXT = "主机已连续运行三十八天，负载一切正常。";
 
 interface Gate {
   started: boolean;
@@ -67,7 +67,7 @@ let restoreFetch: (() => void) | null = null;
 
 async function setup(
   options: {
-    hostSecurityMode?: "unrestricted" | "ask_confirmation" | "read_only";
+    hostSecurityProfile?: "autonomous" | "guarded" | "observe_only";
     gates?: number;
     tokensPerSecond?: number;
   } = {},
@@ -103,7 +103,7 @@ async function setup(
     username: "root",
     auth_type: "password",
     credential: "secret",
-    security_mode: options.hostSecurityMode ?? "unrestricted",
+    security_profile: options.hostSecurityProfile ?? "autonomous",
   });
 
   const origFetch = globalThis.fetch;
@@ -272,15 +272,15 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     h.faux.setResponses([
       fauxAssistantMessage(
         [
-          fauxThinking(T1),
-          fauxText(A),
+          fauxThinking(ROUND1_THOUGHT),
+          fauxText(INTERMEDIATE_TEXT),
           fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_r1" }),
         ],
         { stopReason: "toolUse" },
       ),
       fauxAssistantMessage(
         [
-          fauxThinking(T2),
+          fauxThinking(ROUND2_THOUGHT),
           fauxToolCall(
             "host_exec",
             { host_id: h.host.id, command: "cat /proc/loadavg" },
@@ -289,20 +289,20 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
         ],
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage([fauxThinking(T3), fauxText(B)]),
+      fauxAssistantMessage([fauxThinking(ROUND3_THOUGHT), fauxText(FINAL_REPLY_TEXT)]),
     ]);
 
     await startNewConversation("@istore 检查主机状态");
 
-    // 1) 第 1 轮工具执行中：过程总卡默认展开，第 1 段按思考 → 中途文本 → 工具子卡片排列，主气泡实时显示 A
+    // 1) 第 1 轮工具执行中：过程总卡默认展开，第 1 段按思考 → 中途文本 → 工具子卡片排列，主气泡实时显示 INTERMEDIATE_TEXT
     expect(await waitFor(() => h.gates[0].started, 12000)).toBe(true);
     expect(
       await waitFor(() => {
         const segment = processSegments()[0];
         return Boolean(
           segment &&
-            segment.textContent?.includes(T1) &&
-            segment.textContent?.includes(A) &&
+            segment.textContent?.includes(ROUND1_THOUGHT) &&
+            segment.textContent?.includes(INTERMEDIATE_TEXT) &&
             segment.textContent?.includes("远程执行受控命令"),
         );
       }, 8000),
@@ -313,12 +313,12 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
       "process-mid-text",
       "process-tool",
     ]);
-    expect(answerBubble()!.textContent).toContain(A);
+    expect(answerBubble()!.textContent).toContain(INTERMEDIATE_TEXT);
     expect(container.textContent).not.toContain("模型思考过程 (CoT)");
     expect(container.textContent).not.toContain("执行轨迹与工具调用");
     expect(container.textContent).not.toContain("LLM 推理与决策");
 
-    // 2) 第 2 轮仅思考 + 工具（无中途文本）：主气泡继续保留 A 不清空
+    // 2) 第 2 轮仅思考 + 工具（无中途文本）：主气泡继续保留 INTERMEDIATE_TEXT 不清空
     h.gates[0].release();
     expect(await waitFor(() => h.gates[1].started, 12000)).toBe(true);
     expect(
@@ -326,30 +326,30 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
         const segments = processSegments();
         return (
           segments.length === 2 &&
-          Boolean(segments[1].textContent?.includes(T2)) &&
+          Boolean(segments[1].textContent?.includes(ROUND2_THOUGHT)) &&
           Boolean(segments[1].querySelector('[data-testid="process-tool"]'))
         );
       }, 8000),
     ).toBe(true);
     expect(processSegments()[1].querySelector('[data-testid="process-mid-text"]')).toBeNull();
-    expect(answerBubble()!.textContent).toContain(A);
+    expect(answerBubble()!.textContent).toContain(INTERMEDIATE_TEXT);
 
-    // 3) 第 3 轮吐最终回复 B：完成后过程总卡自动收起为单行摘要顶栏，主气泡只留 B
+    // 3) 第 3 轮吐最终回复：完成后过程总卡自动收起为单行摘要顶栏，主气泡只留 FINAL_REPLY_TEXT
     h.gates[1].release();
     expect(
       await waitFor(() => {
         const bubbles = answerBubbles();
         return (
           bubbles.length === 1 &&
-          Boolean(bubbles[0].textContent?.includes(B)) &&
+          Boolean(bubbles[0].textContent?.includes(FINAL_REPLY_TEXT)) &&
           processSegments().length === 0
         );
       }, 20000),
     ).toBe(true);
 
     const bubble = answerBubble()!;
-    expect(bubble.textContent).toContain(B);
-    expect(bubble.textContent).not.toContain(A);
+    expect(bubble.textContent).toContain(FINAL_REPLY_TEXT);
+    expect(bubble.textContent).not.toContain(INTERMEDIATE_TEXT);
 
     const card = processCard()!;
     expect(card.textContent).toContain("思考与执行过程");
@@ -375,17 +375,17 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
       "process-mid-text",
       "process-tool",
     ]);
-    expect(segments[0].textContent).toContain(T1);
-    expect(segments[0].textContent).toContain(A);
+    expect(segments[0].textContent).toContain(ROUND1_THOUGHT);
+    expect(segments[0].textContent).toContain(INTERMEDIATE_TEXT);
     expect(segments[0].textContent).toContain("远程执行受控命令");
     // 第 2 段：无空白文本块，思考后直接接工具子卡片
     expect(processLayers(segments[1])).toEqual(["process-thinking", "process-tool"]);
-    expect(segments[1].textContent).toContain(T2);
-    // 第 3 段：只展示元信息与最终轮思考，绝不重复渲染最终回复 B
+    expect(segments[1].textContent).toContain(ROUND2_THOUGHT);
+    // 第 3 段：只展示元信息与最终轮思考，绝不重复渲染最终回复
     expect(processLayers(segments[2])).toEqual(["process-thinking"]);
-    expect(segments[2].textContent).toContain(T3);
-    expect(segments[2].textContent).not.toContain(B);
-    expect(card.textContent).not.toContain(B);
+    expect(segments[2].textContent).toContain(ROUND3_THOUGHT);
+    expect(segments[2].textContent).not.toContain(FINAL_REPLY_TEXT);
+    expect(card.textContent).not.toContain(FINAL_REPLY_TEXT);
 
     // 查看上下文：默认收起，点开后原地展开该轮原始输入上下文与 Token 明细
     const contextToggle = segments[0].querySelector(
@@ -404,6 +404,79 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     const toolCard = segments[0].querySelector('[data-testid="process-tool"]') as HTMLElement;
     await click(toolCard.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
     expect(toolCard.textContent).toContain("OK: uptime");
+  });
+
+  it("第 1 轮流式吐字阶段：过渡文本先实时渲染在底部主气泡，toolCall 到达后归档进过程卡且主气泡保留", async () => {
+    const h = await setup({ gates: 1, tokensPerSecond: 6 });
+    const STREAMED_INTERMEDIATE_TEXT =
+      "我先在受控主机上确认一下运行状态，然后再逐项核对磁盘占用与负载水位。";
+    h.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking(ROUND1_THOUGHT),
+          fauxText(STREAMED_INTERMEDIATE_TEXT),
+          fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_live_r1" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxThinking(ROUND3_THOUGHT), fauxText(FINAL_REPLY_TEXT)]),
+    ]);
+
+    await startNewConversation("@istore 检查主机状态");
+
+    // 1) toolCall 尚未到达前：过渡文本实时渲染在底部主气泡，过程卡内尚未出现 process-mid-text
+    let sawStreamedBubble = false;
+    expect(
+      await waitFor(() => {
+        const bubble = answerBubble();
+        const segment = processSegments()[0];
+        if (!bubble || !segment) return false;
+        const shown = (bubble.textContent || "").trim();
+        if (shown.length === 0 || !STREAMED_INTERMEDIATE_TEXT.startsWith(shown)) return false;
+        if (segment.querySelector('[data-testid="process-mid-text"]')) return false;
+        sawStreamedBubble = true;
+        return true;
+      }, 15000),
+    ).toBe(true);
+    expect(sawStreamedBubble).toBe(true);
+
+    // 2) toolCall 到达（工具执行中）：过渡文本立即归档进第 1 段的 process-mid-text，主气泡依然保留
+    expect(await waitFor(() => h.gates[0].started, 15000)).toBe(true);
+    expect(
+      await waitFor(() => {
+        const segment = processSegments()[0];
+        return Boolean(
+          segment &&
+            segment
+              .querySelector('[data-testid="process-mid-text"]')
+              ?.textContent?.includes(STREAMED_INTERMEDIATE_TEXT) &&
+            answerBubble()?.textContent?.includes(STREAMED_INTERMEDIATE_TEXT),
+        );
+      }, 8000),
+    ).toBe(true);
+    expect(processLayers(processSegments()[0])).toEqual([
+      "process-thinking",
+      "process-mid-text",
+      "process-tool",
+    ]);
+
+    // 3) 流式阶段无 summary 时，Token 徽章悬停提示按可见 spans 累加出输入/输出明细
+    const tokenBadge = processCard()!.querySelector('[title^="Prompt:"]') as HTMLElement | null;
+    expect(tokenBadge).toBeTruthy();
+    expect(tokenBadge!.getAttribute("title")).toMatch(/^Prompt: \d+, Completion: \d+$/);
+
+    h.gates[0].release();
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return (
+          bubbles.length === 1 &&
+          Boolean(bubbles[0].textContent?.includes(FINAL_REPLY_TEXT)) &&
+          processSegments().length === 0
+        );
+      }, 25000),
+    ).toBe(true);
+    expect(answerBubble()!.textContent).not.toContain(STREAMED_INTERMEDIATE_TEXT);
   });
 
   it("delegate_subagent：子智能体内部轨迹复用同一套按请求分段的统一过程视图", async () => {
@@ -486,18 +559,24 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
       nested[0].querySelector('[data-testid="process-context-toggle"]')?.textContent,
     ).toContain("查看上下文");
     expect(container.textContent).not.toContain("LLM 推理与决策");
+
+    // 子会话检索到的引用来源汇总回父消息的参考依据
+    const sourcesToggle = buttonByText("参考依据");
+    expect(sourcesToggle).toBeTruthy();
+    await click(sourcesToggle);
+    expect(container.textContent).toContain("redis-ha.md");
   });
 
   it("纯单轮直答：完成后保留默认收起的单行过程顶栏，点开可查看 Token 与原始输入上下文", async () => {
     const h = await setup();
-    h.faux.setResponses([fauxAssistantMessage([fauxText(B)])]);
+    h.faux.setResponses([fauxAssistantMessage([fauxText(FINAL_REPLY_TEXT)])]);
 
     await startNewConversation("主机运行多久了");
 
     expect(
       await waitFor(() => {
         const bubbles = answerBubbles();
-        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(B));
+        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(FINAL_REPLY_TEXT));
       }, 20000),
     ).toBe(true);
 
@@ -512,7 +591,7 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     expect(segments[0].textContent).toContain("tokens");
     expect(segments[0].querySelector('[data-testid="process-thinking"]')).toBeNull();
     expect(segments[0].querySelector('[data-testid="process-mid-text"]')).toBeNull();
-    expect(segments[0].textContent).not.toContain(B);
+    expect(segments[0].textContent).not.toContain(FINAL_REPLY_TEXT);
 
     await click(segments[0].querySelector('[data-testid="process-context-toggle"]') as HTMLElement);
     const drawer = segments[0].querySelector('[data-testid="process-context-drawer"]') as HTMLElement;
@@ -522,11 +601,19 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
 
   it("中途失败：主气泡只展示错误提示，绝不把中途文本冒充最终回复，过程卡仍保留首轮分段", async () => {
     const h = await setup();
+    const kb = h.db.createKB({ name: "架构文档库", description: "系统架构" });
+    await h.runtime.pipeline.ingest({
+      kbId: kb.id,
+      filename: "redis-ha.md",
+      contentBuffer: Buffer.from("Redis 哨兵模式故障转移超时时间默认为 30 秒。"),
+      source: "upload",
+    });
     h.faux.setResponses([
       fauxAssistantMessage(
         [
-          fauxThinking(T1),
-          fauxText(A),
+          fauxThinking(ROUND1_THOUGHT),
+          fauxText(INTERMEDIATE_TEXT),
+          fauxToolCall("kb_search", { query: "Redis 哨兵 故障转移 超时" }, { id: "call_kb_f1" }),
           fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_f1" }),
         ],
         { stopReason: "toolUse" },
@@ -537,11 +624,13 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
       }),
     ]);
 
-    await startNewConversation("@istore 检查主机状态");
+    await startNewConversation("@架构文档库 @istore 检查主机状态");
 
     expect(await waitFor(() => errorBanners().length > 0, 20000)).toBe(true);
-    expect(errorBanners().every((el) => !el.textContent?.includes(A))).toBe(true);
-    expect(answerBubbles().every((el) => !el.textContent?.includes(A))).toBe(true);
+    expect(errorBanners().every((el) => !el.textContent?.includes(INTERMEDIATE_TEXT))).toBe(true);
+    expect(answerBubbles().every((el) => !el.textContent?.includes(INTERMEDIATE_TEXT))).toBe(true);
+    // 失败消息已落定：不提供把报错文本当最终回复复制的入口
+    expect(container.querySelector('[data-testid="assistant-action-bar"]')).toBeNull();
 
     const cards = [...container.querySelectorAll('[data-testid="process-card"]')] as HTMLElement[];
     expect(cards.length).toBeGreaterThan(0);
@@ -552,11 +641,19 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     }
     const archived = cards.filter(
       (card) =>
-        card.textContent?.includes(T1) &&
-        card.textContent?.includes(A) &&
+        card.textContent?.includes(ROUND1_THOUGHT) &&
+        card.textContent?.includes(INTERMEDIATE_TEXT) &&
         card.textContent?.includes("远程执行受控命令"),
     );
     expect(archived.length).toBeGreaterThan(0);
+    // 展开后也不得有已落定消息的残留「生成中」状态
+    expect(container.textContent).not.toContain("生成中");
+    // 错误事件后已切到后端落盘的失败消息（含首轮参考依据），而非停留在在途流式态
+    expect(await waitFor(() => Boolean(buttonByText("参考依据")), 8000)).toBe(true);
+    expect(errorBanners()).toHaveLength(1);
+    const sourcesToggle = buttonByText("参考依据");
+    await click(sourcesToggle);
+    expect(container.textContent).toContain("redis-ha.md");
   });
 
   it("复制按钮严格只写入落定后的最终回复正文", async () => {
@@ -564,13 +661,13 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     h.faux.setResponses([
       fauxAssistantMessage(
         [
-          fauxThinking(T1),
-          fauxText(A),
+          fauxThinking(ROUND1_THOUGHT),
+          fauxText(INTERMEDIATE_TEXT),
           fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_c1" }),
         ],
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage([fauxThinking(T3), fauxText(B)]),
+      fauxAssistantMessage([fauxThinking(ROUND3_THOUGHT), fauxText(FINAL_REPLY_TEXT)]),
     ]);
 
     await startNewConversation("@istore 检查主机状态");
@@ -578,7 +675,7 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     expect(
       await waitFor(() => {
         const bubbles = answerBubbles();
-        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(B));
+        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(FINAL_REPLY_TEXT));
       }, 20000),
     ).toBe(true);
 
@@ -586,16 +683,16 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     expect(copyButtons.length).toBeGreaterThan(0);
     await click(copyButtons[copyButtons.length - 1]);
     expect(h.writeText).toHaveBeenCalledTimes(1);
-    expect(h.writeText).toHaveBeenCalledWith(B);
+    expect(h.writeText).toHaveBeenCalledWith(FINAL_REPLY_TEXT);
   });
 
   it("待审批卡片位于过程总卡外部下方：手动折叠过程卡仍可审批并继续完成任务，完成后自动收起", async () => {
-    const h = await setup({ hostSecurityMode: "ask_confirmation" });
+    const h = await setup({ hostSecurityProfile: "guarded" });
     h.faux.setResponses([
       fauxAssistantMessage(
         [
-          fauxThinking(T1),
-          fauxText(A),
+          fauxThinking(ROUND1_THOUGHT),
+          fauxText(INTERMEDIATE_TEXT),
           fauxToolCall(
             "host_exec",
             { host_id: h.host.id, command: "systemctl restart nginx" },
@@ -604,14 +701,14 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
         ],
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage([fauxThinking(T3), fauxText(B)]),
+      fauxAssistantMessage([fauxThinking(ROUND3_THOUGHT), fauxText(FINAL_REPLY_TEXT)]),
     ]);
 
     await startNewConversation("@istore 重启 nginx");
 
     expect(await waitFor(() => Boolean(approvalCard()), 15000)).toBe(true);
     expect(
-      await waitFor(() => Boolean(processCard()?.textContent?.includes(A)), 8000),
+      await waitFor(() => Boolean(processCard()?.textContent?.includes(INTERMEDIATE_TEXT)), 8000),
     ).toBe(true);
     const card = processCard()!;
     const approval = approvalCard()!;
@@ -624,6 +721,8 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     expect(approvalCard()).toBeTruthy();
     expect(buttonByText("允许本次")).toBeTruthy();
     expect(buttonByText("拒绝执行")).toBeTruthy();
+    // 待审批挂起态未落定：底部操作栏不渲染（不提供复制中途文本的入口）
+    expect(container.querySelector('[data-testid="assistant-action-bar"]')).toBeNull();
 
     await click(buttonByText("允许本次"));
     expect(
@@ -631,21 +730,27 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
         const bubbles = answerBubbles();
         return (
           bubbles.length === 1 &&
-          Boolean(bubbles[0].textContent?.includes(B)) &&
+          Boolean(bubbles[0].textContent?.includes(FINAL_REPLY_TEXT)) &&
           processSegments().length === 0
         );
       }, 25000),
     ).toBe(true);
     expect(container.textContent).toContain("思考与执行过程");
+
+    // 落定后才出现底部操作栏，且复制的是最终回复正文
+    const actionBar = container.querySelector('[data-testid="assistant-action-bar"]') as HTMLElement;
+    expect(actionBar).toBeTruthy();
+    await click(actionBar.querySelector('button[title="复制"]') as HTMLElement);
+    expect(h.writeText).toHaveBeenCalledWith(FINAL_REPLY_TEXT);
   });
 
   it("在途刷新重连：轮询得到的在途消息过程卡默认展开、主气泡显示最新非空文本，放行完成后自动收起", async () => {
-    const h = await setup({ hostSecurityMode: "ask_confirmation" });
+    const h = await setup({ hostSecurityProfile: "guarded" });
     h.faux.setResponses([
       fauxAssistantMessage(
         [
-          fauxThinking(T1),
-          fauxText(A),
+          fauxThinking(ROUND1_THOUGHT),
+          fauxText(INTERMEDIATE_TEXT),
           fauxToolCall(
             "host_exec",
             { host_id: h.host.id, command: "systemctl restart nginx" },
@@ -654,7 +759,7 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
         ],
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage([fauxThinking(T3), fauxText(B)]),
+      fauxAssistantMessage([fauxThinking(ROUND3_THOUGHT), fauxText(FINAL_REPLY_TEXT)]),
     ]);
 
     await startNewConversation("@istore 重启 nginx");
@@ -668,10 +773,12 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     expect(await waitFor(() => Boolean(approvalCard()), 15000)).toBe(true);
     expect(await waitFor(() => processSegments().length === 1, 8000)).toBe(true);
     expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeTruthy();
-    expect(processSegments()[0].textContent).toContain(T1);
-    expect(processSegments()[0].textContent).toContain(A);
+    expect(processSegments()[0].textContent).toContain(ROUND1_THOUGHT);
+    expect(processSegments()[0].textContent).toContain(INTERMEDIATE_TEXT);
     expect(processSegments()[0].querySelector('[data-testid="process-tool"]')).toBeTruthy();
-    expect(answerBubble()!.textContent).toContain(A);
+    expect(answerBubble()!.textContent).toContain(INTERMEDIATE_TEXT);
+    // 轮询恢复的待审批在途消息也不渲染底部操作栏
+    expect(container.querySelector('[data-testid="assistant-action-bar"]')).toBeNull();
 
     await click(buttonByText("允许本次"));
     expect(
@@ -679,11 +786,16 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
         const bubbles = answerBubbles();
         return (
           bubbles.length === 1 &&
-          Boolean(bubbles[0].textContent?.includes(B)) &&
+          Boolean(bubbles[0].textContent?.includes(FINAL_REPLY_TEXT)) &&
           processSegments().length === 0
         );
       }, 25000),
     ).toBe(true);
     expect(processCard()!.textContent).toContain("思考与执行过程");
+
+    const actionBar = container.querySelector('[data-testid="assistant-action-bar"]') as HTMLElement;
+    expect(actionBar).toBeTruthy();
+    await click(actionBar.querySelector('button[title="复制"]') as HTMLElement);
+    expect(h.writeText).toHaveBeenCalledWith(FINAL_REPLY_TEXT);
   });
 });

@@ -522,6 +522,35 @@ export const submitToConversation = (
     ...json(data),
   })
 
+/** 一次模型生成请求在 `data.output` 里的产出（与 runtime 侧 `GenerationSpanOutput` 对齐）。 */
+export interface GenerationSpanOutput {
+  thought?: string
+  tool_calls?: Array<{ id: string; name: string; arguments: unknown }>
+  content?: string
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+}
+
+type LiveBlock =
+  | { kind: 'thought' | 'answer'; text: string }
+  | { kind: 'toolcall'; call: { id: string; name: string; arguments: unknown } }
+
+/** 将模型消息里的单个内容块映射为在飞块（`loadBlocks` 与 `applyChanges` 共用）。 */
+function toLiveBlock(block: any): LiveBlock | null {
+  if (block?.type === 'thinking') {
+    return { kind: 'thought', text: typeof block.thinking === 'string' ? block.thinking : '' }
+  }
+  if (block?.type === 'text') {
+    return { kind: 'answer', text: typeof block.text === 'string' ? block.text : '' }
+  }
+  if (block?.type === 'toolCall') {
+    return {
+      kind: 'toolcall',
+      call: { id: block.id ?? '', name: block.name, arguments: block.arguments },
+    }
+  }
+  return null
+}
+
 /**
  * 将 pi-durable 的 partial 事件归约为增量文本。
  *
@@ -534,9 +563,6 @@ export function createStreamTextReconciler() {
   // 运行态底部主气泡：始终保留「截至当前有返回非空 text 的模型请求中最新那一条」的 text。
   // 中途请求（含工具调用）的 text 归档进过程卡片后仍保留在这里，直到后续请求吐出新的非空 text。
   let committedAnswer = ''
-  type LiveBlock =
-    | { kind: 'thought' | 'answer'; text: string }
-    | { kind: 'toolcall'; call: { id: string; name: string; arguments: unknown } }
   const live = new Map<number, LiveBlock>()
   let renderedThought = ''
   let renderedAnswer = ''
@@ -558,10 +584,6 @@ export function createStreamTextReconciler() {
     }
     return calls
   }
-  const toolCallBlock = (block: any): LiveBlock | null =>
-    block?.type === 'toolCall'
-      ? { kind: 'toolcall', call: { id: block.id ?? '', name: block.name, arguments: block.arguments } }
-      : null
   /** 用一条权威消息重置在飞块（`snapshot` / `message_start` / `block` / `message` / `message_end`）。 */
   const loadBlocks = (message: any) => {
     live.clear()
@@ -569,14 +591,8 @@ export function createStreamTextReconciler() {
     if (message?.role !== undefined && message.role !== 'assistant') return
     const blocks = Array.isArray(message?.content) ? message.content : []
     blocks.forEach((block: any, index: number) => {
-      if (block.type === 'thinking' && typeof block.thinking === 'string') {
-        live.set(index, { kind: 'thought', text: block.thinking })
-      } else if (block.type === 'text' && typeof block.text === 'string') {
-        live.set(index, { kind: 'answer', text: block.text })
-      } else {
-        const tool = toolCallBlock(block)
-        if (tool) live.set(index, tool)
-      }
+      const mapped = toLiveBlock(block)
+      if (mapped) live.set(index, mapped)
     })
   }
 
@@ -594,17 +610,10 @@ export function createStreamTextReconciler() {
           const kind = ch.type === 'thinking_start' ? 'thought' : 'answer'
           const text = (kind === 'thought' ? ch.block?.thinking : ch.block?.text) ?? ''
           live.set(ch.contentIndex, { kind, text })
-        } else if (ch.type === 'toolcall_start') {
-          const tool = toolCallBlock(ch.block)
-          if (tool) live.set(ch.contentIndex, tool)
-        } else if (ch.type === 'block') {
-          if (ch.block?.type === 'thinking') live.set(ch.contentIndex, { kind: 'thought', text: ch.block.thinking ?? '' })
-          else if (ch.block?.type === 'text') live.set(ch.contentIndex, { kind: 'answer', text: ch.block.text ?? '' })
-          else {
-            const tool = toolCallBlock(ch.block)
-            if (tool) live.set(ch.contentIndex, tool)
-            else live.delete(ch.contentIndex)
-          }
+        } else if (ch.type === 'toolcall_start' || ch.type === 'block') {
+          const mapped = toLiveBlock(ch.block)
+          if (mapped) live.set(ch.contentIndex, mapped)
+          else if (ch.type === 'block') live.delete(ch.contentIndex)
         } else if (ch.type === 'message') {
           loadBlocks(ch.message)
         }
@@ -616,8 +625,9 @@ export function createStreamTextReconciler() {
         committed && current ? `${committed}${sep}${current}` : committed + current
       const wantThought = turn(committedThought, liveText('thought'), '\n\n')
       // 跨轮不拼接：在飞请求有非空 text 就用它（首个非空字整体覆盖旧请求文本），
-      // 否则（在飞请求只思考/只调工具、尚未吐字）继续保留上一条非空请求的 text。
-      const wantAnswer = liveText('answer') || committedAnswer
+      // 否则（在飞请求只思考/只调工具/只吐纯空白、尚未吐字）继续保留上一条非空请求的 text。
+      const liveAnswer = liveText('answer')
+      const wantAnswer = liveAnswer.trim().length > 0 ? liveAnswer : committedAnswer
       for (const [kind, want, rendered] of [
         ['thought', wantThought, renderedThought],
         ['answer', wantAnswer, renderedAnswer],
@@ -639,12 +649,12 @@ export function createStreamTextReconciler() {
     },
     /** 当前在飞 generation 轮次的实时输出快照（供流式 trace_span 展示）。 */
     currentTurnOutput(
-      usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null,
-    ): Record<string, unknown> | null {
+      usage?: GenerationSpanOutput['usage'] | null,
+    ): GenerationSpanOutput | null {
       const thought = liveText('thought').trim()
       const content = liveText('answer').trim()
       const toolCalls = liveToolCalls()
-      const out: Record<string, unknown> = {}
+      const out: GenerationSpanOutput = {}
       if (thought) out.thought = thought
       // 一旦在飞请求出现 toolCall，立即标记该请求的 text 已归档为「中途过渡文本」。
       if (toolCalls.length > 0) out.tool_calls = toolCalls
@@ -791,7 +801,7 @@ function buildCompletedGenerationSpan(
   const endedMs = startedMs + durationMs
   const thought = thinkingParts.join('\n\n').trim()
   const content = textParts.join('\n').trim()
-  const genOutput: Record<string, unknown> = {}
+  const genOutput: GenerationSpanOutput = {}
   if (thought) genOutput.thought = thought
   if (toolCalls.length > 0) genOutput.tool_calls = toolCalls
   if (content) genOutput.content = content
@@ -1017,10 +1027,7 @@ export async function* streamAgentChat(
               Array.isArray(snap?.tools) && snap.tools.some((t: any) => t.status !== 'done')
             if (snap?.generation || (snap?.run && !hasRunningTools)) {
               const partialMsg = snap?.generation?.message
-              if (partialMsg) {
-                text.loadBlocks(partialMsg)
-                yield* text.reconcile()
-              }
+              if (partialMsg) text.loadBlocks(partialMsg)
               activeGenSpanId = `gen_stream_${++genCounter}`
               activeGenStartMs =
                 typeof partialMsg?.timestamp === 'number' ? partialMsg.timestamp : Date.now()
@@ -1033,6 +1040,7 @@ export async function* streamAgentChat(
                   ? { prompt_tokens: inp, completion_tokens: out, total_tokens: tot }
                   : null
               const liveOut = text.currentTurnOutput(usage)
+              // 先发在飞 generation span 再吐出文本增量：同一批次已有分段，避免首帧幽灵分段闪烁。
               yield {
                 type: 'trace_span',
                 phase: 'start',
@@ -1051,6 +1059,7 @@ export async function* streamAgentChat(
                   },
                 },
               }
+              if (partialMsg) yield* text.reconcile()
               if (snap?.generation?.retry) {
                 yield {
                   type: 'retry_status',
@@ -1132,7 +1141,6 @@ export async function* streamAgentChat(
             }
           } else if (ev.type === 'message_start') {
             text.loadBlocks(ev.message)
-            yield* text.reconcile()
             if (ev.message?.role === 'assistant') {
               if (!activeGenSpanId) {
                 activeGenSpanId = `gen_stream_${++genCounter}`
@@ -1150,6 +1158,7 @@ export async function* streamAgentChat(
                   ? { prompt_tokens: inp, completion_tokens: out, total_tokens: tot }
                   : null
               const liveOut = text.currentTurnOutput(usage)
+              // 先发在飞 generation span 再吐出文本增量：同一批次已有分段，避免首帧幽灵分段闪烁。
               yield {
                 type: 'trace_span',
                 phase: 'start',
@@ -1169,9 +1178,9 @@ export async function* streamAgentChat(
                 },
               }
             }
+            yield* text.reconcile()
           } else if (ev.type === 'message_update' && Array.isArray(ev.changes)) {
             text.applyChanges(ev.changes)
-            yield* text.reconcile()
             if (activeGenSpanId) {
               const inp = Number(ev.usage?.input ?? 0)
               const out = Number(ev.usage?.output ?? 0)
@@ -1202,6 +1211,7 @@ export async function* streamAgentChat(
                 }
               }
             }
+            yield* text.reconcile()
           } else if (ev.type === 'message_end') {
             const entry = ev.entry
             if (entry?.kind === 'pi.system' || entry?.kind === 'pi.user') {
