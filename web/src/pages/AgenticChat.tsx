@@ -1470,7 +1470,7 @@ function ChatMessageItem({
             </div>
           ) : (
             <div className="flex flex-col items-end gap-1">
-              <div className="bg-primary text-primary-foreground px-4 py-2.5 rounded-2xl rounded-tr-sm text-sm whitespace-pre-wrap">
+              <div className="bg-primary text-primary-foreground px-4 py-2.5 rounded-2xl rounded-tr-sm text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
                 {msg.content}
               </div>
               <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground pt-0.5">
@@ -1553,7 +1553,7 @@ function ChatMessageItem({
                   {thoughtExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                 </button>
                 {thoughtExpanded && (
-                  <div className="p-3 pt-1 text-muted-foreground border-t border-primary/10 whitespace-pre-wrap leading-relaxed">
+                  <div className="p-3 pt-1 text-muted-foreground border-t border-primary/10 whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere]">
                     {thought}
                   </div>
                 )}
@@ -1720,7 +1720,7 @@ function StreamingMessageItem({
               {thoughtExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
             </button>
             {thoughtExpanded && (
-              <div className="p-3 pt-1 text-muted-foreground border-t border-primary/10 whitespace-pre-wrap leading-relaxed">
+              <div className="p-3 pt-1 text-muted-foreground border-t border-primary/10 whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere]">
                 {state.thought}
               </div>
             )}
