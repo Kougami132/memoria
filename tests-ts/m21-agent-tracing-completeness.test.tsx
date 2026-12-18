@@ -305,7 +305,7 @@ describe("Agent Tracing 完整性回归测试（LLM generation、新工具映射
     }
   });
 
-  it("4) 前端 AgenticChat：应正确展示 LLM 推理与决策、新工具中文名称（如 kb_search -> 检索知识库内容）与子智能体内部步骤", async () => {
+  it("4) 前端 AgenticChat：统一过程卡展示单轮元信息、新工具中文名称（如 kb_search -> 检索知识库内容）与子智能体内部步骤", async () => {
     vi.spyOn(api, "listAgentSessions").mockResolvedValue([
       { id: "s1", title: "测试轨迹显示", thinkingLevel: "medium", scope: undefined } as any,
     ]);
@@ -400,9 +400,9 @@ describe("Agent Tracing 完整性回归测试（LLM generation、新工具映射
         await new Promise((r) => setTimeout(r, 50));
       });
 
-      // 点击展开「执行轨迹与工具调用 (3 个步骤)」
+      // 点击展开统一「思考与执行过程」总卡
       const traceBtn = [...container.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("执行轨迹与工具调用"),
+        b.textContent?.includes("思考与执行过程"),
       );
       expect(traceBtn).toBeTruthy();
       await act(async () => {
@@ -410,7 +410,11 @@ describe("Agent Tracing 完整性回归测试（LLM generation、新工具映射
       });
 
       const html = container.textContent || "";
-      expect(html).toContain("LLM 推理与决策 (deepseek-chat)");
+      // 旧版「LLM 推理与决策」重型卡片行已淘汰，改为段首轻量模型元信息
+      expect(html).not.toContain("LLM 推理与决策");
+      expect(html).toContain("deepseek-chat");
+      // 无 generation 思考块时仍兼容展示 summary.reasoning 思考文本
+      expect(html).toContain("先查配置再看主机");
       expect(html).toContain("检索知识库内容");
       expect(html).toContain("远程执行受控命令");
       expect(html).toContain("KnowledgeAgent");

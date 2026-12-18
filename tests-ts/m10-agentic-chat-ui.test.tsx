@@ -264,7 +264,7 @@ describe("AgenticChat 跨会话状态隔离", () => {
     expect(byText("助手正在思考与响应中，请稍候...")).toBeNull();
   });
 
-  it("回到仍在运行的 A 会话后，展开 CoT 不应被轮询重建自动收起", async () => {
+  it("回到仍在运行的 A 会话后，过程总卡展开状态不应被轮询重建重置", async () => {
     h.state.messages = {
       s1: [{ id: "msg_1", session_id: "s1", role: "user", content: "A 的提问", created_at: "", sources: [] }],
     };
@@ -297,22 +297,32 @@ describe("AgenticChat 跨会话状态隔离", () => {
     });
 
     renderChat("/agentic-chat/s1");
-    const header = await waitForText("模型思考过程 (CoT)");
-    await click(header);
-    await waitForText("A-思考中");
+    // 在途消息的过程总卡默认展开，思维链文本立即可见
+    const thinking = () => container.querySelector('[data-testid="process-thinking"]');
+    const started = Date.now();
+    while (!thinking() && Date.now() - started < 3000) await flush();
+    expect(thinking()!.textContent).toContain("A-思考中");
 
     // 等待轮询把消息列表刷新至少两次（轮询间隔 1.5s）
-    const started = Date.now();
-    while (getMessages.mock.calls.length < 3 && Date.now() - started < 6000) {
+    const pollStarted = Date.now();
+    while (getMessages.mock.calls.length < 3 && Date.now() - pollStarted < 6000) {
       await flush();
     }
     expect(getMessages.mock.calls.length).toBeGreaterThanOrEqual(3);
 
     // 展开状态必须活过轮询刷新
-    const expanded = [...container.querySelectorAll("div")].some((el) =>
-      el.className.includes("border-primary/10") && el.textContent?.includes("A-思考中"),
-    );
-    expect(expanded).toBe(true);
+    expect(thinking()!.textContent).toContain("A-思考中");
+
+    // 用户手动收起后，轮询刷新不得把它自动重新展开
+    await click(container.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+    expect(thinking()).toBeNull();
+    const callsBefore = getMessages.mock.calls.length;
+    const collapseStarted = Date.now();
+    while (getMessages.mock.calls.length < callsBefore + 2 && Date.now() - collapseStarted < 6000) {
+      await flush();
+    }
+    expect(getMessages.mock.calls.length).toBeGreaterThanOrEqual(callsBefore + 2);
+    expect(thinking()).toBeNull();
   });
 
   it("发送消息后立即显示等待占位气泡，新会话路由跳转不闪空用户消息，且自动重试期间展示重试提示", async () => {

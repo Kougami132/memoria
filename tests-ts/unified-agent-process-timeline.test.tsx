@@ -1,0 +1,689 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import type { Root } from "react-dom/client";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxThinking,
+  fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
+import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
+import { AppDatabase } from "../src/db/database.ts";
+import { createApp } from "../src/server/app.ts";
+import { AgenticChat } from "../web/src/pages/AgenticChat.tsx";
+
+// 工单 02：Web「思考与执行过程」统一时序折叠卡片 —— 全栈 JSDOM 集成测试。
+// 唯一接缝：`globalThis.fetch` 直连内存 `createApp(runtime).request`（真实 HTTP + SSE），
+// 底层只替换外部模型网络边界（fauxProvider）与 SSH 传输边界（hostRunner）。
+
+declare global {
+  // eslint-disable-next-line no-var
+  var IS_REACT_ACT_ENVIRONMENT: boolean;
+}
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+const T1 = "第一轮：需要先看运行时间。";
+const T2 = "第二轮：再确认一下负载情况。";
+const T3 = "第三轮：信息齐了，可以给出结论。";
+const A = "我先在受控主机上确认一下运行状态。";
+const B = "主机已连续运行三十八天，负载一切正常。";
+
+interface Gate {
+  started: boolean;
+  wait: Promise<void>;
+  release: () => void;
+}
+
+function makeGate(): Gate {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    started: false,
+    wait,
+    release: () => release(),
+  };
+}
+
+interface Harness {
+  db: AppDatabase;
+  faux: ReturnType<typeof fauxProvider>;
+  runtime: MemoriaAgentRuntime;
+  host: any;
+  gates: Gate[];
+  writeText: ReturnType<typeof vi.fn>;
+}
+
+let container: HTMLDivElement;
+let root: Root | null = null;
+let activeHarness: Harness | null = null;
+let restoreFetch: (() => void) | null = null;
+
+async function setup(
+  options: {
+    hostSecurityMode?: "unrestricted" | "ask_confirmation" | "read_only";
+    gates?: number;
+    tokensPerSecond?: number;
+  } = {},
+): Promise<Harness> {
+  const db = new AppDatabase(":memory:");
+  const faux = fauxProvider({
+    provider: "faux",
+    models: [{ id: "faux-reasoner", name: "Faux Reasoner", reasoning: true }],
+    ...(options.tokensPerSecond
+      ? { tokensPerSecond: options.tokensPerSecond, tokenSize: { min: 2, max: 4 } }
+      : {}),
+  });
+  const gates = Array.from({ length: options.gates ?? 0 }, () => makeGate());
+  let executions = 0;
+  const runtime = await MemoriaAgentRuntime.create({
+    db,
+    customProviders: [faux.provider],
+    hostRunner: async (host: any, command: string) => {
+      const gate = gates[executions++];
+      if (gate) {
+        gate.started = true;
+        await gate.wait;
+      }
+      return { exitCode: 0, stdout: `[${host.name}] OK: ${command}`, stderr: "" };
+    },
+  });
+  db.setSetting("default_provider", "faux");
+  db.setSetting("llm_model", "faux-reasoner");
+  const app = createApp(runtime);
+  const host = runtime.hostManager.createHost({
+    name: "istore",
+    host: "10.0.0.1",
+    username: "root",
+    auth_type: "password",
+    credential: "secret",
+    security_mode: options.hostSecurityMode ?? "unrestricted",
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = ((input: any, init?: RequestInit) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    // jsdom 的 AbortSignal 不是 Node undici 的 AbortSignal 实例，桥接时去掉 signal。
+    const { signal: _signal, ...rest } = init ?? {};
+    return app.request(url, rest);
+  }) as any;
+  restoreFetch = () => {
+    globalThis.fetch = origFetch;
+  };
+
+  Element.prototype.scrollIntoView = vi.fn();
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+  activeHarness = { db, faux, runtime, host, gates, writeText };
+  return activeHarness;
+}
+
+function mount(path: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
+            <Route path="/agentic-chat" element={<AgenticChat />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  });
+}
+
+function unmount() {
+  act(() => root?.unmount());
+  root = null;
+  container?.remove();
+}
+
+afterEach(async () => {
+  unmount();
+  restoreFetch?.();
+  restoreFetch = null;
+  const harness = activeHarness;
+  activeHarness = null;
+  if (harness) {
+    // 用例失败时可能有工具被闸门挂住：先放行，避免 runtime.close() 无限等待。
+    for (const gate of harness.gates) gate.release();
+    await harness.runtime.close();
+  }
+  vi.restoreAllMocks();
+});
+
+const flush = async (ms = 0) => {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, ms));
+  });
+};
+
+async function waitFor(check: () => boolean, timeout = 8000): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    if (check()) return true;
+    await flush(15);
+  }
+  return check();
+}
+
+function byText(text: string): HTMLElement | null {
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let best: HTMLElement | null = null;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (node.textContent?.trim() === text && node.parentElement) best = node.parentElement;
+  }
+  return best;
+}
+
+const click = async (el: HTMLElement | null) => {
+  expect(el).toBeTruthy();
+  await act(async () => {
+    el!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+};
+
+async function typeInto(el: HTMLTextAreaElement | HTMLInputElement, value: string) {
+  const proto =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function submitMainForm() {
+  const form = container.querySelector("form")!;
+  await act(async () => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await flush();
+}
+
+const processCard = () =>
+  container.querySelector('[data-testid="process-card"]') as HTMLElement | null;
+
+/** 只取过程总卡内的顶层分段（不含子智能体工具卡内部的嵌套分段）。 */
+const processSegments = () =>
+  [
+    ...(processCard()?.querySelectorAll(
+      '[data-testid="process-card-body"] > [data-testid="process-segment"]',
+    ) ?? []),
+  ] as HTMLElement[];
+
+const processLayers = (segment: HTMLElement) =>
+  [
+    ...segment.querySelectorAll(
+      '[data-testid="process-thinking"], [data-testid="process-mid-text"], [data-testid="process-tool"]',
+    ),
+  ]
+    .filter((el) => el.closest('[data-testid="process-segment"]') === segment)
+    .map((el) => el.getAttribute("data-testid"));
+
+const answerBubbles = () =>
+  [...container.querySelectorAll('[data-testid="assistant-answer"]')] as HTMLElement[];
+const answerBubble = () => {
+  const bubbles = answerBubbles();
+  return bubbles[bubbles.length - 1] ?? null;
+};
+
+const errorBanners = () =>
+  [...container.querySelectorAll('[data-testid="assistant-error"]')] as HTMLElement[];
+
+const approvalCard = () =>
+  container.querySelector('[data-testid="approval-card"]') as HTMLElement | null;
+
+const buttonByText = (text: string) =>
+  ([...container.querySelectorAll("button")].find((b) =>
+    b.textContent?.includes(text),
+  ) ?? null) as HTMLElement | null;
+
+async function startNewConversation(prompt: string) {
+  mount("/agentic-chat");
+  // 等设置查询落地（模型选择器已切到 faux），否则发送时会带上过时的 default 渠道。
+  expect(
+    await waitFor(
+      () => (container.querySelector("select") as HTMLSelectElement | null)?.value === "faux::faux-reasoner",
+      10000,
+    ),
+  ).toBe(true);
+  await typeInto(container.querySelector("textarea")!, prompt);
+  await submitMainForm();
+}
+
+describe("工单 02：统一「思考与执行过程」时序折叠卡片", () => {
+  it("三轮工具循环：流式期间过程卡展开且主气泡保留最新文本，完成后自动收起并可按 3 段贯通分隔核验四层元素", async () => {
+    const h = await setup({ gates: 2 });
+    h.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking(T1),
+          fauxText(A),
+          fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_r1" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(
+        [
+          fauxThinking(T2),
+          fauxToolCall(
+            "host_exec",
+            { host_id: h.host.id, command: "cat /proc/loadavg" },
+            { id: "call_r2" },
+          ),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxThinking(T3), fauxText(B)]),
+    ]);
+
+    await startNewConversation("@istore 检查主机状态");
+
+    // 1) 第 1 轮工具执行中：过程总卡默认展开，第 1 段按思考 → 中途文本 → 工具子卡片排列，主气泡实时显示 A
+    expect(await waitFor(() => h.gates[0].started, 12000)).toBe(true);
+    expect(
+      await waitFor(() => {
+        const segment = processSegments()[0];
+        return Boolean(
+          segment &&
+            segment.textContent?.includes(T1) &&
+            segment.textContent?.includes(A) &&
+            segment.textContent?.includes("远程执行受控命令"),
+        );
+      }, 8000),
+    ).toBe(true);
+    expect(processCard()!.textContent).toContain("思考与执行过程");
+    expect(processLayers(processSegments()[0])).toEqual([
+      "process-thinking",
+      "process-mid-text",
+      "process-tool",
+    ]);
+    expect(answerBubble()!.textContent).toContain(A);
+    expect(container.textContent).not.toContain("模型思考过程 (CoT)");
+    expect(container.textContent).not.toContain("执行轨迹与工具调用");
+    expect(container.textContent).not.toContain("LLM 推理与决策");
+
+    // 2) 第 2 轮仅思考 + 工具（无中途文本）：主气泡继续保留 A 不清空
+    h.gates[0].release();
+    expect(await waitFor(() => h.gates[1].started, 12000)).toBe(true);
+    expect(
+      await waitFor(() => {
+        const segments = processSegments();
+        return (
+          segments.length === 2 &&
+          Boolean(segments[1].textContent?.includes(T2)) &&
+          Boolean(segments[1].querySelector('[data-testid="process-tool"]'))
+        );
+      }, 8000),
+    ).toBe(true);
+    expect(processSegments()[1].querySelector('[data-testid="process-mid-text"]')).toBeNull();
+    expect(answerBubble()!.textContent).toContain(A);
+
+    // 3) 第 3 轮吐最终回复 B：完成后过程总卡自动收起为单行摘要顶栏，主气泡只留 B
+    h.gates[1].release();
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return (
+          bubbles.length === 1 &&
+          Boolean(bubbles[0].textContent?.includes(B)) &&
+          processSegments().length === 0
+        );
+      }, 20000),
+    ).toBe(true);
+
+    const bubble = answerBubble()!;
+    expect(bubble.textContent).toContain(B);
+    expect(bubble.textContent).not.toContain(A);
+
+    const card = processCard()!;
+    expect(card.textContent).toContain("思考与执行过程");
+    expect(card.textContent).toContain("tokens");
+    expect(card.querySelector('[data-testid="process-card-body"]')).toBeNull();
+
+    // 手动点开：3 段 + 2 条贯通卡片左右边缘的 1px 分隔线
+    await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+    const segments = processSegments();
+    expect(segments).toHaveLength(3);
+    const dividers = [...card.querySelectorAll('[data-testid="process-segment-divider"]')];
+    expect(dividers).toHaveLength(2);
+    const body = card.querySelector('[data-testid="process-card-body"]') as HTMLElement;
+    expect(body.className).not.toMatch(/\bpx-|\bp-/);
+    for (const divider of dividers) {
+      expect(divider.parentElement).toBe(body);
+      expect(divider.className).toContain("border-t");
+    }
+
+    // 第 1 段：元信息 → 左竖线思考 → Markdown 中途文本 → 工具子卡片
+    expect(processLayers(segments[0])).toEqual([
+      "process-thinking",
+      "process-mid-text",
+      "process-tool",
+    ]);
+    expect(segments[0].textContent).toContain(T1);
+    expect(segments[0].textContent).toContain(A);
+    expect(segments[0].textContent).toContain("远程执行受控命令");
+    // 第 2 段：无空白文本块，思考后直接接工具子卡片
+    expect(processLayers(segments[1])).toEqual(["process-thinking", "process-tool"]);
+    expect(segments[1].textContent).toContain(T2);
+    // 第 3 段：只展示元信息与最终轮思考，绝不重复渲染最终回复 B
+    expect(processLayers(segments[2])).toEqual(["process-thinking"]);
+    expect(segments[2].textContent).toContain(T3);
+    expect(segments[2].textContent).not.toContain(B);
+    expect(card.textContent).not.toContain(B);
+
+    // 查看上下文：默认收起，点开后原地展开该轮原始输入上下文与 Token 明细
+    const contextToggle = segments[0].querySelector(
+      '[data-testid="process-context-toggle"]',
+    ) as HTMLElement;
+    expect(contextToggle.textContent).toContain("查看上下文");
+    expect(segments[0].querySelector('[data-testid="process-context-drawer"]')).toBeNull();
+    await click(contextToggle);
+    const drawer = segments[0].querySelector('[data-testid="process-context-drawer"]') as HTMLElement;
+    expect(drawer.textContent).toContain("输入 (Prompt)");
+    expect(drawer.textContent).toContain("输出 (Completion)");
+    expect(drawer.textContent).toContain("检查主机状态");
+    expect(container.textContent).not.toContain("LLM 推理与决策");
+
+    // 工具子卡片可原地展开入参与输出
+    const toolCard = segments[0].querySelector('[data-testid="process-tool"]') as HTMLElement;
+    await click(toolCard.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
+    expect(toolCard.textContent).toContain("OK: uptime");
+  });
+
+  it("delegate_subagent：子智能体内部轨迹复用同一套按请求分段的统一过程视图", async () => {
+    const h = await setup();
+    const kb = h.db.createKB({ name: "架构文档库", description: "系统架构" });
+    await h.runtime.pipeline.ingest({
+      kbId: kb.id,
+      filename: "redis-ha.md",
+      contentBuffer: Buffer.from("Redis 哨兵模式故障转移超时时间默认为 30 秒。"),
+      source: "upload",
+    });
+    h.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking("委派子智能体检索 Redis 哨兵配置"),
+          fauxToolCall(
+            "delegate_subagent",
+            { task: "检索 Redis 哨兵故障转移超时时间" },
+            { id: "call_sub" },
+          ),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(
+        [
+          fauxThinking("子智能体思考：先查知识库"),
+          fauxText("子智能体中途说明：正在检索知识库。"),
+          fauxToolCall("kb_search", { query: "Redis 哨兵 故障转移 超时" }, { id: "sub_call_kb" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([
+        fauxThinking("子智能体收尾思考"),
+        fauxText("子智能体结论：默认超时为 30 秒。"),
+      ]),
+      fauxAssistantMessage([
+        fauxThinking("父智能体收尾思考"),
+        fauxText("父智能体最终回复：Redis 哨兵默认故障转移超时为 30 秒。"),
+      ]),
+    ]);
+
+    await startNewConversation("@架构文档库 Redis 哨兵故障转移超时是多久？");
+
+    const finalReply = "父智能体最终回复：Redis 哨兵默认故障转移超时为 30 秒。";
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return (
+          bubbles.length === 1 &&
+          Boolean(bubbles[0].textContent?.includes(finalReply)) &&
+          processSegments().length === 0
+        );
+      }, 25000),
+    ).toBe(true);
+
+    const card = processCard()!;
+    await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+    // 父会话末段不重复渲染最终回复正文
+    expect(card.textContent).not.toContain(finalReply);
+
+    const subTool = [...card.querySelectorAll('[data-testid="process-tool"]')].find((el) =>
+      el.textContent?.includes("委派子智能体深入处理"),
+    ) as HTMLElement | undefined;
+    expect(subTool).toBeTruthy();
+    await click(subTool!.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
+
+    const nested = [...subTool!.querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[];
+    expect(nested).toHaveLength(2);
+    expect(subTool!.querySelectorAll('[data-testid="process-segment-divider"]')).toHaveLength(1);
+    // 子智能体第 1 段：思考 + 中途文本 + 子工具卡片
+    expect(nested[0].textContent).toContain("子智能体思考：先查知识库");
+    expect(nested[0].textContent).toContain("子智能体中途说明：正在检索知识库。");
+    expect(
+      nested[0].querySelector('[data-testid="process-tool"]')!.textContent,
+    ).toContain("检索知识库内容");
+    // 子智能体收尾分段的思考与结论文本都完整可见（区别于主会话顶层末段）
+    expect(nested[1].textContent).toContain("子智能体收尾思考");
+    expect(nested[1].textContent).toContain("子智能体结论：默认超时为 30 秒。");
+    expect(
+      nested[0].querySelector('[data-testid="process-context-toggle"]')?.textContent,
+    ).toContain("查看上下文");
+    expect(container.textContent).not.toContain("LLM 推理与决策");
+  });
+
+  it("纯单轮直答：完成后保留默认收起的单行过程顶栏，点开可查看 Token 与原始输入上下文", async () => {
+    const h = await setup();
+    h.faux.setResponses([fauxAssistantMessage([fauxText(B)])]);
+
+    await startNewConversation("主机运行多久了");
+
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(B));
+      }, 20000),
+    ).toBe(true);
+
+    const card = processCard()!;
+    expect(card).toBeTruthy();
+    expect(card.textContent).toContain("思考与执行过程");
+    expect(card.querySelector('[data-testid="process-card-body"]')).toBeNull();
+
+    await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+    const segments = processSegments();
+    expect(segments).toHaveLength(1);
+    expect(segments[0].textContent).toContain("tokens");
+    expect(segments[0].querySelector('[data-testid="process-thinking"]')).toBeNull();
+    expect(segments[0].querySelector('[data-testid="process-mid-text"]')).toBeNull();
+    expect(segments[0].textContent).not.toContain(B);
+
+    await click(segments[0].querySelector('[data-testid="process-context-toggle"]') as HTMLElement);
+    const drawer = segments[0].querySelector('[data-testid="process-context-drawer"]') as HTMLElement;
+    expect(drawer.textContent).toContain("输入 (Prompt)");
+    expect(drawer.textContent).toContain("主机运行多久了");
+  });
+
+  it("中途失败：主气泡只展示错误提示，绝不把中途文本冒充最终回复，过程卡仍保留首轮分段", async () => {
+    const h = await setup();
+    h.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking(T1),
+          fauxText(A),
+          fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_f1" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([], {
+        stopReason: "error",
+        errorMessage: "insufficient_quota: upstream model unavailable",
+      }),
+    ]);
+
+    await startNewConversation("@istore 检查主机状态");
+
+    expect(await waitFor(() => errorBanners().length > 0, 20000)).toBe(true);
+    expect(errorBanners().every((el) => !el.textContent?.includes(A))).toBe(true);
+    expect(answerBubbles().every((el) => !el.textContent?.includes(A))).toBe(true);
+
+    const cards = [...container.querySelectorAll('[data-testid="process-card"]')] as HTMLElement[];
+    expect(cards.length).toBeGreaterThan(0);
+    for (const card of cards) {
+      if (!card.querySelector('[data-testid="process-card-body"]')) {
+        await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+      }
+    }
+    const archived = cards.filter(
+      (card) =>
+        card.textContent?.includes(T1) &&
+        card.textContent?.includes(A) &&
+        card.textContent?.includes("远程执行受控命令"),
+    );
+    expect(archived.length).toBeGreaterThan(0);
+  });
+
+  it("复制按钮严格只写入落定后的最终回复正文", async () => {
+    const h = await setup();
+    h.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking(T1),
+          fauxText(A),
+          fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_c1" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxThinking(T3), fauxText(B)]),
+    ]);
+
+    await startNewConversation("@istore 检查主机状态");
+
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(B));
+      }, 20000),
+    ).toBe(true);
+
+    const copyButtons = [...container.querySelectorAll('button[title="复制"]')] as HTMLElement[];
+    expect(copyButtons.length).toBeGreaterThan(0);
+    await click(copyButtons[copyButtons.length - 1]);
+    expect(h.writeText).toHaveBeenCalledTimes(1);
+    expect(h.writeText).toHaveBeenCalledWith(B);
+  });
+
+  it("待审批卡片位于过程总卡外部下方：手动折叠过程卡仍可审批并继续完成任务，完成后自动收起", async () => {
+    const h = await setup({ hostSecurityMode: "ask_confirmation" });
+    h.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking(T1),
+          fauxText(A),
+          fauxToolCall(
+            "host_exec",
+            { host_id: h.host.id, command: "systemctl restart nginx" },
+            { id: "call_a1" },
+          ),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxThinking(T3), fauxText(B)]),
+    ]);
+
+    await startNewConversation("@istore 重启 nginx");
+
+    expect(await waitFor(() => Boolean(approvalCard()), 15000)).toBe(true);
+    expect(
+      await waitFor(() => Boolean(processCard()?.textContent?.includes(A)), 8000),
+    ).toBe(true);
+    const card = processCard()!;
+    const approval = approvalCard()!;
+    expect(card.contains(approval)).toBe(false);
+    expect(card.compareDocumentPosition(approval) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // 手动折叠过程总卡：审批卡片与三态按钮依然完整可见可点
+    await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+    expect(processSegments()).toHaveLength(0);
+    expect(approvalCard()).toBeTruthy();
+    expect(buttonByText("允许本次")).toBeTruthy();
+    expect(buttonByText("拒绝执行")).toBeTruthy();
+
+    await click(buttonByText("允许本次"));
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return (
+          bubbles.length === 1 &&
+          Boolean(bubbles[0].textContent?.includes(B)) &&
+          processSegments().length === 0
+        );
+      }, 25000),
+    ).toBe(true);
+    expect(container.textContent).toContain("思考与执行过程");
+  });
+
+  it("在途刷新重连：轮询得到的在途消息过程卡默认展开、主气泡显示最新非空文本，放行完成后自动收起", async () => {
+    const h = await setup({ hostSecurityMode: "ask_confirmation" });
+    h.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking(T1),
+          fauxText(A),
+          fauxToolCall(
+            "host_exec",
+            { host_id: h.host.id, command: "systemctl restart nginx" },
+            { id: "call_p1" },
+          ),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxThinking(T3), fauxText(B)]),
+    ]);
+
+    await startNewConversation("@istore 重启 nginx");
+    expect(await waitFor(() => Boolean(approvalCard()), 15000)).toBe(true);
+
+    // 模拟浏览器刷新：卸载后只靠 /messages 轮询重新挂载
+    const sessionId = h.db.listConversations()[0].id;
+    unmount();
+    mount(`/agentic-chat/${sessionId}`);
+
+    expect(await waitFor(() => Boolean(approvalCard()), 15000)).toBe(true);
+    expect(await waitFor(() => processSegments().length === 1, 8000)).toBe(true);
+    expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeTruthy();
+    expect(processSegments()[0].textContent).toContain(T1);
+    expect(processSegments()[0].textContent).toContain(A);
+    expect(processSegments()[0].querySelector('[data-testid="process-tool"]')).toBeTruthy();
+    expect(answerBubble()!.textContent).toContain(A);
+
+    await click(buttonByText("允许本次"));
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return (
+          bubbles.length === 1 &&
+          Boolean(bubbles[0].textContent?.includes(B)) &&
+          processSegments().length === 0
+        );
+      }, 25000),
+    ).toBe(true);
+    expect(processCard()!.textContent).toContain("思考与执行过程");
+  });
+});

@@ -11,7 +11,7 @@
 - **持久化状态机 Agent 引擎（`pi-durable` Harness）**：支持多模型渠道切换、思考深度（Thinking Level）控制、类 Skill 的渐进式资源激活（默认零实例知情，支持 `@` 直达或自然语言发现确认后在会话内按需解锁知识库与受控主机）、运行中实时插话（`steer`）、自动上下文压缩（Compaction）与按需派生隔离的子智能体任务（Subagent）。
 - **安全受控的主机运维与基础设施连接器（Host Connector & Remote Execution）**：基于 `ssh2` 连接池与 HTTP CONNECT / SOCKS5 代理隧道，在三档 `HostSecurityProfile` 安全基线、三级指令风险词法评估、输出凭据与连接标识脱敏以及持久化审批/审计闭环约束下，实现对受控服务器的多项目故障诊断与命令执行。
 - **统一双向交互接入层**：
-  - **Web SPA**：React 19 + Tailwind 控制台，基于 `pi-durable` 原生快照+增量流（`watchEvents`）实现断线/刷新无缝重连、输入框 `@` 资源选定、折叠思考、流式工具与子会话追踪。
+  - **Web SPA**：React 19 + Tailwind 控制台，基于 `pi-durable` 原生快照+增量流（`watchEvents`）实现断线/刷新无缝重连、输入框 `@` 资源选定、按模型请求分段的「思考与执行过程」统一时序折叠总卡（在途展开、落定自动收起，子智能体内部轨迹同构复用）与实时跟随最新非空请求文本的运行态主气泡。
   - **QQ 官方 Bot 私聊通道**：基于官方 WebSocket 网关的纯单人私聊（C2C）接入，具备用户白名单、限流熔断、`/new` 会话切换、自然语言资源选定、实时主机审批推送与 Markdown 分片渲染能力。
   - **MCP 主机通道 (`/mcp`)**：面向外部 Coding Agent 的无状态 Streamable HTTP 受控主机网关（见 `ADR-0013`），以可独立吊销的**外部接入凭证**（Bearer 令牌，仅存 SHA-256 单向哈希）鉴权，直接暴露 `list_hosts` / `host_read_log` / `host_exec` 三原语，不经内置对话大模型中转且不签发 `Mcp-Session-Id`，按主机安全画像裁决并对需人工审批的变更操作即时拒绝。
 
