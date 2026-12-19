@@ -19,12 +19,17 @@ import {
   type HostSecurityProfile,
   type McpCredentialPublicView,
   type McpCredentialScopeMode,
+  type ModelConfigItem,
   type ModelProviderConfig,
   type OperationRiskTier,
   type SessionDynamicGrant,
   type SettingsMap,
   type ThinkingLevel,
 } from "../../shared/types.ts";
+import {
+  normalizeProviderModels,
+  type ModelNormalizationContext,
+} from "../agent/model-specs.ts";
 
 // QQBot 审计日志的容量上限：防止网关重连风暴时表无限增长。
 const QQ_LOGS_MAX_ROWS = 5000;
@@ -607,15 +612,12 @@ export class AppDatabase {
     const eff = this.getEffectiveSettings();
     const now = nowIso();
     if (!existing) {
-      const defaultModels = [
+      const defaultModels = this.normalizeModelsForProvider("default", [
         {
           id: eff.llm_model || "deepseek-v4-flash",
           name: eff.llm_model || "deepseek-v4-flash",
-          reasoning: true,
-          contextWindow: 128000,
-          maxTokens: 8192,
         },
-      ];
+      ]);
       this.raw
         .prepare(
           `INSERT INTO model_providers (id, name, protocol, base_url, api_key, enabled, models_json, created_at, updated_at)
@@ -633,6 +635,31 @@ export class AppDatabase {
           now,
         );
     }
+  }
+
+  /** 角色归一化与对话规格保护的共用上下文（历史未分类条目按当前全局嵌入指派归一化）。 */
+  private modelNormalizationContext(providerId: string): ModelNormalizationContext {
+    const eff = this.getEffectiveSettings();
+    const raw = this.getAllRawSettings();
+    return {
+      providerId,
+      embeddingModel: eff.embedding_model,
+      embeddingProvider: eff.embedding_provider,
+      embeddingProviderExplicit: Boolean((raw.embedding_provider ?? "").trim()),
+    };
+  }
+
+  /** 渠道模型条目的统一归一化入口：读取、创建与更新均走同一套角色与参数保护。 */
+  normalizeModelsForProvider(
+    providerId: string,
+    rawModels: unknown,
+    previous?: ModelConfigItem[],
+  ): ModelConfigItem[] {
+    return normalizeProviderModels(
+      rawModels,
+      this.modelNormalizationContext(providerId),
+      previous,
+    );
   }
 
   syncDefaultProviderFromSettings(): void {
@@ -653,7 +680,7 @@ export class AppDatabase {
       models_json: string;
     }>;
     return rows.map((r) => {
-      let models = [];
+      let models: unknown = [];
       try {
         models = JSON.parse(r.models_json);
       } catch {
@@ -668,7 +695,7 @@ export class AppDatabase {
         apiKeyMasked: maskSecret(r.api_key),
         hasApiKey: Boolean(r.api_key),
         enabled: Boolean(r.enabled),
-        models,
+        models: this.normalizeModelsForProvider(r.id, models),
       };
     });
   }
@@ -706,17 +733,19 @@ export class AppDatabase {
         ? (existing?.api_key ?? "")
         : input.apiKey;
     const enabled = input.enabled === undefined ? (existing ? Boolean(existing.enabled) : true) : input.enabled;
+    const existingModels = existing
+      ? (() => {
+          try {
+            return this.normalizeModelsForProvider(id, JSON.parse(existing.models_json));
+          } catch {
+            return [];
+          }
+        })()
+      : [];
     const models =
-      input.models ??
-      (existing
-        ? (() => {
-            try {
-              return JSON.parse(existing.models_json);
-            } catch {
-              return [];
-            }
-          })()
-        : []);
+      input.models === undefined
+        ? existingModels
+        : this.normalizeModelsForProvider(id, input.models, existingModels);
 
     if (existing) {
       this.raw

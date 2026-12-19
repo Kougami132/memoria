@@ -13,6 +13,7 @@ import type {
   ProviderProtocol,
   ThinkingLevel,
 } from "../../shared/types.ts";
+import { inferChatModelSpec } from "./model-specs.ts";
 import type { AppDatabase } from "../db/database.ts";
 
 const protocolPreloads = new Map<ProviderProtocol, Promise<ProviderStreams>>();
@@ -78,7 +79,10 @@ export class ModelsRegistryManager {
 
     for (const p of dbProviders) {
       if (!p.enabled) continue;
-      const modelDefs: Model<any>[] = p.models.map((m) => ({
+      // 严格角色隔离：仅将文本生成模型注册进对话引擎。
+      const chatModels = p.models.filter((m) => m.role !== "embedding");
+      if (chatModels.length === 0) continue;
+      const modelDefs: Model<any>[] = chatModels.map((m) => ({
         id: m.id,
         name: m.name || m.id,
         api: p.protocol,
@@ -88,7 +92,7 @@ export class ModelsRegistryManager {
         input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: m.contextWindow ?? 128000,
-        maxTokens: m.maxTokens ?? 8192,
+        maxTokens: m.maxTokens ?? 16384,
         type: "chat",
       }));
 
@@ -122,15 +126,35 @@ export class ModelsRegistryManager {
     const providers = this.db.listProviders(true);
     const target = providers.find((p) => p.id === providerId);
     if (!target) return;
+    // 动态补录仅在对话生成需要时触发，固定以文本生成模型角色与推断规格补录。
+    if (target.models.some((m) => m.id === modelId)) return;
+    const spec = inferChatModelSpec(modelId);
     target.models.push({
       id: modelId,
       name: modelId,
-      reasoning: true,
-      contextWindow: 128000,
-      maxTokens: 8192,
+      role: "chat",
+      reasoning: spec.reasoning,
+      contextWindow: spec.contextWindow,
+      maxTokens: spec.maxTokens,
     });
     this.db.upsertProvider(target);
     this.reloadFromDb();
+  }
+
+  /** 目标模型未开启思考能力时，无论请求何档位一律钳制为关闭。 */
+  clampThinkingLevelForModel(
+    providerId: string,
+    modelId: string,
+    requested: ThinkingLevel,
+  ): ThinkingLevel {
+    const registered = this.models.getModel(providerId, modelId);
+    if (registered) return registered.reasoning ? requested : "off";
+    const target = this.db
+      .listProviders(true)
+      .find((p) => p.id === providerId)
+      ?.models.find((m) => m.id === modelId);
+    if (target && target.role !== "embedding" && target.reasoning === false) return "off";
+    return requested;
   }
 
   listAvailableModelOptions(): AvailableModelOption[] {
@@ -138,14 +162,21 @@ export class ModelsRegistryManager {
     const out: AvailableModelOption[] = [];
     for (const provider of this.models.getProviders()) {
       for (const m of provider.getModels()) {
+        const reasoning = Boolean(m.reasoning);
         const supported = getSupportedThinkingLevels(m) as ThinkingLevel[];
         out.push({
           provider: provider.id,
           providerName: provider.name,
           modelId: m.id,
           name: m.name || m.id,
-          reasoning: Boolean(m.reasoning),
-          supportedThinkingLevels: supported.length > 0 ? supported : ["off", "low", "medium", "high"],
+          reasoning,
+          supportedThinkingLevels: reasoning
+            ? supported.length > 0
+              ? supported
+              : ["off", "low", "medium", "high"]
+            : ["off"],
+          contextWindow: m.contextWindow ?? 128000,
+          maxTokens: m.maxTokens ?? 16384,
         });
       }
     }

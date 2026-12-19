@@ -6,6 +6,7 @@ import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import type {
   ConversationScope,
+  FetchedModelInfo,
   HostAuditLogItem,
   HostChannelKey,
   HostSecurityMode,
@@ -19,6 +20,8 @@ import type {
   ThinkingLevel,
 } from "../../shared/types.ts";
 import { normalizeOperationRiskTier } from "../../shared/types.ts";
+import { inferChatModelSpec, recommendModelRole } from "../agent/model-specs.ts";
+import { resolveEmbeddingEndpoint } from "../rag/embedder.ts";
 import { maskSecret, type AppDatabase } from "../db/database.ts";
 import { createLogger, resolveLogPath } from "../logging.ts";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
@@ -195,6 +198,9 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     if (typeof body.default_provider === "string" && body.default_provider.trim()) {
       db.setSetting("default_provider", body.default_provider.trim());
     }
+    if (typeof body.embedding_provider === "string" && body.embedding_provider.trim()) {
+      db.setSetting("embedding_provider", body.embedding_provider.trim());
+    }
     if (typeof body.default_thinking_level === "string" && body.default_thinking_level.trim()) {
       db.setSetting("default_thinking_level", body.default_thinking_level.trim());
     }
@@ -243,6 +249,40 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     }
 
     modelsManager.reloadFromDb();
+
+    // 手动输入标识时，按所在指派卡片的角色将新模型补录进对应渠道，保证目录与全局指派自洽。
+    const ensureAssignedModelRegistered = (
+      providerId: string,
+      modelId: string,
+      role: "chat" | "embedding",
+    ): boolean => {
+      const target = db.listProviders(true).find((p) => p.id === providerId);
+      if (!target || target.models.some((m) => m.id === modelId)) return false;
+      target.models.push({ id: modelId, name: modelId, role });
+      db.upsertProvider(target);
+      return true;
+    };
+    const chatAssignmentTouched =
+      typeof body.default_provider === "string" || typeof body.llm_model === "string";
+    const embeddingAssignmentTouched =
+      typeof body.embedding_provider === "string" || typeof body.embedding_model === "string";
+    const assigned = db.getEffectiveSettings();
+    let modelsRegistered = false;
+    if (chatAssignmentTouched && assigned.llm_model) {
+      modelsRegistered =
+        ensureAssignedModelRegistered(assigned.default_provider, assigned.llm_model, "chat") ||
+        modelsRegistered;
+    }
+    if (embeddingAssignmentTouched && assigned.embedding_model) {
+      modelsRegistered =
+        ensureAssignedModelRegistered(
+          assigned.embedding_provider,
+          assigned.embedding_model,
+          "embedding",
+        ) || modelsRegistered;
+    }
+    if (modelsRegistered) modelsManager.reloadFromDb();
+
     const eff = db.getEffectiveSettings();
     return c.json({
       ...eff,
@@ -359,7 +399,19 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
       }
       const data = (await resp.json()) as { data?: Array<{ id: string }> };
       const models = Array.isArray(data?.data) ? data.data.map((m) => m.id) : [];
-      return c.json({ models });
+      const modelInfos: FetchedModelInfo[] = models.map((id) => {
+        const role = recommendModelRole(id);
+        if (role === "embedding") return { id, role };
+        const spec = inferChatModelSpec(id);
+        return {
+          id,
+          role,
+          contextWindow: spec.contextWindow,
+          maxTokens: spec.maxTokens,
+          reasoning: spec.reasoning,
+        };
+      });
+      return c.json({ models, modelInfos });
     } catch (err: any) {
       return c.json({ detail: err?.message || "Failed to fetch models" }, 502);
     }
@@ -432,44 +484,30 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
 
   const handleTestEmbedding = async (c: any) => {
     const body = await c.req.json().catch(() => ({}));
-    const eff = db.getEffectiveSettings();
-    let baseUrl = (
-      body.embedding_base_url ||
-      body.openai_base_url ||
-      body.baseUrl ||
-      eff.embedding_base_url
-    ).replace(/\/+$/, "");
-    let rawKey =
-      body.embedding_api_key && !String(body.embedding_api_key).includes("****")
-        ? body.embedding_api_key
-        : body.api_key && !String(body.api_key).includes("****")
-        ? body.api_key
-        : eff.embedding_api_key;
-
-    const providerId = body.embedding_provider || eff.embedding_provider;
-    if (providerId) {
-      const providers = db.listProviders(true);
-      const match = providers.find((p) => p.id === providerId);
-      if (match?.baseUrl) {
-        baseUrl = match.baseUrl.replace(/\/+$/, "");
-        if (match.apiKey) {
-          rawKey = match.apiKey;
-        }
-      }
-    }
-
-    if (!baseUrl.endsWith("/v1") && !baseUrl.includes("anthropic") && !baseUrl.includes("googleapis")) {
-      baseUrl += "/v1";
-    }
-    const model = body.embedding_model || eff.embedding_model;
+    const unmasked = (value: unknown): string | undefined => {
+      if (typeof value !== "string") return undefined;
+      const trimmed = value.trim();
+      if (!trimmed || trimmed.includes("****") || trimmed === "******") return undefined;
+      return trimmed;
+    };
+    const endpoint = resolveEmbeddingEndpoint(db, {
+      providerId: unmasked(body.embedding_provider),
+      baseUrl:
+        unmasked(body.embedding_base_url) ||
+        unmasked(body.openai_base_url) ||
+        unmasked(body.baseUrl),
+      apiKey: unmasked(body.embedding_api_key) ?? unmasked(body.api_key),
+      model: unmasked(body.embedding_model),
+    });
+    const model = endpoint.model;
 
     const start = Date.now();
     try {
-      const resp = await fetch(`${baseUrl}/embeddings`, {
+      const resp = await fetch(`${endpoint.baseUrl}/embeddings`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(rawKey ? { Authorization: `Bearer ${rawKey}` } : {}),
+          ...(endpoint.apiKey ? { Authorization: `Bearer ${endpoint.apiKey}` } : {}),
         },
         body: JSON.stringify({
           model,

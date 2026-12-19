@@ -297,15 +297,19 @@ export class MemoriaAgentRuntime {
     const eff = this.db.getEffectiveSettings();
     const providerId = params?.modelProvider || eff.default_provider || "default";
     const modelId = params?.modelId || eff.llm_model;
-    const thinkingLevel = params?.thinkingLevel || eff.default_thinking_level || "medium";
+    this.modelsManager.ensureModelRegistered(providerId, modelId);
+    // 目标模型未开启思考能力时，无论请求或全局默认何档位一律钳制为关闭。
+    const thinkingLevel = this.modelsManager.clampThinkingLevelForModel(
+      providerId,
+      modelId,
+      params?.thinkingLevel || eff.default_thinking_level || "medium",
+    );
     const baseScope: ConversationScope = {
       ...DEFAULT_SCOPE,
       webSearch: eff.enable_web_search === "true",
     };
     const scope = this.computeScope(params?.scope, baseScope);
     const channel = params?.channel || "web";
-
-    this.modelsManager.ensureModelRegistered(providerId, modelId);
     const selectedExtensions = resolveExtensionsForScope(scope, this.extensionsBundle);
 
     const conv = await this.harness.createConversation(
@@ -381,11 +385,15 @@ export class MemoriaAgentRuntime {
 
     const nextProvider = patch.modelProvider ?? existing.modelProvider;
     const nextModelId = patch.modelId ?? existing.modelId;
-    const nextThinking = patch.thinkingLevel ?? existing.thinkingLevel;
     // 激活集合只增不减：未显式提供的字段一律沿用会话当前作用域。
     const nextScope: ConversationScope = this.computeScope(patch.scope, existing.scope);
 
     this.modelsManager.ensureModelRegistered(nextProvider, nextModelId);
+    const nextThinking = this.modelsManager.clampThinkingLevelForModel(
+      nextProvider,
+      nextModelId,
+      patch.thinkingLevel ?? existing.thinkingLevel,
+    );
     const selectedExtensions = resolveExtensionsForScope(nextScope, this.extensionsBundle);
 
     await conv.commit(async (tx) => {
@@ -487,6 +495,13 @@ export class MemoriaAgentRuntime {
     const nextModelId = params.modelId || eff.llm_model;
     const modelChanged =
       nextProvider !== summary.modelProvider || nextModelId !== summary.modelId;
+    // 当前生效思考深度：非思考模型无论请求何档位一律钳制为关闭。
+    this.modelsManager.ensureModelRegistered(nextProvider, nextModelId);
+    const effectiveThinking = this.modelsManager.clampThinkingLevelForModel(
+      nextProvider,
+      nextModelId,
+      params.thinkingLevel || summary.thinkingLevel,
+    );
 
     // 存量升级会话（升级前创建，可能未挂载 discovery 扩展）：即便本轮模型未变且未传 scope，
     // 也要在提交前补齐主会话发现工具，无需用户先 `/new` 即可使用 list_* / activate_*。
@@ -496,7 +511,13 @@ export class MemoriaAgentRuntime {
     );
 
     // 首轮模型请求前完成激活配置，确保 `@` 直达激活无需额外的目录查询回合。
-    if (modelChanged || params.thinkingLevel || scopePatch || !hasDiscovery) {
+    if (
+      modelChanged ||
+      params.thinkingLevel ||
+      scopePatch ||
+      !hasDiscovery ||
+      effectiveThinking !== summary.thinkingLevel
+    ) {
       await this.configureConversation(
         summary.id,
         {
