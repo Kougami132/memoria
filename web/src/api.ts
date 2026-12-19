@@ -20,9 +20,13 @@ export type ProviderProtocol =
   | 'anthropic-messages'
   | 'google-generative-ai'
 
+export type ModelRole = 'chat' | 'embedding'
+
 export interface ModelConfigItem {
   id: string
   name?: string
+  /** 模型角色：文本生成模型（`chat`）或向量嵌入模型（`embedding`）。 */
+  role?: ModelRole
   reasoning?: boolean
   contextWindow?: number
   maxTokens?: number
@@ -47,6 +51,19 @@ export interface AvailableModelOption {
   name: string
   reasoning: boolean
   supportedThinkingLevels: ThinkingLevel[]
+  /** 生效的上下文窗口（Token）。 */
+  contextWindow: number
+  /** 生效的单轮最大输出（Token）。 */
+  maxTokens: number
+}
+
+/** 远端模型拉取的富元数据条目：推荐角色与对话推荐规格。 */
+export interface FetchedModelInfo {
+  id: string
+  role: ModelRole
+  contextWindow?: number
+  maxTokens?: number
+  reasoning?: boolean
 }
 
 export type HostSecurityMode = 'read_only' | 'ask_confirmation' | 'unrestricted'
@@ -408,6 +425,8 @@ export const uploadDocument = (kbId: string, file: File) => {
   return req<UploadResult>(`/knowledge-bases/${kbId}/documents`, { method: 'POST', body: fd })
 }
 export const deleteDocument = (docId: string) => req<void>(`/documents/${docId}`, { method: 'DELETE' })
+/** 全部知识库的已入库文档（用于全局嵌入模型变更时的维度兼容提示）。 */
+export const listAllDocs = () => req<Doc[]>('/documents')
 
 // ------------------------------------------------------------------
 // Multi-Model Providers
@@ -1455,7 +1474,7 @@ export const fetchModels = (data?: {
   embedding_base_url?: string
   embedding_api_key?: string
 }) =>
-  req<{ models: string[] }>('/settings/fetch-models', {
+  req<{ models: string[]; modelInfos?: FetchedModelInfo[] }>('/settings/fetch-models', {
     method: 'POST',
     ...json(data || {}),
   })

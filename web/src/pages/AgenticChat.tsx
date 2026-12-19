@@ -4,6 +4,15 @@ import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useParams } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import {
   Check,
   Copy,
   AlertCircle,
@@ -39,6 +48,7 @@ import {
   type MentionTarget,
 } from '@/components/MentionAutocompletePopover'
 import { PROFILE_LABEL as HOST_PROFILE_LABEL, resolveHostProfile, riskTierMeta } from '@/lib/host-security'
+import { formatContextWindow } from '@/lib/model-spec'
 import { MarkdownContent } from '@/components/MarkdownContent'
 import {
   ProcessTimeline,
@@ -860,6 +870,31 @@ export function AgenticChat() {
     messages.some((m) => m.status === 'streaming' || m.status === 'pending_approval' || (m.status === 'approved' && !m.content))
  )
 
+  // 顶栏模型选择器：按模型渠道分组展示文本生成模型，并为每个选项标注紧凑上下文窗口容量。
+  const modelGroups: Array<[string, { providerName: string; models: api.AvailableModelOption[] }]> = []
+  {
+    const byProvider = new Map<string, { providerName: string; models: api.AvailableModelOption[] }>()
+    for (const option of availableModels) {
+      const group = byProvider.get(option.provider) ?? {
+        providerName: option.providerName,
+        models: [],
+      }
+      group.models.push(option)
+      byProvider.set(option.provider, group)
+    }
+    modelGroups.push(...byProvider.entries())
+  }
+  const currentModelOption = availableModels.find(
+    (m) => m.provider === modelProvider && m.modelId === modelId,
+  )
+  const currentModelSupportsReasoning = currentModelOption
+    ? currentModelOption.reasoning !== false
+    : true
+  const effectiveThinkingLevel = currentModelSupportsReasoning ? thinkingLevel : 'off'
+  const currentModelLabel = currentModelOption
+    ? `${currentModelOption.providerName}: ${currentModelOption.name}`
+    : `${modelProvider}: ${modelId || settings?.llm_model || '默认模型'}`
+
   return (
     <div className="flex h-full bg-background">
       {/* Session Sidebar */}
@@ -955,52 +990,99 @@ export function AgenticChat() {
                 <span className="font-semibold text-sm">AI Agent</span>
               </div>
 
-              {/* Model Selector */}
-              <select
+              {/* Model Selector（主题化分组选择器：按渠道分组 + 上下文窗口容量标注） */}
+              <Select
                 value={`${modelProvider}::${modelId}`}
-                onChange={(e) => {
-                  const [prov, mod] = e.target.value.split('::')
+                onValueChange={(val) => {
+                  const [prov, mod] = val.split('::')
                   if (prov && mod) {
                     setModelProvider(prov)
                     setModelId(mod)
                     void persistConversationConfig({ modelProvider: prov, modelId: mod })
                   }
                 }}
-                className="text-xs rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-foreground outline-none focus:ring-1 focus:ring-primary"
-                title="选择会话模型"
               >
-                {availableModels.length > 0 ? (
-                  availableModels.map((m) => (
-                    <option key={`${m.provider}::${m.modelId}`} value={`${m.provider}::${m.modelId}`}>
-                      {m.providerName}: {m.name}
-                    </option>
-                  ))
-                ) : (
-                  <option value={`${modelProvider}::${modelId || settings?.llm_model || 'default'}`}>
-                    {modelId || settings?.llm_model || '默认模型'}
-                  </option>
-                )}
-              </select>
+                <SelectTrigger
+                  data-testid="model-selector-trigger"
+                  data-value={`${modelProvider}::${modelId}`}
+                  className="h-7 w-auto max-w-[260px] gap-1.5 rounded-lg border-border bg-card px-2.5 py-1 text-xs text-foreground shadow-none hover:bg-accent focus:ring-1 focus:ring-primary"
+                  title="选择会话模型"
+                >
+                  <SelectValue>{currentModelLabel}</SelectValue>
+                </SelectTrigger>
+                <SelectContent className="max-h-80 border-border bg-popover text-popover-foreground">
+                  {modelGroups.length > 0 ? (
+                    modelGroups.map(([providerId, group]) => (
+                      <SelectGroup key={providerId}>
+                        <SelectLabel
+                          data-testid="model-select-group-label"
+                          className="px-2 py-1 text-[11px] font-semibold text-muted-foreground"
+                        >
+                          {group.providerName}
+                        </SelectLabel>
+                        {group.models.map((m) => (
+                          <SelectItem
+                            key={`${m.provider}::${m.modelId}`}
+                            value={`${m.provider}::${m.modelId}`}
+                            className="text-xs"
+                          >
+                            <span className="flex items-center justify-between gap-3">
+                              <span>{m.name}</span>
+                              <span className="text-[10px] text-muted-foreground">
+                                {formatContextWindow(m.contextWindow)}
+                              </span>
+                            </span>
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    ))
+                  ) : (
+                    <SelectGroup>
+                      <SelectLabel
+                        data-testid="model-select-group-label"
+                        className="px-2 py-1 text-[11px] font-semibold text-muted-foreground"
+                      >
+                        当前模型
+                      </SelectLabel>
+                      <SelectItem
+                        value={`${modelProvider}::${modelId || settings?.llm_model || 'default'}`}
+                        className="text-xs"
+                      >
+                        {currentModelLabel}
+                      </SelectItem>
+                    </SelectGroup>
+                  )}
+                </SelectContent>
+              </Select>
 
-              {/* Thinking Level Selector */}
-              <div className="flex items-center gap-1 rounded-lg border border-border bg-muted/30 p-0.5 text-[11px]">
+              {/* Thinking Level Selector（模型未开启思考能力时锁定为关闭并置灰禁用） */}
+              <div className="flex items-center gap-1 rounded-lg border border-border bg-card p-0.5 text-[11px]">
                 <span className="px-1.5 text-muted-foreground">思考:</span>
                 {(['off', 'low', 'medium', 'high'] as const).map((lvl) => {
                   const labels: Record<string, string> = { off: '关', low: '低', medium: '中', high: '高' }
-                  const active = thinkingLevel === lvl
+                  const active = effectiveThinkingLevel === lvl
+                  const disabled = !currentModelSupportsReasoning && lvl !== 'off'
                   return (
                     <button
                       key={lvl}
                       type="button"
+                      disabled={disabled}
+                      aria-pressed={active}
+                      title={
+                        disabled
+                          ? '当前模型未开启思考推理能力，可在系统设置 → 模型服务中调整'
+                          : undefined
+                      }
                       onClick={() => {
+                        if (disabled) return
                         setThinkingLevel(lvl)
                         void persistConversationConfig({ thinkingLevel: lvl })
                       }}
-                      className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
+                      className={`px-2 py-0.5 rounded-md transition-colors ${
                         active
                           ? 'bg-primary text-primary-foreground font-medium'
                           : 'text-muted-foreground hover:text-foreground'
-                      }`}
+                      } ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}
                     >
                       {labels[lvl]}
                     </button>

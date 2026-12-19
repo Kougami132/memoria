@@ -4,6 +4,8 @@
 
 @layer base {
   :root {
+    /* 显式声明原生色彩方案：避免深色模式下原生表单控件与滚动条回退浅色白底。 */
+    color-scheme: light;
     --background: #ffffff;
     --foreground: #0d0d0d;
     --card: #ffffff;
@@ -28,6 +30,7 @@
     --sidebar-border: #ececec;
   }
   .dark {
+    color-scheme: dark;
     --background: #212121;
     --foreground: #ececec;
     --card: #2f2f2f;

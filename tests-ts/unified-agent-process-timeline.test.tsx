@@ -255,10 +255,13 @@ const buttonByText = (text: string) =>
 
 async function startNewConversation(prompt: string) {
   mount("/agentic-chat");
-  // 等设置查询落地（模型选择器已切到 faux），否则发送时会带上过时的 default 渠道。
+  // 等设置查询落地（顶栏主题化模型选择器已切到 faux），否则发送时会带上过时的 default 渠道。
   expect(
     await waitFor(
-      () => (container.querySelector("select") as HTMLSelectElement | null)?.value === "faux::faux-reasoner",
+      () =>
+        container
+          .querySelector('[data-testid="model-selector-trigger"]')
+          ?.getAttribute("data-value") === "faux::faux-reasoner",
       10000,
     ),
   ).toBe(true);

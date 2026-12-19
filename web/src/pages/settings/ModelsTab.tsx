@@ -20,11 +20,21 @@ import {
   X,
   Cpu,
   Download,
-  Search,
   CheckCircle2,
+  AlertTriangle,
 } from 'lucide-react'
 import * as api from '@/api'
-import type { Settings, SettingsUpdate, ProviderProtocol, ThinkingLevel } from '@/api'
+import type {
+  Settings,
+  SettingsUpdate,
+  ProviderProtocol,
+  ThinkingLevel,
+  ModelConfigItem,
+  ModelRole,
+  FetchedModelInfo,
+} from '@/api'
+import { formatContextWindow, modelRole } from '@/lib/model-spec'
+import ModelRoleEditor from './ModelRoleEditor'
 
 type TestState =
   | { status: 'idle' }
@@ -35,7 +45,7 @@ type TestState =
 type FetchState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'ok'; msg: string; models: string[] }
+  | { status: 'ok'; msg: string; models: FetchedModelInfo[] }
   | { status: 'err'; msg: string }
 
 interface ModelsTabProps {
@@ -48,7 +58,20 @@ interface EditingProviderState {
   protocol: ProviderProtocol
   baseUrl: string
   apiKey: string
-  models: string[]
+  models: ModelConfigItem[]
+}
+
+const PROTOCOL_OPTIONS: Array<{ value: ProviderProtocol; label: string }> = [
+  { value: 'openai-completions', label: 'OpenAI Completions (/v1/chat/completions)' },
+  { value: 'openai-responses', label: 'OpenAI Responses (/v1/responses)' },
+  { value: 'anthropic-messages', label: 'Anthropic Messages (Claude 原生协议)' },
+  { value: 'google-generative-ai', label: 'Google Generative AI (Gemini 原生协议)' },
+]
+
+/** 远端拉取响应 → 富元数据候选列表（后端未返回富元数据时按模型标识兜底）。 */
+function toFetchedInfos(res: { models?: string[]; modelInfos?: FetchedModelInfo[] }): FetchedModelInfo[] {
+  if (res.modelInfos?.length) return res.modelInfos
+  return (res.models || []).map((id) => ({ id, role: 'chat' as ModelRole }))
 }
 
 export default function ModelsTab({ settings }: ModelsTabProps) {
@@ -67,22 +90,24 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
     queryFn: api.listProviders,
   })
 
+  // 已入库文档：用于全局嵌入模型变更时的维度兼容提示
+  const { data: docs = [] } = useQuery({
+    queryKey: ['documents'],
+    queryFn: api.listAllDocs,
+  })
+
   // Provider creation state
   const [isAddingProvider, setIsAddingProvider] = useState(false)
   const [newProvName, setNewProvName] = useState('')
   const [newProvProtocol, setNewProvProtocol] = useState<ProviderProtocol>('openai-completions')
   const [newProvBaseUrl, setNewProvBaseUrl] = useState('')
   const [newProvApiKey, setNewProvApiKey] = useState('')
-  const [newProvModels, setNewProvModels] = useState<string[]>([])
-  const [newProvCustomModel, setNewProvCustomModel] = useState('')
+  const [newProvModels, setNewProvModels] = useState<ModelConfigItem[]>([])
   const [newProvFetchState, setNewProvFetchState] = useState<FetchState>({ status: 'idle' })
-  const [newProvSearch, setNewProvSearch] = useState('')
 
   // Provider edit modal state
   const [editingProvider, setEditingProvider] = useState<EditingProviderState | null>(null)
   const [editFetchState, setEditFetchState] = useState<FetchState>({ status: 'idle' })
-  const [editSearch, setEditSearch] = useState('')
-  const [editCustomModel, setEditCustomModel] = useState('')
 
   // Custom manual input toggle states
   const [customChatModel, setCustomChatModel] = useState(false)
@@ -113,6 +138,8 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
 
       await api.updateSettings(payload)
       qc.invalidateQueries({ queryKey: ['settings'] })
+      qc.invalidateQueries({ queryKey: ['providers'] })
+      qc.invalidateQueries({ queryKey: ['available-models'] })
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
     } catch (e: unknown) {
@@ -182,11 +209,11 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
         baseUrl: editingProvider.baseUrl,
         apiKey: editingProvider.apiKey.trim() || undefined,
       })
-      const list = res.models || []
+      const infos = toFetchedInfos(res)
       setEditFetchState({
         status: 'ok',
-        msg: `成功获取到 ${list.length} 个远端模型`,
-        models: list,
+        msg: `成功获取到 ${infos.length} 个远端模型`,
+        models: infos,
       })
     } catch (e: any) {
       setEditFetchState({ status: 'err', msg: `获取模型失败: ${e.message || e}` })
@@ -206,60 +233,20 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
         baseUrl: newProvBaseUrl.trim(),
         apiKey: newProvApiKey.trim() || undefined,
       })
-      const list = res.models || []
+      const infos = toFetchedInfos(res)
       setNewProvFetchState({
         status: 'ok',
-        msg: `成功获取到 ${list.length} 个远端模型`,
-        models: list,
+        msg: `成功获取到 ${infos.length} 个远端模型`,
+        models: infos,
       })
     } catch (e: any) {
       setNewProvFetchState({ status: 'err', msg: `获取模型失败: ${e.message || e}` })
     }
   }
 
-  // Toggle model selection in editing modal
-  const toggleEditModel = (modelId: string) => {
-    if (!editingProvider) return
-    const exists = editingProvider.models.includes(modelId)
-    const nextModels = exists
-      ? editingProvider.models.filter((m) => m !== modelId)
-      : [...editingProvider.models, modelId]
-    setEditingProvider({ ...editingProvider, models: nextModels })
-  }
-
-  // Add custom manual model in editing modal
-  const handleAddEditCustomModel = () => {
-    if (!editingProvider || !editCustomModel.trim()) return
-    const m = editCustomModel.trim()
-    if (!editingProvider.models.includes(m)) {
-      setEditingProvider({ ...editingProvider, models: [...editingProvider.models, m] })
-    }
-    setEditCustomModel('')
-  }
-
-  // Toggle model selection in new provider form
-  const toggleNewProvModel = (modelId: string) => {
-    const exists = newProvModels.includes(modelId)
-    if (exists) {
-      setNewProvModels(newProvModels.filter((m) => m !== modelId))
-    } else {
-      setNewProvModels([...newProvModels, modelId])
-    }
-  }
-
-  const handleAddNewProvCustomModel = () => {
-    const m = newProvCustomModel.trim()
-    if (!m) return
-    if (!newProvModels.includes(m)) {
-      setNewProvModels([...newProvModels, m])
-    }
-    setNewProvCustomModel('')
-  }
-
   // Save new provider
   const handleAddProvider = async () => {
     if (!newProvName.trim() || !newProvBaseUrl.trim()) return
-    const models = newProvModels.map((id) => ({ id, name: id, reasoning: true }))
     try {
       await api.createProvider({
         name: newProvName.trim(),
@@ -267,7 +254,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
         baseUrl: newProvBaseUrl.trim(),
         apiKey: newProvApiKey.trim(),
         enabled: true,
-        models,
+        models: newProvModels,
       })
       setNewProvName('')
       setNewProvBaseUrl('')
@@ -282,10 +269,9 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
     }
   }
 
-  // Save edited provider
+  // Save edited provider（完整保留每个模型条目的角色与自定义容量/思考规格）
   const handleSaveEditProvider = async () => {
     if (!editingProvider || !editingProvider.name.trim() || !editingProvider.baseUrl.trim()) return
-    const models = editingProvider.models.map((id) => ({ id, name: id, reasoning: true }))
 
     try {
       await api.updateProvider(editingProvider.id, {
@@ -293,7 +279,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
         protocol: editingProvider.protocol,
         baseUrl: editingProvider.baseUrl.trim(),
         apiKey: editingProvider.apiKey.trim() || undefined,
-        models,
+        models: editingProvider.models,
       })
       setEditingProvider(null)
       setEditFetchState({ status: 'idle' })
@@ -316,11 +302,21 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
   }
 
   const chatProvider = providers.find((p) => p.id === (form.default_provider || 'default')) || providers[0]
-  const chatModels = chatProvider?.models || []
+  const chatModels = (chatProvider?.models || []).filter((m) => modelRole(m) === 'chat')
 
   const embedProvider =
     providers.find((p) => p.id === (form.embedding_provider || form.default_provider || 'default')) || providers[0]
-  const embedModels = embedProvider?.models || []
+  const embedModels = (embedProvider?.models || []).filter((m) => modelRole(m) === 'embedding')
+
+  const selectedChatModel = chatModels.find((m) => m.id === form.llm_model)
+  const chatModelSupportsReasoning = selectedChatModel ? selectedChatModel.reasoning !== false : true
+
+  const savedEmbedProvider = settings?.embedding_provider || settings?.default_provider || 'default'
+  const savedEmbedModel = settings?.embedding_model ?? ''
+  const embeddingAssignmentChanged =
+    (form.embedding_model ?? '') !== savedEmbedModel ||
+    (form.embedding_provider || form.default_provider || 'default') !== savedEmbedProvider
+  const showEmbeddingDimensionHint = docs.length > 0 && embeddingAssignmentChanged
 
   return (
     <div className="space-y-6">
@@ -334,6 +330,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
         <Button
           onClick={handleSaveAssignments}
           disabled={isSaving}
+          data-testid="save-assignments"
           className="rounded-xl bg-foreground text-background hover:opacity-90 gap-2 shadow-xs cursor-pointer"
         >
           {saved ? <Check className="h-4 w-4 text-emerald-400" /> : <Save className="h-4 w-4" />}
@@ -367,7 +364,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
         <CardContent className="space-y-4">
           {/* 新增厂商内联表单 */}
           {isAddingProvider && (
-            <div className="p-4 rounded-xl border border-dashed border-border/80 bg-accent/20 space-y-3.5">
+            <div className="p-4 rounded-xl border border-dashed border-border bg-card space-y-3.5">
               <div className="flex items-center justify-between">
                 <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
                   <Plus className="w-3.5 h-3.5" />
@@ -391,16 +388,24 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                   onChange={(e) => setNewProvName(e.target.value)}
                   className="rounded-xl text-xs"
                 />
-                <select
+                <Select
                   value={newProvProtocol}
-                  onChange={(e) => setNewProvProtocol(e.target.value as ProviderProtocol)}
-                  className="rounded-xl border border-border bg-background px-3 py-2 text-xs"
+                  onValueChange={(val) => setNewProvProtocol(val as ProviderProtocol)}
                 >
-                  <option value="openai-completions">OpenAI Completions (/v1/chat/completions)</option>
-                  <option value="openai-responses">OpenAI Responses (/v1/responses)</option>
-                  <option value="anthropic-messages">Anthropic Messages (Claude 原生协议)</option>
-                  <option value="google-generative-ai">Google Generative AI (Gemini 原生协议)</option>
-                </select>
+                  <SelectTrigger
+                    data-testid="new-provider-protocol"
+                    className="rounded-xl border-border bg-background text-xs h-9"
+                  >
+                    <SelectValue placeholder="通信协议" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {PROTOCOL_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value} className="text-xs">
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
                 <Input
                   placeholder="Base URL (如: https://api.deepseek.com 或 http://localhost:11434)"
                   value={newProvBaseUrl}
@@ -416,7 +421,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
               </div>
 
               {/* 自动获取模型与选择录入区 */}
-              <div className="p-3 rounded-xl border border-border/80 bg-background/50 space-y-2.5">
+              <div className="p-3 rounded-xl border border-border bg-background space-y-2.5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Button
@@ -439,116 +444,16 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                       <span className="text-[11px] text-destructive">{newProvFetchState.msg}</span>
                     )}
                   </div>
-                  <span className="text-[11px] text-muted-foreground">已选入 {newProvModels.length} 个模型</span>
+                  <span className="text-[11px] text-muted-foreground">
+                    已选入 {newProvModels.length} 个模型
+                  </span>
                 </div>
 
-                {/* 候选模型选择池 */}
-                {newProvFetchState.status === 'ok' && newProvFetchState.models.length > 0 && (
-                  <div className="space-y-2 pt-1 border-t border-border/60">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="relative flex-1 max-w-xs">
-                        <Search className="w-3.5 h-3.5 absolute left-2.5 top-2 text-muted-foreground" />
-                        <Input
-                          placeholder="过滤远端模型…"
-                          value={newProvSearch}
-                          onChange={(e) => setNewProvSearch(e.target.value)}
-                          className="rounded-xl pl-8 h-7 text-xs"
-                        />
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            const all = Array.from(new Set([...newProvModels, ...newProvFetchState.models]))
-                            setNewProvModels(all)
-                          }}
-                          className="h-6 text-[11px] px-2"
-                        >
-                          全选添加
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setNewProvModels([])}
-                          className="h-6 text-[11px] px-2 text-muted-foreground"
-                        >
-                          清空
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5 p-2 rounded-lg bg-muted/30 border border-border/50">
-                      {newProvFetchState.models
-                        .filter((m) => m.toLowerCase().includes(newProvSearch.toLowerCase()))
-                        .map((m) => {
-                          const selected = newProvModels.includes(m)
-                          return (
-                            <button
-                              key={m}
-                              type="button"
-                              onClick={() => toggleNewProvModel(m)}
-                              className={`px-2 py-0.5 rounded-md font-mono text-[11px] transition-all flex items-center gap-1 cursor-pointer border ${
-                                selected
-                                  ? 'bg-primary text-primary-foreground border-primary font-medium shadow-2xs'
-                                  : 'bg-background hover:bg-accent border-border text-muted-foreground hover:text-foreground'
-                              }`}
-                            >
-                              {selected && <CheckCircle2 className="w-2.5 h-2.5" />}
-                              <span>{m}</span>
-                            </button>
-                          )
-                        })}
-                    </div>
-                  </div>
-                )}
-
-                {/* 手动追加与已选列表 */}
-                <div className="flex gap-2 items-center pt-1">
-                  <Input
-                    placeholder="手动输入单个模型 ID (回车录入)"
-                    value={newProvCustomModel}
-                    onChange={(e) => setNewProvCustomModel(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        handleAddNewProvCustomModel()
-                      }
-                    }}
-                    className="rounded-xl text-xs font-mono h-7 flex-1"
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleAddNewProvCustomModel}
-                    className="rounded-xl text-xs h-7 px-2.5 shrink-0"
-                  >
-                    添加
-                  </Button>
-                </div>
-
-                {newProvModels.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {newProvModels.map((m) => (
-                      <span
-                        key={m}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-secondary text-foreground font-mono text-[11px]"
-                      >
-                        <span>{m}</span>
-                        <button
-                          type="button"
-                          onClick={() => toggleNewProvModel(m)}
-                          className="hover:text-destructive cursor-pointer"
-                        >
-                          <X className="w-2.5 h-2.5" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <ModelRoleEditor
+                  models={newProvModels}
+                  onChange={setNewProvModels}
+                  candidates={newProvFetchState.status === 'ok' ? newProvFetchState.models : []}
+                />
               </div>
 
               <div className="flex justify-end gap-2 pt-1">
@@ -564,6 +469,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                 <Button
                   type="button"
                   size="sm"
+                  data-testid="save-new-provider"
                   onClick={() => void handleAddProvider()}
                   disabled={!newProvName.trim() || !newProvBaseUrl.trim()}
                   className="rounded-xl gap-1 text-xs shrink-0 cursor-pointer"
@@ -580,12 +486,15 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
             {providers.map((p) => {
               const isDefaultChat = (form.default_provider || 'default') === p.id
               const isDefaultEmbed = (form.embedding_provider || form.default_provider || 'default') === p.id
+              const cardChatModels = p.models.filter((m) => modelRole(m) === 'chat')
+              const cardEmbedModels = p.models.filter((m) => modelRole(m) === 'embedding')
               return (
                 <div
                   key={p.id}
+                  data-testid={`provider-card-${p.id}`}
                   className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl border transition-all text-xs ${
                     isDefaultChat || isDefaultEmbed
-                      ? 'border-primary/40 bg-accent/30 shadow-xs'
+                      ? 'border-primary/40 bg-accent shadow-xs'
                       : 'border-border bg-card hover:border-foreground/20'
                   }`}
                 >
@@ -607,21 +516,49 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                       )}
                     </div>
                     <div className="text-muted-foreground font-mono truncate">{p.baseUrl}</div>
-                    <div className="text-muted-foreground flex items-center gap-1.5 flex-wrap">
-                      <span className="font-medium text-foreground/80">已配模型 ({p.models.length}):</span>
-                      {p.models.length > 0 ? (
-                        p.models.map((m) => (
-                          <span
-                            key={m.id}
-                            className="px-1.5 py-0.2 rounded bg-muted font-mono text-[11px] text-muted-foreground"
-                          >
-                            {m.id}
+                    {p.models.length === 0 ? (
+                      <div className="text-muted-foreground italic">暂未录入模型，可点击编辑自动拉取</div>
+                    ) : (
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-medium text-foreground/80">
+                            对话模型 ({cardChatModels.length}):
                           </span>
-                        ))
-                      ) : (
-                        <span className="italic text-muted-foreground">暂未录入模型，可点击编辑自动拉取</span>
-                      )}
-                    </div>
+                          {cardChatModels.length > 0 ? (
+                            cardChatModels.map((m) => (
+                              <span
+                                key={m.id}
+                                className="px-1.5 py-0.2 rounded bg-muted font-mono text-[11px] text-muted-foreground"
+                              >
+                                {m.id}
+                                {m.contextWindow ? (
+                                  <span className="ml-1 text-[10px] text-foreground/70">
+                                    {formatContextWindow(m.contextWindow)}
+                                  </span>
+                                ) : null}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="italic text-muted-foreground">暂无</span>
+                          )}
+                        </div>
+                        {cardEmbedModels.length > 0 && (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                              嵌入模型 ({cardEmbedModels.length}):
+                            </span>
+                            {cardEmbedModels.map((m) => (
+                              <span
+                                key={m.id}
+                                className="px-1.5 py-0.2 rounded bg-emerald-500/10 border border-emerald-500/30 font-mono text-[11px] text-emerald-700 dark:text-emerald-300"
+                              >
+                                {m.id}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0 self-end sm:self-center">
@@ -636,11 +573,9 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                           protocol: p.protocol,
                           baseUrl: p.baseUrl,
                           apiKey: '',
-                          models: p.models.map((m) => m.id),
+                          models: p.models.map((m) => ({ ...m, name: m.name || m.id })),
                         })
                         setEditFetchState({ status: 'idle' })
-                        setEditSearch('')
-                        setEditCustomModel('')
                       }}
                       className="rounded-xl h-8 px-2.5 text-xs gap-1 cursor-pointer"
                       title="编辑此厂商"
@@ -682,7 +617,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
         <CardContent className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* 对话模型指派卡片 */}
-            <div className="p-4 rounded-xl border border-border bg-muted/20 space-y-3">
+            <div className="p-4 rounded-xl border border-border bg-muted space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                   <Sparkles className="w-3.5 h-3.5 text-primary" />
@@ -698,7 +633,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                   value={form.default_provider || 'default'}
                   onValueChange={(val) => {
                     const p = providers.find((prov) => prov.id === val)
-                    const nextModel = p?.models?.[0]?.id || ''
+                    const nextModel = p?.models?.find((m) => modelRole(m) === 'chat')?.id || ''
                     setForm((f) => ({
                       ...f,
                       default_provider: val,
@@ -707,7 +642,10 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                     setChatTest({ status: 'idle' })
                   }}
                 >
-                  <SelectTrigger className="rounded-xl border-border bg-background text-xs h-9">
+                  <SelectTrigger
+                    data-testid="chat-provider-select"
+                    className="rounded-xl border-border bg-background text-xs h-9"
+                  >
                     <SelectValue placeholder="选择服务厂商" />
                   </SelectTrigger>
                   <SelectContent>
@@ -755,13 +693,22 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                           setChatTest({ status: 'idle' })
                         }}
                       >
-                        <SelectTrigger className="rounded-xl border-border bg-background font-mono text-xs h-9">
+                        <SelectTrigger
+                          data-testid="chat-model-select"
+                          className="rounded-xl border-border bg-background font-mono text-xs h-9"
+                        >
                           <SelectValue placeholder="从该厂商选择对话模型" />
                         </SelectTrigger>
                         <SelectContent>
                           {chatModels.map((m) => (
                             <SelectItem key={m.id} value={m.id} className="font-mono text-xs">
-                              {m.name || m.id}
+                              <span className="flex items-center gap-2">
+                                <span>{m.name || m.id}</span>
+                                <span className="text-[10px] text-muted-foreground">
+                                  {formatContextWindow(m.contextWindow)}
+                                  {m.maxTokens ? ` / ${formatContextWindow(m.maxTokens)}` : ''}
+                                </span>
+                              </span>
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -799,10 +746,14 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                   <span>默认思考深度 (Thinking)</span>
                 </Label>
                 <Select
-                  value={form.default_thinking_level || 'medium'}
+                  value={chatModelSupportsReasoning ? form.default_thinking_level || 'medium' : 'off'}
+                  disabled={!chatModelSupportsReasoning}
                   onValueChange={(val) => setForm((f) => ({ ...f, default_thinking_level: val }))}
                 >
-                  <SelectTrigger className="rounded-xl border-border bg-background text-xs h-9">
+                  <SelectTrigger
+                    data-testid="default-thinking-select"
+                    className="rounded-xl border-border bg-background text-xs h-9"
+                  >
                     <SelectValue placeholder="思考深度" />
                   </SelectTrigger>
                   <SelectContent>
@@ -820,6 +771,14 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                     </SelectItem>
                   </SelectContent>
                 </Select>
+                {!chatModelSupportsReasoning && (
+                  <p
+                    data-testid="thinking-disabled-hint"
+                    className="text-[11px] text-muted-foreground leading-relaxed"
+                  >
+                    当前选定的对话模型未开启「支持思考」，默认思考深度已锁定为关闭；可在上方编辑该模型开启。
+                  </p>
+                )}
               </div>
 
               <div className="pt-0.5">
@@ -833,7 +792,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
             </div>
 
             {/* 向量嵌入模型指派卡片 */}
-            <div className="p-4 rounded-xl border border-border bg-muted/20 space-y-3">
+            <div className="p-4 rounded-xl border border-border bg-muted space-y-3">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                 <Database className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span>知识库向量嵌入模型 (Embedding)</span>
@@ -847,16 +806,19 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                   value={form.embedding_provider || form.default_provider || 'default'}
                   onValueChange={(val) => {
                     const p = providers.find((prov) => prov.id === val)
-                    const nextModel = p?.models?.[0]?.id || ''
+                    const nextModel = p?.models?.find((m) => modelRole(m) === 'embedding')?.id || ''
                     setForm((f) => ({
                       ...f,
                       embedding_provider: val,
-                      embedding_model: nextModel || f.embedding_model,
+                      embedding_model: nextModel,
                     }))
                     setEmbedTest({ status: 'idle' })
                   }}
                 >
-                  <SelectTrigger className="rounded-xl border-border bg-background text-xs h-9">
+                  <SelectTrigger
+                    data-testid="embedding-provider-select"
+                    className="rounded-xl border-border bg-background text-xs h-9"
+                  >
                     <SelectValue placeholder="选择服务厂商" />
                   </SelectTrigger>
                   <SelectContent>
@@ -894,6 +856,14 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                     </button>
                   )}
                 </div>
+                {embedModels.length === 0 && (
+                  <p
+                    data-testid="embedding-model-empty-hint"
+                    className="text-[11px] text-muted-foreground leading-relaxed"
+                  >
+                    该渠道下暂无已录入的向量嵌入模型：可先在上方「编辑」该服务商，在「向量嵌入模型」分栏录入，或直接手动输入模型标识。
+                  </p>
+                )}
                 <div className="flex gap-2">
                   <div className="flex-1">
                     {!customEmbedModel && embedModels.length > 0 ? (
@@ -904,7 +874,10 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                           setEmbedTest({ status: 'idle' })
                         }}
                       >
-                        <SelectTrigger className="rounded-xl border-border bg-background font-mono text-xs h-9">
+                        <SelectTrigger
+                          data-testid="embedding-model-select"
+                          className="rounded-xl border-border bg-background font-mono text-xs h-9"
+                        >
                           <SelectValue placeholder="从该厂商选择向量模型" />
                         </SelectTrigger>
                         <SelectContent>
@@ -941,6 +914,18 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                 </div>
               </div>
 
+              {showEmbeddingDimensionHint && (
+                <div
+                  data-testid="embedding-dimension-hint"
+                  className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                  <span>
+                    向量维度兼容提示：不同嵌入模型的向量维度可能不一致，存量旧维度文档在检索时会自动跳过向量路并回退至全文检索；如需按新模型生效向量语义检索，可在保存后重新同步对应笔记库或重新上传文档。
+                  </span>
+                </div>
+              )}
+
               <div className="pt-1">
                 {embedTest.status === 'ok' && (
                   <p className="text-xs text-emerald-600 dark:text-emerald-400 break-all">{embedTest.msg}</p>
@@ -962,7 +947,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
       {/* 厂商编辑模态框 (Modal) —— 支持自动获取模型并勾选录入 */}
       {editingProvider && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-200">
-          <div className="bg-card border border-border rounded-2xl max-w-xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+          <div className="bg-card border border-border rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-2 border-b border-border">
               <div className="flex items-center gap-2">
                 <Pencil className="w-4 h-4 text-primary" />
@@ -996,21 +981,29 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                   <Label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
                     通信协议
                   </Label>
-                  <select
+                  <Select
                     value={editingProvider.protocol}
-                    onChange={(e) =>
+                    onValueChange={(val) =>
                       setEditingProvider({
                         ...editingProvider,
-                        protocol: e.target.value as ProviderProtocol,
+                        protocol: val as ProviderProtocol,
                       })
                     }
-                    className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs"
                   >
-                    <option value="openai-completions">OpenAI Completions (/v1/chat/completions)</option>
-                    <option value="openai-responses">OpenAI Responses (/v1/responses)</option>
-                    <option value="anthropic-messages">Anthropic Messages (Claude 原生协议)</option>
-                    <option value="google-generative-ai">Google Generative AI (Gemini 原生协议)</option>
-                  </select>
+                    <SelectTrigger
+                      data-testid="edit-provider-protocol"
+                      className="rounded-xl border-border bg-background text-xs h-9"
+                    >
+                      <SelectValue placeholder="通信协议" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {PROTOCOL_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value} className="text-xs">
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
               </div>
 
@@ -1039,8 +1032,8 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                 </div>
               </div>
 
-              {/* 核心：自动拉取模型并勾选录入 */}
-              <div className="p-3.5 rounded-xl border border-border bg-muted/20 space-y-3">
+              {/* 核心：自动拉取模型并按角色双分栏录入 */}
+              <div className="p-3.5 rounded-xl border border-border bg-background space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Button
@@ -1068,126 +1061,11 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                   </span>
                 </div>
 
-                {/* 候选模型选择池 */}
-                {editFetchState.status === 'ok' && editFetchState.models.length > 0 && (
-                  <div className="space-y-2 pt-1 border-t border-border">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="relative flex-1 max-w-xs">
-                        <Search className="w-3.5 h-3.5 absolute left-2.5 top-2 text-muted-foreground" />
-                        <Input
-                          placeholder="过滤远端拉取的模型…"
-                          value={editSearch}
-                          onChange={(e) => setEditSearch(e.target.value)}
-                          className="rounded-xl pl-8 h-7 text-xs"
-                        />
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            const all = Array.from(new Set([...editingProvider.models, ...editFetchState.models]))
-                            setEditingProvider({ ...editingProvider, models: all })
-                          }}
-                          className="h-6 text-[11px] px-2"
-                        >
-                          全部录入
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setEditingProvider({ ...editingProvider, models: [] })}
-                          className="h-6 text-[11px] px-2 text-muted-foreground"
-                        >
-                          清空
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="max-h-40 overflow-y-auto flex flex-wrap gap-1.5 p-2 rounded-lg bg-background border border-border">
-                      {editFetchState.models
-                        .filter((m) => m.toLowerCase().includes(editSearch.toLowerCase()))
-                        .map((m) => {
-                          const selected = editingProvider.models.includes(m)
-                          return (
-                            <button
-                              key={m}
-                              type="button"
-                              onClick={() => toggleEditModel(m)}
-                              className={`px-2 py-0.5 rounded-md font-mono text-[11px] transition-all flex items-center gap-1 cursor-pointer border ${
-                                selected
-                                  ? 'bg-primary text-primary-foreground border-primary font-medium shadow-2xs'
-                                  : 'bg-muted/40 hover:bg-accent border-border text-muted-foreground hover:text-foreground'
-                              }`}
-                            >
-                              {selected && <CheckCircle2 className="w-2.5 h-2.5" />}
-                              <span>{m}</span>
-                            </button>
-                          )
-                        })}
-                    </div>
-                  </div>
-                )}
-
-                {/* 已录入模型列表（支持删除标签） */}
-                <div className="space-y-1.5 pt-1">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
-                      当前已录入的模型列表 (点击 ✕ 移除)
-                    </Label>
-                  </div>
-                  {editingProvider.models.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-1.5 rounded-lg bg-background border border-border">
-                      {editingProvider.models.map((m) => (
-                        <span
-                          key={m}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-secondary text-foreground font-mono text-[11px]"
-                        >
-                          <span>{m}</span>
-                          <button
-                            type="button"
-                            onClick={() => toggleEditModel(m)}
-                            className="hover:text-destructive cursor-pointer text-muted-foreground"
-                          >
-                            <X className="w-2.5 h-2.5" />
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="text-[11px] text-muted-foreground italic">
-                      当前暂未录入任何模型。请点击上方按钮拉取，或在下方手动录入。
-                    </p>
-                  )}
-                </div>
-
-                {/* 手动追加自定义模型 */}
-                <div className="flex gap-2 items-center pt-1 border-t border-border/60">
-                  <Input
-                    placeholder="手动输入单个模型 ID 并回车添加 (如: gpt-4o 或 bge-m3)"
-                    value={editCustomModel}
-                    onChange={(e) => setEditCustomModel(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        handleAddEditCustomModel()
-                      }
-                    }}
-                    className="rounded-xl text-xs font-mono h-7 flex-1"
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleAddEditCustomModel}
-                    disabled={!editCustomModel.trim()}
-                    className="rounded-xl text-xs h-7 px-2.5 shrink-0"
-                  >
-                    添加
-                  </Button>
-                </div>
+                <ModelRoleEditor
+                  models={editingProvider.models}
+                  onChange={(models) => setEditingProvider({ ...editingProvider, models })}
+                  candidates={editFetchState.status === 'ok' ? editFetchState.models : []}
+                />
               </div>
             </div>
 
@@ -1196,6 +1074,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                 type="button"
                 variant="outline"
                 size="sm"
+                data-testid="cancel-edit-provider"
                 onClick={() => setEditingProvider(null)}
                 className="rounded-xl text-xs cursor-pointer"
               >
@@ -1204,6 +1083,7 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
               <Button
                 type="button"
                 size="sm"
+                data-testid="save-edit-provider"
                 onClick={() => void handleSaveEditProvider()}
                 className="rounded-xl text-xs cursor-pointer"
               >
