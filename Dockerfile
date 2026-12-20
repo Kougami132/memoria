@@ -3,6 +3,7 @@ FROM node:22-alpine AS frontend-builder
 WORKDIR /app/web
 COPY web/package*.json ./
 RUN npm ci
+COPY shared/ /app/shared/
 COPY web/ ./
 RUN npm run build
 
