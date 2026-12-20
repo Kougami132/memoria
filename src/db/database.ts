@@ -35,6 +35,16 @@ import {
 const QQ_LOGS_MAX_ROWS = 5000;
 const QQ_LOGS_TRIM_EVERY = 200;
 
+type ProviderRow = {
+  id: string;
+  name: string;
+  protocol: ModelProviderConfig["protocol"];
+  base_url: string;
+  api_key: string;
+  enabled: number;
+  models_json: string;
+};
+
 // 主机操作审计表容量上限：滚动裁剪最旧记录，避免单文件 SQLite 无限膨胀。
 export const HOST_AUDIT_LOGS_MAX_ROWS = 10_000;
 const HOST_AUDIT_LOGS_TRIM_EVERY = 200;
@@ -670,34 +680,40 @@ export class AppDatabase {
     this.ensureDefaultProvider();
     const rows = this.raw
       .prepare("SELECT * FROM model_providers ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, created_at ASC")
-      .all() as Array<{
-      id: string;
-      name: string;
-      protocol: ModelProviderConfig["protocol"];
-      base_url: string;
-      api_key: string;
-      enabled: number;
-      models_json: string;
-    }>;
-    return rows.map((r) => {
-      let models: unknown = [];
-      try {
-        models = JSON.parse(r.models_json);
-      } catch {
-        models = [];
-      }
-      return {
-        id: r.id,
-        name: r.name,
-        protocol: r.protocol,
-        baseUrl: r.base_url,
-        apiKey: includeRawSecrets ? r.api_key : maskSecret(r.api_key),
-        apiKeyMasked: maskSecret(r.api_key),
-        hasApiKey: Boolean(r.api_key),
-        enabled: Boolean(r.enabled),
-        models: this.normalizeModelsForProvider(r.id, models),
-      };
-    });
+      .all() as ProviderRow[];
+    return rows.map((r) => this.mapProviderRow(r, includeRawSecrets));
+  }
+
+  /** 按标识读取单个模型渠道，避免单渠道查询时全表反序列化。 */
+  getProvider(id: string, includeRawSecrets = false): ModelProviderConfig | undefined {
+    this.ensureDefaultProvider();
+    const row = this.raw.prepare("SELECT * FROM model_providers WHERE id = ?").get(id) as
+      | ProviderRow
+      | undefined;
+    return row ? this.mapProviderRow(row, includeRawSecrets) : undefined;
+  }
+
+  private mapProviderRow(
+    r: ProviderRow,
+    includeRawSecrets: boolean,
+  ): ModelProviderConfig {
+    let models: unknown = [];
+    try {
+      models = JSON.parse(r.models_json);
+    } catch {
+      models = [];
+    }
+    return {
+      id: r.id,
+      name: r.name,
+      protocol: r.protocol,
+      baseUrl: r.base_url,
+      apiKey: includeRawSecrets ? r.api_key : maskSecret(r.api_key),
+      apiKeyMasked: maskSecret(r.api_key),
+      hasApiKey: Boolean(r.api_key),
+      enabled: Boolean(r.enabled),
+      models: this.normalizeModelsForProvider(r.id, models),
+    };
   }
 
   upsertProvider(input: {
@@ -784,7 +800,7 @@ export class AppDatabase {
     }
 
     // ADR 0008: Provider configs are now completely decoupled from embedding settings.
-    return this.listProviders(false).find((p) => p.id === id)!;
+    return this.getProvider(id, false)!;
   }
 
   deleteProvider(id: string): boolean {

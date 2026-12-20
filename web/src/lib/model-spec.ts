@@ -1,11 +1,13 @@
 import type { FetchedModelInfo, ModelConfigItem, ModelRole } from '@/api'
+import { inferFamilyChatSpec } from '../../../shared/model-specs.ts'
 
-/** 未知自定义文本生成模型的默认基线：128K 上下文、16K 最大输出、开启思考。 */
-export const DEFAULT_CHAT_SPEC = {
-  contextWindow: 128000,
-  maxTokens: 16384,
-  reasoning: true,
-} as const
+export {
+  DEFAULT_CHAT_SPEC,
+  inferFamilyChatSpec,
+  looksLikeEmbeddingModel,
+  recommendModelRole,
+} from '../../../shared/model-specs.ts'
+export type { ChatModelSpec } from '../../../shared/model-specs.ts'
 
 /** 上下文窗口常用快捷档位。 */
 export const CONTEXT_WINDOW_PRESETS = [
@@ -47,20 +49,21 @@ export function modelRole(item: ModelConfigItem): ModelRole {
   return item.role === 'embedding' ? 'embedding' : 'chat'
 }
 
-/** 构造文本生成模型条目：优先采用远端拉取的推荐规格，未知模型回退默认基线。 */
+/** 构造文本生成模型条目：优先采用远端拉取的推荐规格，否则按模型家族推断，最后回退默认基线。 */
 export function toChatModelItem(
   id: string,
   meta?: Partial<FetchedModelInfo> & Partial<ModelConfigItem>,
 ): ModelConfigItem {
-  const contextWindow = meta?.contextWindow ?? DEFAULT_CHAT_SPEC.contextWindow
-  const maxTokens = meta?.maxTokens ?? DEFAULT_CHAT_SPEC.maxTokens
+  const inferred = inferFamilyChatSpec(id)
+  const contextWindow = meta?.contextWindow ?? inferred.contextWindow
+  const maxTokens = meta?.maxTokens ?? inferred.maxTokens
   return {
     id,
     name: id,
     role: 'chat',
     contextWindow,
     maxTokens: Math.min(maxTokens, contextWindow),
-    reasoning: meta?.reasoning ?? DEFAULT_CHAT_SPEC.reasoning,
+    reasoning: meta?.reasoning ?? inferred.reasoning,
   }
 }
 

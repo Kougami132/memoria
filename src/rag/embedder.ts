@@ -48,7 +48,7 @@ export function resolveEmbeddingEndpoint(
 
   const providerId = overrides.providerId?.trim() || eff.embedding_provider;
   if (providerId) {
-    const match = db.listProviders(true).find((p) => p.id === providerId);
+    const match = db.getProvider(providerId, true);
     const providerUrl = match?.baseUrl?.trim() ?? "";
     const providerKey = match?.apiKey?.trim() ?? "";
     const isPlaceholderProvider =

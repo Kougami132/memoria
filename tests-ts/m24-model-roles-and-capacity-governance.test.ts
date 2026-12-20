@@ -103,6 +103,23 @@ async function resetScenario(customProviders?: Provider[]) {
   fetchStub = undefined;
 }
 
+/** 通过公开 HTTP 接缝创建一个模型渠道。 */
+async function postProvider(input: {
+  id?: string;
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+  models?: unknown[];
+}): Promise<any> {
+  const res = await app.request("/api/providers", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ protocol: "openai-completions", ...input }),
+  });
+  expect(res.status).toBe(201);
+  return res.json();
+}
+
 /** 通过 HTTP 上传一份文档到指定知识库。 */
 async function uploadDoc(kbId: string, filename: string, content: string): Promise<Response> {
   const form = new FormData();
@@ -128,7 +145,11 @@ afterEach(async () => {
 
 describe("工单02-1: 历史无角色混合模型自动分流与嵌入模型隔离", () => {
   it("读取渠道时历史条目按嵌入命名特征与当前嵌入模型自动归一化，且嵌入模型彻底隔离出可用对话列表", async () => {
-    db.setSetting("embedding_model", "text-embedding-3-large");
+    await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ embedding_model: "text-embedding-3-large" }),
+    });
     seedLegacyProvider({
       id: "legacy-mixed",
       baseUrl: "https://gateway.example.com/v1",
@@ -181,8 +202,9 @@ describe("工单02-1: 历史无角色混合模型自动分流与嵌入模型隔�
 
 describe("工单02-2: 远端模型拉取预分流与分层规格推断", () => {
   it("按命名特征预分流候选模型，并依次命中内置目录 / 家族规则 / 未知默认基线", async () => {
-    seedLegacyProvider({
+    await postProvider({
       id: "gateway",
+      name: "gateway",
       baseUrl: "https://gateway.example.com/v1",
       apiKey: "sk-gw",
       models: [],
@@ -383,8 +405,9 @@ function chatSseResponse(model: string): Response {
 
 describe("工单02-4: 非思考模型思考深度双重钳制与出站请求上限", () => {
   it("reasoning=false 时思考档位全链路钳制为 off，且出站载荷按模型 maxTokens 生效", async () => {
-    seedLegacyProvider({
+    await postProvider({
       id: "fake-gw",
+      name: "fake-gw",
       baseUrl: "https://fake.example.com/v1",
       apiKey: "sk-fake",
       models: [],
@@ -478,15 +501,17 @@ describe("工单02-4: 非思考模型思考深度双重钳制与出站请求上�
 });
 
 describe("工单02-5: 全局 embedding_provider 持久化与手动输入模型按角色补录", () => {
-  it("PUT /api/settings 持久化独立嵌入渠道，并将新模型按所在指派角色补录进对应渠道", async () => {
-    seedLegacyProvider({
+  it("PUT /api/settings 持久化指派的向量嵌入模型渠道，并将新模型按所在指派角色补录进对应渠道", async () => {
+    await postProvider({
       id: "chat-gw",
+      name: "chat-gw",
       baseUrl: "https://chat.example.com/v1",
       apiKey: "sk-chat",
       models: [],
     });
-    seedLegacyProvider({
+    await postProvider({
       id: "embed-gw",
+      name: "embed-gw",
       baseUrl: "https://embed.example.com/v1",
       apiKey: "sk-embed",
       models: [],
@@ -548,7 +573,7 @@ describe("工单02-5: 全局 embedding_provider 持久化与手动输入模型�
 
 describe("工单02-6: 本地免密嵌入渠道直连与 /v1 路径规范化", () => {
   it("无全局密钥时 http://localhost:11434 免密 Ollama 渠道真实请求 /v1/embeddings", async () => {
-    seedLegacyProvider({
+    await postProvider({
       id: "ollama",
       name: "本地 Ollama",
       baseUrl: "http://localhost:11434",
@@ -556,8 +581,15 @@ describe("工单02-6: 本地免密嵌入渠道直连与 /v1 路径规范化", ()
       models: [{ id: "bge-m3", role: "embedding" }],
     });
     // 全局仍残留旧地址与旧密钥，不得被本地免密渠道套用
-    db.setSetting("embedding_base_url", "https://global.example.com/v1");
-    db.setSetting("embedding_api_key", "sk-global-legacy");
+    const legacyGlobalRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        embedding_base_url: "https://global.example.com/v1",
+        embedding_api_key: "sk-global-legacy",
+      }),
+    });
+    expect(legacyGlobalRes.status).toBe(200);
     await app.request("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },

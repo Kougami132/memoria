@@ -33,7 +33,7 @@ import type {
   ModelRole,
   FetchedModelInfo,
 } from '@/api'
-import { formatContextWindow, modelRole } from '@/lib/model-spec'
+import { formatContextWindow, inferFamilyChatSpec, looksLikeEmbeddingModel, modelRole } from '@/lib/model-spec'
 import ModelRoleEditor from './ModelRoleEditor'
 
 type TestState =
@@ -71,7 +71,17 @@ const PROTOCOL_OPTIONS: Array<{ value: ProviderProtocol; label: string }> = [
 /** 远端拉取响应 → 富元数据候选列表（后端未返回富元数据时按模型标识兜底）。 */
 function toFetchedInfos(res: { models?: string[]; modelInfos?: FetchedModelInfo[] }): FetchedModelInfo[] {
   if (res.modelInfos?.length) return res.modelInfos
-  return (res.models || []).map((id) => ({ id, role: 'chat' as ModelRole }))
+  return (res.models || []).map((id) => {
+    if (looksLikeEmbeddingModel(id)) return { id, role: 'embedding' as ModelRole }
+    const spec = inferFamilyChatSpec(id)
+    return {
+      id,
+      role: 'chat' as ModelRole,
+      contextWindow: spec.contextWindow,
+      maxTokens: spec.maxTokens,
+      reasoning: spec.reasoning,
+    }
+  })
 }
 
 export default function ModelsTab({ settings }: ModelsTabProps) {
@@ -637,7 +647,8 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                     setForm((f) => ({
                       ...f,
                       default_provider: val,
-                      llm_model: nextModel || f.llm_model,
+                      // 新渠道暂无 chat 模型时置空，不得残留旧渠道模型标识导致保存时误补录
+                      llm_model: nextModel,
                     }))
                     setChatTest({ status: 'idle' })
                   }}
@@ -685,6 +696,14 @@ export default function ModelsTab({ settings }: ModelsTabProps) {
                 </div>
                 <div className="flex gap-2">
                   <div className="flex-1">
+                    {chatModels.length === 0 && (
+                      <p
+                        data-testid="chat-model-empty-hint"
+                        className="text-[11px] text-muted-foreground leading-relaxed mb-1"
+                      >
+                        该渠道下暂无已录入的文本生成模型：可先在上方「编辑」该服务商，在「文本生成模型」分栏录入，或直接手动输入模型标识。
+                      </p>
+                    )}
                     {!customChatModel && chatModels.length > 0 ? (
                       <Select
                         value={form.llm_model ?? ''}

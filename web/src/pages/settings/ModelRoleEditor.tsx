@@ -54,7 +54,10 @@ export default function ModelRoleEditor({ models, onChange, candidates }: ModelR
   const addModel = (id: string, meta?: FetchedModelInfo) => {
     const trimmed = id.trim()
     if (!trimmed) return
-    upsertModel(activeRole === 'chat' ? toChatModelItem(trimmed, meta) : toEmbeddingModelItem(trimmed))
+    const resolved = meta ?? candidateById.get(trimmed)
+    upsertModel(
+      activeRole === 'chat' ? toChatModelItem(trimmed, resolved) : toEmbeddingModelItem(trimmed),
+    )
   }
 
   const removeModel = (id: string) => onChange(models.filter((m) => m.id !== id))
@@ -78,13 +81,13 @@ export default function ModelRoleEditor({ models, onChange, candidates }: ModelR
   const addAllVisibleCandidates = () => {
     const next = [...models]
     for (const candidate of visibleCandidates) {
+      // 已录入的同标识模型保留用户自定义的容量、思考与角色，不得覆盖重置。
+      if (next.some((m) => m.id === candidate.id)) continue
       const item =
         activeRole === 'chat'
           ? toChatModelItem(candidate.id, candidate)
           : toEmbeddingModelItem(candidate.id)
-      const index = next.findIndex((m) => m.id === candidate.id)
-      if (index >= 0) next[index] = item
-      else next.push(item)
+      next.push(item)
     }
     onChange(next)
   }

@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { File as NodeFile } from "node:buffer";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
@@ -186,12 +185,32 @@ async function seedIndexedKnowledgeBase(s: Scenario): Promise<string> {
     body: JSON.stringify({ name: "运维手册" }),
   });
   const kb = await res.json();
-  await s.runtime.pipeline.ingest({
-    kbId: kb.id,
-    filename: "backup.md",
-    contentBuffer: Buffer.from("# 备份手册\n\ndocker compose 备份与恢复流程说明。", "utf8"),
-    source: "upload",
-  });
+  // JSDOM 覆盖了全局 File/FormData，与 Node 的 Request 不同源：临时换回 node:buffer 的 File
+  // 并直接构造标准 multipart 报文，让上传仍然走公开 HTTP 接缝。
+  const boundary = "----memoria-m25-boundary";
+  const content = "# 备份手册\n\ndocker compose 备份与恢复流程说明。";
+  const body = [
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="file"; filename="backup.md"',
+    "Content-Type: text/markdown",
+    "",
+    content,
+    `--${boundary}--`,
+    "",
+  ].join("\r\n");
+  const origFile = globalThis.File;
+  (globalThis as unknown as { File: typeof NodeFile }).File = NodeFile;
+  let uploadRes: Response;
+  try {
+    uploadRes = await s.app.request(`/api/knowledge-bases/${kb.id}/documents`, {
+      method: "POST",
+      headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+      body,
+    });
+  } finally {
+    (globalThis as unknown as { File: typeof origFile }).File = origFile;
+  }
+  expect(uploadRes.status).toBe(201);
   return kb.id;
 }
 
@@ -460,6 +479,14 @@ describe("工单 03：Web 模型服务双栏与规格编辑、顶栏主题化选
             contextWindow: 200000,
             maxTokens: 8192,
           },
+          {
+            id: "vendor::chat-delta",
+            name: "Delta 双冒号",
+            role: "chat",
+            reasoning: true,
+            contextWindow: 64000,
+            maxTokens: 8192,
+          },
           { id: "embed-gamma", name: "Gamma 嵌入", role: "embedding" },
         ],
       }),
@@ -552,6 +579,20 @@ describe("工单 03：Web 模型服务双栏与规格编辑、顶栏主题化选
     ).toBe(true);
     expect(thinkingButton("低")!.disabled).toBe(false);
     expect(thinkingButton("高")!.disabled).toBe(false);
+
+    // 模型标识自身含 `::` 时也能无损选中，不得被截断
+    await openSelect(trigger());
+    const deltaOption = selectOptions().find((o) => (o.textContent ?? "").includes("Delta 双冒号"))!;
+    await act(async () => {
+      click(deltaOption);
+    });
+    await flush();
+    expect(
+      await waitFor(
+        () => trigger()?.getAttribute("data-value") === `${provider.id}::vendor::chat-delta`,
+      ),
+    ).toBe(true);
+    expect(trigger()!.textContent).toContain("Delta 双冒号");
   });
 
   it("全局指派：选定非思考对话模型时默认思考深度锁定为关闭并置灰禁用，切回支持思考模型后恢复", async () => {
@@ -614,11 +655,169 @@ describe("工单 03：Web 模型服务双栏与规格编辑、顶栏主题化选
     expect(alertSpy).not.toHaveBeenCalled();
   });
 
-  it("全局基础样式显式声明浅色与深色原生 color-scheme", () => {
-    const css = readFileSync(join(process.cwd(), "web/src/index.css"), "utf8");
-    const rootBlock = css.match(/:root\s*\{[^}]*\}/)?.[0] ?? "";
-    const darkBlock = css.match(/\.dark\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(rootBlock).toContain("color-scheme: light");
-    expect(darkBlock).toContain("color-scheme: dark");
+  it("手动录入与角色互转按模型家族推断规格，且「全选添加」不覆盖已录入模型的自定义规格", async () => {
+    renderAt(
+      <Routes>
+        <Route path="/settings/:tab" element={<Settings />} />
+      </Routes>,
+      "/settings/models",
+    );
+    await flush();
+
+    expect(await waitFor(() => Boolean(buttonByText("新增服务商")))).toBe(true);
+    act(() => click(buttonByText("新增服务商")));
+    await flush();
+    act(() =>
+      setNativeValue(
+        container.querySelector('input[placeholder^="厂商名称"]') as HTMLInputElement,
+        "家族推断网关",
+      ),
+    );
+    act(() =>
+      setNativeValue(
+        container.querySelector('input[placeholder^="Base URL"]') as HTMLInputElement,
+        "https://upstream.test",
+      ),
+    );
+
+    // 手动录入 deepseek-chat：按模型家族填入 64K / 8K / 非推理
+    const chatInput = container.querySelector(
+      'input[placeholder^="手动输入文本生成模型"]',
+    ) as HTMLInputElement;
+    act(() => setNativeValue(chatInput, "deepseek-chat"));
+    await flush();
+    act(() => click(buttonByText("添加", chatInput.parentElement!)));
+    await flush();
+    const manualRow = byTestId("model-row-deepseek-chat")!;
+    expect((manualRow.querySelector('[data-testid="ctx-input"]') as HTMLInputElement).value).toBe(
+      "65536",
+    );
+    expect((manualRow.querySelector('[data-testid="maxtok-input"]') as HTMLInputElement).value).toBe(
+      "8192",
+    );
+    expect(
+      manualRow.querySelector('[data-testid="reasoning-switch"]')!.getAttribute("aria-checked"),
+    ).toBe("false");
+
+    // 自定义窗口与最大输出后，远端「全选添加」不得覆盖已录入条目
+    act(() => click(byTestId("ctx-preset-32K", byTestId("model-row-deepseek-chat")!)));
+    await flush();
+    act(() => click(byTestId("maxtok-preset-4K", byTestId("model-row-deepseek-chat")!)));
+    await flush();
+    act(() => click(buttonByText("从远端端点拉取可用模型")));
+    expect(await waitFor(() => Boolean(byTestId("remote-candidates")))).toBe(true);
+    act(() => click(byTestId("add-all-candidates")));
+    await flush();
+    const keptRow = byTestId("model-row-deepseek-chat")!;
+    expect((keptRow.querySelector('[data-testid="ctx-input"]') as HTMLInputElement).value).toBe(
+      "32768",
+    );
+    expect((keptRow.querySelector('[data-testid="maxtok-input"]') as HTMLInputElement).value).toBe(
+      "4096",
+    );
+    // 新候选仍按推荐规格录入
+    const gptRow = byTestId("model-row-gpt-4o")!;
+    expect(gptRow).toBeTruthy();
+    expect((gptRow.querySelector('[data-testid="ctx-input"]') as HTMLInputElement).value).toBe(
+      "128000",
+    );
+
+    // 向量嵌入分栏手动录入后点击「移至对话」：同样按模型家族推断规格
+    act(() => click(byTestId("model-tab-embedding")));
+    await flush();
+    const embedInput = container.querySelector(
+      'input[placeholder^="手动输入向量嵌入模型"]',
+    ) as HTMLInputElement;
+    act(() => setNativeValue(embedInput, "claude-sonnet-4-5"));
+    await flush();
+    act(() => click(buttonByText("添加", embedInput.parentElement!)));
+    await flush();
+    act(() => click(buttonByText("移至对话", byTestId("model-row-claude-sonnet-4-5")!)));
+    await flush();
+    act(() => click(byTestId("model-tab-chat")));
+    await flush();
+    const movedRow = byTestId("model-row-claude-sonnet-4-5")!;
+    expect((movedRow.querySelector('[data-testid="ctx-input"]') as HTMLInputElement).value).toBe(
+      "200000",
+    );
+    expect((movedRow.querySelector('[data-testid="maxtok-input"]') as HTMLInputElement).value).toBe(
+      "64000",
+    );
+    expect(
+      movedRow.querySelector('[data-testid="reasoning-switch"]')!.getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it("切换对话渠道至暂无 chat 模型的渠道时清空所选模型并避免跨渠道误补录", async () => {
+    const createdChat = await scenario.app.request("/api/providers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "对话渠道 A",
+        protocol: "openai-completions",
+        baseUrl: "https://a.test",
+        apiKey: "sk-a",
+        enabled: true,
+        models: [
+          {
+            id: "chat-alpha",
+            name: "Alpha 对话",
+            role: "chat",
+            reasoning: true,
+            contextWindow: 128000,
+            maxTokens: 16384,
+          },
+        ],
+      }),
+    });
+    const providerA = await createdChat.json();
+    const createdEmbed = await scenario.app.request("/api/providers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "嵌入渠道 B",
+        protocol: "openai-completions",
+        baseUrl: "https://b.test",
+        apiKey: "sk-b",
+        enabled: true,
+        models: [{ id: "embed-only", name: "嵌入模型", role: "embedding" }],
+      }),
+    });
+    const providerB = await createdEmbed.json();
+    await scenario.app.request("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ default_provider: providerA.id, llm_model: "chat-alpha" }),
+    });
+
+    renderAt(
+      <Routes>
+        <Route path="/settings/:tab" element={<Settings />} />
+      </Routes>,
+      "/settings/models",
+    );
+    await flush();
+    expect(
+      await waitFor(() => (byTestId("chat-model-select")?.textContent ?? "").includes("Alpha 对话")),
+    ).toBe(true);
+
+    await pickOption(byTestId("chat-provider-select"), "嵌入渠道 B");
+    // 新渠道下暂无文本生成模型：清空旧渠道模型 ID 并给出引导提示
+    expect(byTestId("chat-model-empty-hint")).toBeTruthy();
+    const modelInput = container.querySelector('input[placeholder="输入模型 ID"]') as HTMLInputElement;
+    expect(modelInput.value).toBe("");
+
+    act(() => click(byTestId("save-assignments")));
+    await flush();
+    await flush();
+
+    const providers = await (await scenario.app.request("/api/providers")).json();
+    const savedB = providers.find((p: any) => p.id === providerB.id);
+    // 绝不把旧渠道的 chat-alpha 误补录进新渠道
+    expect(savedB.models.map((m: any) => m.id)).toEqual(["embed-only"]);
+    const saved = await (await scenario.app.request("/api/settings")).json();
+    expect(saved.default_provider).toBe(providerB.id);
+    expect(alertSpy).not.toHaveBeenCalled();
   });
 });

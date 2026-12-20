@@ -56,6 +56,19 @@ import {
   processStats,
 } from '@/components/ProcessTimeline'
 
+const MODEL_KEY_SEP = '::'
+
+/** 把 `(provider, modelId)` 编码为选择器键值；模型标识自身含 `::` 时仍可无损还原。 */
+const encodeModelKey = (provider: string, modelId: string) =>
+  `${provider}${MODEL_KEY_SEP}${modelId}`
+
+/** 按首个分隔符切分还原 `(provider, modelId)`，避免模型标识含 `::` 时被截断。 */
+const decodeModelKey = (key: string): [string, string] | null => {
+  const idx = key.indexOf(MODEL_KEY_SEP)
+  if (idx <= 0) return null
+  return [key.slice(0, idx), key.slice(idx + MODEL_KEY_SEP.length)]
+}
+
 /** 统一构造并提交审批决策请求，消除流式审批与历史审批回调中的三态分支重复。 */
 function submitHostApprovalDecision(
   approvalId: string,
@@ -198,7 +211,7 @@ export function AgenticChat() {
   // 否则老会话重发时会把会话里过时的模型原样传回后端。
   useEffect(() => {
     if (!settings?.llm_model) return
-    const next = `${settings.default_provider || 'default'}::${settings.llm_model}`
+    const next = encodeModelKey(settings.default_provider || 'default', settings.llm_model)
     if (lastDefaultModelRef.current === next) return
     lastDefaultModelRef.current = next
     setModelProvider(settings.default_provider || 'default')
@@ -992,19 +1005,22 @@ export function AgenticChat() {
 
               {/* Model Selector（主题化分组选择器：按渠道分组 + 上下文窗口容量标注） */}
               <Select
-                value={`${modelProvider}::${modelId}`}
+                value={encodeModelKey(modelProvider, modelId)}
                 onValueChange={(val) => {
-                  const [prov, mod] = val.split('::')
-                  if (prov && mod) {
-                    setModelProvider(prov)
-                    setModelId(mod)
-                    void persistConversationConfig({ modelProvider: prov, modelId: mod })
+                  const decoded = decodeModelKey(val)
+                  if (decoded) {
+                    const [prov, mod] = decoded
+                    if (mod) {
+                      setModelProvider(prov)
+                      setModelId(mod)
+                      void persistConversationConfig({ modelProvider: prov, modelId: mod })
+                    }
                   }
                 }}
               >
                 <SelectTrigger
                   data-testid="model-selector-trigger"
-                  data-value={`${modelProvider}::${modelId}`}
+                  data-value={encodeModelKey(modelProvider, modelId)}
                   className="h-7 w-auto max-w-[260px] gap-1.5 rounded-lg border-border bg-card px-2.5 py-1 text-xs text-foreground shadow-none hover:bg-accent focus:ring-1 focus:ring-primary"
                   title="选择会话模型"
                 >
@@ -1022,8 +1038,8 @@ export function AgenticChat() {
                         </SelectLabel>
                         {group.models.map((m) => (
                           <SelectItem
-                            key={`${m.provider}::${m.modelId}`}
-                            value={`${m.provider}::${m.modelId}`}
+                            key={encodeModelKey(m.provider, m.modelId)}
+                            value={encodeModelKey(m.provider, m.modelId)}
                             className="text-xs"
                           >
                             <span className="flex items-center justify-between gap-3">
@@ -1045,7 +1061,10 @@ export function AgenticChat() {
                         当前模型
                       </SelectLabel>
                       <SelectItem
-                        value={`${modelProvider}::${modelId || settings?.llm_model || 'default'}`}
+                        value={encodeModelKey(
+                          modelProvider,
+                          modelId || settings?.llm_model || 'default',
+                        )}
                         className="text-xs"
                       >
                         {currentModelLabel}

@@ -250,34 +250,23 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
 
     modelsManager.reloadFromDb();
 
-    // 手动输入标识时，按所在指派卡片的角色将新模型补录进对应渠道，保证目录与全局指派自洽。
-    const ensureAssignedModelRegistered = (
-      providerId: string,
-      modelId: string,
-      role: "chat" | "embedding",
-    ): boolean => {
-      const target = db.listProviders(true).find((p) => p.id === providerId);
-      if (!target || target.models.some((m) => m.id === modelId)) return false;
-      target.models.push({ id: modelId, name: modelId, role });
-      db.upsertProvider(target);
-      return true;
-    };
-    const chatAssignmentTouched =
-      typeof body.default_provider === "string" || typeof body.llm_model === "string";
-    const embeddingAssignmentTouched =
-      typeof body.embedding_provider === "string" || typeof body.embedding_model === "string";
+    // 手动输入标识时，按所在指派卡片的角色将新模型补录进对应渠道，保证目录与全局指派自洽；
+    // 未显式指定模型标识（如切换到暂无 chat 模型的新渠道）时不得把旧渠道模型误补录进新渠道。
     const assigned = db.getEffectiveSettings();
+    const chatModelInput = typeof body.llm_model === "string" ? body.llm_model.trim() : "";
+    const embedModelInput =
+      typeof body.embedding_model === "string" ? body.embedding_model.trim() : "";
     let modelsRegistered = false;
-    if (chatAssignmentTouched && assigned.llm_model) {
+    if (chatModelInput) {
       modelsRegistered =
-        ensureAssignedModelRegistered(assigned.default_provider, assigned.llm_model, "chat") ||
+        modelsManager.ensureModelRegistered(assigned.default_provider, chatModelInput, "chat") ||
         modelsRegistered;
     }
-    if (embeddingAssignmentTouched && assigned.embedding_model) {
+    if (embedModelInput) {
       modelsRegistered =
-        ensureAssignedModelRegistered(
+        modelsManager.ensureModelRegistered(
           assigned.embedding_provider,
-          assigned.embedding_model,
+          embedModelInput,
           "embedding",
         ) || modelsRegistered;
     }
@@ -319,7 +308,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
   app.put("/api/providers/:id", async (c) => {
     const id = c.req.param("id");
     const body = (await c.req.json()) as Partial<ModelProviderConfig>;
-    const existing = db.listProviders(true).find((p) => p.id === id);
+    const existing = db.getProvider(id, true);
     if (!existing && !body.name) {
       return c.json({ detail: "Provider not found" }, 404);
     }
@@ -368,8 +357,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
 
     // If providerId is passed and no unmasked key provided, fetch secret key from DB
     if (body.providerId) {
-      const providers = db.listProviders(true);
-      const match = providers.find((p) => p.id === body.providerId);
+      const match = db.getProvider(body.providerId, true);
       if (match) {
         if (!baseUrl || baseUrl === eff.embedding_base_url) {
           baseUrl = match.baseUrl.replace(/\/+$/, "");
@@ -424,7 +412,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     const model = body.modelId || body.model || body.llm_model || eff.llm_model || "deepseek-v4-flash";
 
     const providers = db.listProviders(true);
-    const targetProvider = providers.find((p) => p.id === providerId) || providers[0];
+    const targetProvider = db.getProvider(providerId, true) || providers[0];
 
     const start = Date.now();
     if (!targetProvider) {

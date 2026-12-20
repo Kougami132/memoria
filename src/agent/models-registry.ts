@@ -9,11 +9,12 @@ import {
 import type { Model, ProviderStreams } from "@earendil-works/pi-ai";
 import type {
   AvailableModelOption,
-  ModelProviderConfig,
+  ModelConfigItem,
+  ModelRole,
   ProviderProtocol,
   ThinkingLevel,
 } from "../../shared/types.ts";
-import { inferChatModelSpec } from "./model-specs.ts";
+import { DEFAULT_CHAT_SPEC, inferChatModelSpec } from "./model-specs.ts";
 import type { AppDatabase } from "../db/database.ts";
 
 const protocolPreloads = new Map<ProviderProtocol, Promise<ProviderStreams>>();
@@ -91,8 +92,8 @@ export class ModelsRegistryManager {
         reasoning: m.reasoning ?? true,
         input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: m.contextWindow ?? 128000,
-        maxTokens: m.maxTokens ?? 16384,
+        contextWindow: m.contextWindow ?? DEFAULT_CHAT_SPEC.contextWindow,
+        maxTokens: m.maxTokens ?? DEFAULT_CHAT_SPEC.maxTokens,
         type: "chat",
       }));
 
@@ -121,24 +122,37 @@ export class ModelsRegistryManager {
     }
   }
 
-  ensureModelRegistered(providerId: string, modelId: string): void {
-    if (this.models.getModel(providerId, modelId)) return;
-    const providers = this.db.listProviders(true);
-    const target = providers.find((p) => p.id === providerId);
-    if (!target) return;
-    // 动态补录仅在对话生成需要时触发，固定以文本生成模型角色与推断规格补录。
-    if (target.models.some((m) => m.id === modelId)) return;
-    const spec = inferChatModelSpec(modelId);
-    target.models.push({
-      id: modelId,
-      name: modelId,
-      role: "chat",
-      reasoning: spec.reasoning,
-      contextWindow: spec.contextWindow,
-      maxTokens: spec.maxTokens,
-    });
+  /**
+   * 按角色补录尚未登记的模型：`chat` 按分层推断器补齐规格，`embedding` 仅录标识。
+   * 返回是否实际发生了补录。
+   */
+  ensureModelRegistered(
+    providerId: string,
+    modelId: string,
+    role: ModelRole = "chat",
+  ): boolean {
+    if (role === "chat" && this.models.getModel(providerId, modelId)) return false;
+    const target = this.db.getProvider(providerId, true);
+    if (!target) return false;
+    if (target.models.some((m) => m.id === modelId)) return false;
+    let item: ModelConfigItem;
+    if (role === "embedding") {
+      item = { id: modelId, name: modelId, role: "embedding" };
+    } else {
+      const spec = inferChatModelSpec(modelId);
+      item = {
+        id: modelId,
+        name: modelId,
+        role: "chat",
+        reasoning: spec.reasoning,
+        contextWindow: spec.contextWindow,
+        maxTokens: spec.maxTokens,
+      };
+    }
+    target.models.push(item);
     this.db.upsertProvider(target);
-    this.reloadFromDb();
+    if (role === "chat") this.reloadFromDb();
+    return true;
   }
 
   /** 目标模型未开启思考能力时，无论请求何档位一律钳制为关闭。 */
@@ -150,8 +164,7 @@ export class ModelsRegistryManager {
     const registered = this.models.getModel(providerId, modelId);
     if (registered) return registered.reasoning ? requested : "off";
     const target = this.db
-      .listProviders(true)
-      .find((p) => p.id === providerId)
+      .getProvider(providerId, true)
       ?.models.find((m) => m.id === modelId);
     if (target && target.role !== "embedding" && target.reasoning === false) return "off";
     return requested;
@@ -175,8 +188,8 @@ export class ModelsRegistryManager {
               ? supported
               : ["off", "low", "medium", "high"]
             : ["off"],
-          contextWindow: m.contextWindow ?? 128000,
-          maxTokens: m.maxTokens ?? 16384,
+          contextWindow: m.contextWindow ?? DEFAULT_CHAT_SPEC.contextWindow,
+          maxTokens: m.maxTokens ?? DEFAULT_CHAT_SPEC.maxTokens,
         });
       }
     }
