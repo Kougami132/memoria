@@ -223,10 +223,14 @@ export function ProcessTimeline({
   segments,
   isInFlight,
   stats,
+  pendingApprovalToolIds = [],
+  messageStatus,
 }: {
   segments: ProcessSegment[]
   isInFlight: boolean
   stats: ReturnType<typeof processStats>
+  pendingApprovalToolIds?: string[]
+  messageStatus?: string
 }) {
   const [expanded, setExpanded] = useState(isInFlight)
   const wasInFlightRef = useRef(isInFlight)
@@ -284,27 +288,114 @@ export function ProcessTimeline({
       {expanded && (
         // 容器不设左右内边距：分段分隔线才能贯通整张卡片的左右边缘。
         <div data-testid="process-card-body" className="border-t border-border">
-          <ProcessSegments segments={segments} isInFlight={isInFlight} />
+          <ProcessSegments
+            segments={segments}
+            isInFlight={isInFlight}
+            pendingApprovalToolIds={pendingApprovalToolIds}
+            messageStatus={messageStatus}
+          />
         </div>
       )}
     </div>
   )
 }
 
+type RoundStatus =
+  | 'generating'
+  | 'tool_running'
+  | 'pending_approval'
+  | 'interrupted'
+  | 'error'
+  | 'completed'
+
+const ROUND_STATUS_LABELS: Record<RoundStatus, string> = {
+  generating: '生成中',
+  tool_running: '工具执行中',
+  pending_approval: '待审批',
+  interrupted: '中断',
+  error: '出错',
+  completed: '已完成',
+}
+
+const ROUND_STATUS_TONES: Record<RoundStatus, string> = {
+  generating: 'text-primary',
+  tool_running: 'text-blue-600 dark:text-blue-400',
+  pending_approval: 'text-amber-600 dark:text-amber-400',
+  interrupted: 'text-amber-600 dark:text-amber-400',
+  error: 'text-destructive',
+  completed: 'text-emerald-600 dark:text-emerald-400',
+}
+
+/** 工具 span 是否正在等待人工审批（流式审批事件与轮询 Span 详情两种来源）。 */
+function isToolPendingApproval(span: AgentTraceSpan, pendingApprovalToolIds: string[]): boolean {
+  if (span.ended_at || span.error) return false
+  const id = span.id ? String(span.id) : ''
+  if (id && pendingApprovalToolIds.includes(id)) return true
+  const details = (span.data as any)?.details
+  if (!details?.approval_id) return false
+  return !details.status || details.status === 'pending_approval'
+}
+
+/** 推理轮次状态：只按该轮真实事件推断，工具仍在执行时绝不提前标成已完成。 */
+function getRoundStatus(
+  segment: ProcessSegment,
+  isInFlight: boolean,
+  pendingApprovalToolIds: string[],
+  context: { isLastGeneration: boolean; messageStatus?: string },
+): RoundStatus {
+  if (segment.toolSpans.some((span) => isToolPendingApproval(span, pendingApprovalToolIds))) {
+    return 'pending_approval'
+  }
+  if (isInFlight && segment.toolSpans.some((span) => !span.ended_at && !span.error)) {
+    return 'tool_running'
+  }
+  if (segment.live) return 'generating'
+  if (context.isLastGeneration && context.messageStatus === 'interrupted') return 'interrupted'
+  if (segment.toolSpans.some((span) => Boolean(span.error))) return 'error'
+  return 'completed'
+}
+
+/** 折叠/标题上的简短动作名：按工具出现顺序去重，便于一眼看出本轮做了什么。 */
+function summarizeSegmentActions(segment: ProcessSegment): string {
+  const names: string[] = []
+  for (const span of segment.toolSpans) {
+    const name = getToolDisplayName(span.name)
+    if (!names.includes(name)) names.push(name)
+  }
+  return names.join('、')
+}
+
 /** 按请求分段的过程视图：主会话过程总卡与子智能体内部轨迹共用同一套渲染。 */
 function ProcessSegments({
   segments,
   isInFlight,
+  pendingApprovalToolIds,
+  messageStatus,
 }: {
   segments: ProcessSegment[]
   isInFlight: boolean
+  pendingApprovalToolIds: string[]
+  messageStatus?: string
 }) {
+  const lastGenerationIndex = segments.reduce(
+    (last, segment, index) => (segment.isGeneration ? index : last),
+    -1,
+  )
+  let roundNumber = 0
   return (
     <>
       {segments.map((segment, index) => (
         <Fragment key={segment.key}>
           {index > 0 && <div data-testid="process-segment-divider" className="border-t border-border/70" />}
-          <ProcessSegmentItem segment={segment} isInFlight={isInFlight} />
+          <ProcessSegmentItem
+            segment={segment}
+            isInFlight={isInFlight}
+            pendingApprovalToolIds={pendingApprovalToolIds}
+            roundNumber={segment.isGeneration ? ++roundNumber : undefined}
+            isLastGeneration={segment.isGeneration && index === lastGenerationIndex}
+            isCurrentRound={isInFlight && segment.isGeneration && index === lastGenerationIndex}
+            messageStatus={messageStatus}
+          />
         </Fragment>
       ))}
     </>
@@ -314,9 +405,19 @@ function ProcessSegments({
 function ProcessSegmentItem({
   segment,
   isInFlight,
+  pendingApprovalToolIds,
+  roundNumber,
+  isLastGeneration = false,
+  isCurrentRound = false,
+  messageStatus,
 }: {
   segment: ProcessSegment
   isInFlight: boolean
+  pendingApprovalToolIds: string[]
+  roundNumber?: number
+  isLastGeneration?: boolean
+  isCurrentRound?: boolean
+  messageStatus?: string
 }) {
   const [contextOpen, setContextOpen] = useState(false)
   const usage = segment.usage
@@ -326,14 +427,48 @@ function ProcessSegmentItem({
     ? inputContext.length > 0
     : inputContext !== undefined && inputContext !== null && inputContext !== ''
 
+  const roundStatus =
+    roundNumber !== undefined
+      ? getRoundStatus(segment, isInFlight, pendingApprovalToolIds, {
+          isLastGeneration,
+          messageStatus,
+        })
+      : null
+  const actionLabel = roundNumber !== undefined ? summarizeSegmentActions(segment) : ''
+
   return (
     <div data-testid="process-segment" className="px-3 py-2.5 space-y-2">
+      {/* 0. 推理轮次标题：编号优先，附带文字状态；缺失分段信息的回退段不虚构轮次 */}
+      {roundNumber !== undefined && roundStatus && (
+        <div
+          data-testid="process-round-header"
+          aria-current={isCurrentRound ? 'step' : undefined}
+          className={`flex items-center gap-1.5 rounded-md ${
+            isCurrentRound
+              ? 'text-xs font-semibold text-primary bg-primary/10 px-2 py-1 -mx-2'
+              : 'text-[11px] font-medium text-muted-foreground'
+          }`}
+        >
+          <span>第 {roundNumber} 轮</span>
+          <span className="text-muted-foreground">·</span>
+          <span className={`font-semibold ${ROUND_STATUS_TONES[roundStatus]}`}>
+            {ROUND_STATUS_LABELS[roundStatus]}
+          </span>
+          {actionLabel && (
+            <>
+              <span className="text-muted-foreground">·</span>
+              <span className="font-normal text-muted-foreground truncate">{actionLabel}</span>
+            </>
+          )}
+        </div>
+      )}
+
       {/* 1. 段首轻量元信息栏与按需上下文抽屉 */}
       <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
         <div className="flex items-center gap-1.5 min-w-0">
           <Cpu className="w-3 h-3 flex-shrink-0 text-muted-foreground/80" />
           <span className="truncate font-mono">{segment.model || 'LLM'}</span>
-          {segment.live && (
+          {segment.live && roundNumber === undefined && (
             <span className="inline-flex items-center gap-1 text-primary/80 flex-shrink-0 animate-pulse">
               <Sparkles className="w-3 h-3" />
               <span>生成中</span>
@@ -412,7 +547,12 @@ function ProcessSegmentItem({
       {segment.toolSpans.length > 0 && (
         <div className="space-y-1.5">
           {segment.toolSpans.map((span, index) => (
-            <TraceSpanCard key={span.id || index} span={span} isInFlight={isInFlight} />
+            <TraceSpanCard
+              key={span.id || index}
+              span={span}
+              isInFlight={isInFlight}
+              pendingApprovalToolIds={pendingApprovalToolIds}
+            />
           ))}
         </div>
       )}
@@ -420,7 +560,15 @@ function ProcessSegmentItem({
   )
 }
 
-function TraceSpanCard({ span, isInFlight }: { span: AgentTraceSpan; isInFlight: boolean }) {
+function TraceSpanCard({
+  span,
+  isInFlight,
+  pendingApprovalToolIds,
+}: {
+  span: AgentTraceSpan
+  isInFlight: boolean
+  pendingApprovalToolIds: string[]
+}) {
   const [expanded, setExpanded] = useState(false)
   const toolName = span.name
   const displayName = getToolDisplayName(toolName)
@@ -542,7 +690,11 @@ function TraceSpanCard({ span, isInFlight }: { span: AgentTraceSpan; isInFlight:
                 子智能体内部执行轨迹
               </div>
               <div className="rounded-md border border-border/60 bg-background/40 overflow-hidden">
-                <ProcessSegments segments={childSegments} isInFlight={isInFlight} />
+                <ProcessSegments
+                  segments={childSegments}
+                  isInFlight={isInFlight}
+                  pendingApprovalToolIds={pendingApprovalToolIds}
+                />
               </div>
             </div>
           )}

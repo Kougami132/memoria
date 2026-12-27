@@ -1359,6 +1359,7 @@ function AssistantProcessShell({
   summary,
   isInFlight,
   approvals,
+  messageStatus,
   onRespondApproval,
   children,
 }: {
@@ -1367,6 +1368,7 @@ function AssistantProcessShell({
   summary?: AgentTraceSummary | null
   isInFlight: boolean
   approvals: HostApprovalPrompt[]
+  messageStatus?: string
   onRespondApproval?: (approvalId: string, decision: HostApprovalDecision, reason?: string) => void
   children: ReactNode
 }) {
@@ -1375,12 +1377,21 @@ function AssistantProcessShell({
     [spans, fallbackThought, isInFlight],
   )
   const stats = useMemo(() => processStats(spans, summary), [spans, summary])
+  const pendingApprovalToolIds = approvals
+    .map((approval) => approval.tool_call_id)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0)
 
   return (
     <>
       {/* 统一「思考与执行过程」折叠总卡（在途展开、落定自动收起） */}
       {segments.length > 0 && (
-        <ProcessTimeline segments={segments} isInFlight={isInFlight} stats={stats} />
+        <ProcessTimeline
+          segments={segments}
+          isInFlight={isInFlight}
+          stats={stats}
+          pendingApprovalToolIds={pendingApprovalToolIds}
+          messageStatus={messageStatus}
+        />
       )}
 
       {/* 待审批卡片：始终位于过程总卡外部下方，折叠过程卡也绝不遮挡审批操作 */}
@@ -1579,6 +1590,7 @@ function ChatMessageItem({
               summary={trace?.summary}
               isInFlight={isInFlight}
               approvals={approvals}
+              messageStatus={msg.status}
               onRespondApproval={onRespondApproval}
             >
               {/* 最终回复主气泡（失败渲染错误提示，绝不把中途文本当作最终回复） */}
