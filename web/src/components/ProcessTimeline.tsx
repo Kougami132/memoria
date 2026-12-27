@@ -1,10 +1,12 @@
 import { Badge } from '@/components/ui/badge'
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import {
   Activity,
   BookOpen,
   BrainCircuit,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clock3,
   Coins,
@@ -365,6 +367,23 @@ function summarizeSegmentActions(segment: ProcessSegment): string {
   return names.join('、')
 }
 
+/** 折叠布局：最近一轮展开，前两轮各一行摘要，更早的轮次归入「更早的轮次」入口。 */
+type RoundLayout = 'expanded' | 'collapsed' | 'hidden'
+
+function defaultRoundLayout(roundsFromEnd: number): RoundLayout {
+  if (roundsFromEnd === 0) return 'expanded'
+  if (roundsFromEnd <= 2) return 'collapsed'
+  return 'hidden'
+}
+
+interface RoundMeta {
+  roundNumber: number
+  roundStatus: RoundStatus
+  actionLabel: string
+  isCurrentRound: boolean
+  defaultLayout: RoundLayout
+}
+
 /** 按请求分段的过程视图：主会话过程总卡与子智能体内部轨迹共用同一套渲染。 */
 function ProcessSegments({
   segments,
@@ -377,28 +396,206 @@ function ProcessSegments({
   pendingApprovalToolIds: string[]
   messageStatus?: string
 }) {
+  // 用户手动展开/收起的轮次：新轮次到来、增量更新与轮询刷新都尊重该选择。
+  const [roundOverrides, setRoundOverrides] = useState<Record<string, 'expanded' | 'collapsed'>>({})
+  const [earlierOpen, setEarlierOpen] = useState(false)
+
   const lastGenerationIndex = segments.reduce(
     (last, segment, index) => (segment.isGeneration ? index : last),
     -1,
   )
-  let roundNumber = 0
+  const generationCount = segments.filter((segment) => segment.isGeneration).length
+
+  let seenRounds = 0
+  const metas: Array<RoundMeta | null> = segments.map((segment, index) => {
+    if (!segment.isGeneration) return null
+    const roundNumber = ++seenRounds
+    const isLastGeneration = index === lastGenerationIndex
+    return {
+      roundNumber,
+      isCurrentRound: isInFlight && isLastGeneration,
+      roundStatus: getRoundStatus(segment, isInFlight, pendingApprovalToolIds, {
+        isLastGeneration,
+        messageStatus,
+      }),
+      actionLabel: summarizeSegmentActions(segment),
+      defaultLayout: defaultRoundLayout(generationCount - roundNumber),
+    }
+  })
+
+  const layouts: RoundLayout[] = segments.map((segment, index) => {
+    const meta = metas[index]
+    if (!meta) return 'expanded'
+    const override = roundOverrides[segment.key]
+    if (override === 'expanded') return 'expanded'
+    if (meta.defaultLayout === 'hidden') return 'hidden'
+    return override === 'collapsed' ? 'collapsed' : meta.defaultLayout
+  })
+
+  const toggleRound = (index: number) => {
+    const segment = segments[index]
+    const meta = metas[index]
+    if (!meta) return
+    const collapsed = layouts[index] === 'expanded'
+    const nextOverride: 'expanded' | 'collapsed' | null = collapsed
+      ? // 本来属于「更早的轮次」的轮次收起后回到入口内，不留下滞存的单行摘要。
+        meta.defaultLayout === 'hidden'
+        ? null
+        : 'collapsed'
+      : 'expanded'
+    setRoundOverrides((prev) => {
+      const next = { ...prev }
+      if (nextOverride) next[segment.key] = nextOverride
+      else delete next[segment.key]
+      return next
+    })
+  }
+
+  const hiddenIndices = layouts.reduce<number[]>(
+    (hidden, layout, index) => (layout === 'hidden' ? [...hidden, index] : hidden),
+    [],
+  )
+
+  const blocks: ReactNode[] = []
+  const pushDivider = (key: string) => {
+    if (blocks.length === 0) return
+    blocks.push(
+      <div
+        key={`divider_${key}`}
+        data-testid="process-segment-divider"
+        className="border-t border-border/70"
+      />,
+    )
+  }
+  segments.forEach((segment, index) => {
+    const meta = metas[index]
+    if (layouts[index] === 'hidden') {
+      if (meta && hiddenIndices[0] === index) {
+        pushDivider('earlier_rounds')
+        blocks.push(
+          <EarlierRounds
+            key="earlier_rounds"
+            rounds={hiddenIndices.map((hiddenIndex) => ({
+              key: segments[hiddenIndex].key,
+              meta: metas[hiddenIndex]!,
+            }))}
+            open={earlierOpen}
+            onToggle={() => setEarlierOpen((v) => !v)}
+            onOpenRound={(key) => setRoundOverrides((prev) => ({ ...prev, [key]: 'expanded' }))}
+          />,
+        )
+      }
+      return
+    }
+    pushDivider(segment.key)
+    blocks.push(
+      <ProcessSegmentItem
+        key={segment.key}
+        segment={segment}
+        isInFlight={isInFlight}
+        pendingApprovalToolIds={pendingApprovalToolIds}
+        roundNumber={meta?.roundNumber}
+        roundStatus={meta?.roundStatus}
+        actionLabel={meta?.actionLabel}
+        isCurrentRound={meta?.isCurrentRound ?? false}
+        expanded={layouts[index] === 'expanded'}
+        onToggleRound={() => toggleRound(index)}
+      />,
+    )
+  })
+
+  return <>{blocks}</>
+}
+
+/** 更早的轮次入口：只展开按原始编号与时间顺序排列的标题列表，任一轮可单独查看。 */
+function EarlierRounds({
+  rounds,
+  open,
+  onToggle,
+  onOpenRound,
+}: {
+  rounds: Array<{ key: string; meta: RoundMeta }>
+  open: boolean
+  onToggle: () => void
+  onOpenRound: (key: string) => void
+}) {
   return (
-    <>
-      {segments.map((segment, index) => (
-        <Fragment key={segment.key}>
-          {index > 0 && <div data-testid="process-segment-divider" className="border-t border-border/70" />}
-          <ProcessSegmentItem
-            segment={segment}
-            isInFlight={isInFlight}
-            pendingApprovalToolIds={pendingApprovalToolIds}
-            roundNumber={segment.isGeneration ? ++roundNumber : undefined}
-            isLastGeneration={segment.isGeneration && index === lastGenerationIndex}
-            isCurrentRound={isInFlight && segment.isGeneration && index === lastGenerationIndex}
-            messageStatus={messageStatus}
-          />
-        </Fragment>
-      ))}
-    </>
+    <div data-testid="process-earlier" className="px-3 py-2">
+      <button
+        type="button"
+        data-testid="process-earlier-toggle"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors"
+      >
+        {open ? <ChevronUp className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+        <span>{open ? `收起更早的 ${rounds.length} 轮` : `查看更早的 ${rounds.length} 轮`}</span>
+      </button>
+      {open && (
+        <div data-testid="process-earlier-list" className="mt-1 space-y-0.5">
+          {rounds.map(({ key, meta }) => (
+            <RoundHeader
+              key={key}
+              roundNumber={meta.roundNumber}
+              roundStatus={meta.roundStatus}
+              actionLabel={meta.actionLabel}
+              isCurrentRound={false}
+              expanded={false}
+              onToggle={() => onOpenRound(key)}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** 推理轮次标题行：编号优先，附带文字状态；同时是展开/收起该轮的操作入口。 */
+function RoundHeader({
+  roundNumber,
+  roundStatus,
+  actionLabel,
+  isCurrentRound,
+  expanded,
+  onToggle,
+}: {
+  roundNumber: number
+  roundStatus: RoundStatus
+  actionLabel: string
+  isCurrentRound: boolean
+  expanded: boolean
+  onToggle: () => void
+}) {
+  return (
+    <button
+      type="button"
+      data-testid="process-round-header"
+      aria-current={isCurrentRound ? 'step' : undefined}
+      aria-expanded={expanded}
+      onClick={onToggle}
+      className={`w-full flex items-center gap-1.5 rounded-md text-left transition-colors hover:bg-muted/40 ${
+        isCurrentRound
+          ? 'text-xs font-semibold text-primary bg-primary/10 px-2 py-1 -mx-2'
+          : 'text-[11px] font-medium text-muted-foreground px-1.5 py-1'
+      }`}
+    >
+      {expanded ? (
+        <ChevronDown className="w-3 h-3 flex-shrink-0" />
+      ) : (
+        <ChevronRight className="w-3 h-3 flex-shrink-0" />
+      )}
+      <span className="flex-shrink-0">第 {roundNumber} 轮</span>
+      <span className="text-muted-foreground">·</span>
+      <span className={`font-semibold ${ROUND_STATUS_TONES[roundStatus]}`}>
+        {ROUND_STATUS_LABELS[roundStatus]}
+      </span>
+      {actionLabel && (
+        <>
+          <span className="text-muted-foreground">·</span>
+          <span className="font-normal text-muted-foreground truncate">{actionLabel}</span>
+        </>
+      )}
+    </button>
   )
 }
 
@@ -407,17 +604,21 @@ function ProcessSegmentItem({
   isInFlight,
   pendingApprovalToolIds,
   roundNumber,
-  isLastGeneration = false,
+  roundStatus,
+  actionLabel = '',
   isCurrentRound = false,
-  messageStatus,
+  expanded = true,
+  onToggleRound,
 }: {
   segment: ProcessSegment
   isInFlight: boolean
   pendingApprovalToolIds: string[]
   roundNumber?: number
-  isLastGeneration?: boolean
+  roundStatus?: RoundStatus
+  actionLabel?: string
   isCurrentRound?: boolean
-  messageStatus?: string
+  expanded?: boolean
+  onToggleRound?: () => void
 }) {
   const [contextOpen, setContextOpen] = useState(false)
   const usage = segment.usage
@@ -427,41 +628,31 @@ function ProcessSegmentItem({
     ? inputContext.length > 0
     : inputContext !== undefined && inputContext !== null && inputContext !== ''
 
-  const roundStatus =
-    roundNumber !== undefined
-      ? getRoundStatus(segment, isInFlight, pendingApprovalToolIds, {
-          isLastGeneration,
-          messageStatus,
-        })
-      : null
-  const actionLabel = roundNumber !== undefined ? summarizeSegmentActions(segment) : ''
+  const roundHeader =
+    roundNumber !== undefined && roundStatus ? (
+      <RoundHeader
+        roundNumber={roundNumber}
+        roundStatus={roundStatus}
+        actionLabel={actionLabel}
+        isCurrentRound={isCurrentRound}
+        expanded={expanded}
+        onToggle={onToggleRound ?? (() => undefined)}
+      />
+    ) : null
+
+  // 收起的轮次只保留一行摘要（编号 + 状态 + 动作），点开后才铺开本轮详情。
+  if (!expanded) {
+    return (
+      <div data-testid="process-segment" className="px-3 py-1.5">
+        {roundHeader}
+      </div>
+    )
+  }
 
   return (
     <div data-testid="process-segment" className="px-3 py-2.5 space-y-2">
       {/* 0. 推理轮次标题：编号优先，附带文字状态；缺失分段信息的回退段不虚构轮次 */}
-      {roundNumber !== undefined && roundStatus && (
-        <div
-          data-testid="process-round-header"
-          aria-current={isCurrentRound ? 'step' : undefined}
-          className={`flex items-center gap-1.5 rounded-md ${
-            isCurrentRound
-              ? 'text-xs font-semibold text-primary bg-primary/10 px-2 py-1 -mx-2'
-              : 'text-[11px] font-medium text-muted-foreground'
-          }`}
-        >
-          <span>第 {roundNumber} 轮</span>
-          <span className="text-muted-foreground">·</span>
-          <span className={`font-semibold ${ROUND_STATUS_TONES[roundStatus]}`}>
-            {ROUND_STATUS_LABELS[roundStatus]}
-          </span>
-          {actionLabel && (
-            <>
-              <span className="text-muted-foreground">·</span>
-              <span className="font-normal text-muted-foreground truncate">{actionLabel}</span>
-            </>
-          )}
-        </div>
-      )}
+      {roundHeader}
 
       {/* 1. 段首轻量元信息栏与按需上下文抽屉 */}
       <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
