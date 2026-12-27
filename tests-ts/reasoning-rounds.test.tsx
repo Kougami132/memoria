@@ -445,6 +445,8 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     expect(header.textContent).not.toContain("已完成");
     expect(answerBubbles().every((el) => !el.textContent?.includes(FINAL_REPLY_TEXT))).toBe(true);
 
+    // 已结束的历史回答全部轮次默认收起，点开唯一轮次才见工具详情
+    await expandRound(segments[0]);
     const toolCard = segments[0].querySelector('[data-testid="process-tool"]') as HTMLElement;
     await click(toolCard.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
     expect(toolCard.textContent).toContain("输入参数");
@@ -479,6 +481,8 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     ).toBe(true);
     // 中途说明不被冒充为最终回复
     expect(answerBubbles()).toHaveLength(0);
+    // 错误提醒仍在过程总卡外部
+    expect(processCard()!.contains(errorBanner())).toBe(false);
 
     await openProcessCard();
     const segments = processSegments();
@@ -488,6 +492,8 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     expect(header.textContent).toContain("出错");
     expect(header.textContent).not.toContain("已完成");
     expect(roundHeaders(processCard())).toHaveLength(1);
+    // 失败回答已落定：唯一轮次默认收起，点开后才见首轮内容和中途说明
+    await expandRound(segments[0]);
     expect(segments[0].textContent).toContain(INTERMEDIATE_TEXT);
   });
 
@@ -685,8 +691,9 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     expect(roundHeader(childSegments[0])!.textContent).toContain("第 1 轮");
     expect(roundHeader(childSegments[0])!.textContent).toContain("检索知识库内容");
     expect(roundHeader(childSegments[1])!.textContent).toContain("第 2 轮");
-    // 子级同样只默认展开当前轮，第 1 轮点开后可见中途说明
+    // 已完成的子级同样默认每轮各留一行标题，点开后可见中途说明与结论
     await expandRound(childSegments[0]);
+    await expandRound(childSegments[1]);
     expect(childSegments[0].textContent).toContain("子智能体中途说明：正在检索知识库。");
     expect(childSegments[1].textContent).toContain(CHILD_FINAL);
     // 展开子智能体后父级仍是两轮
@@ -739,8 +746,9 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     for (const segment of segments) {
       expect(roundHeader(segment)!.textContent).toContain("已完成");
     }
-    // 第 1 轮默认只留一行摘要，按用户路径点开后再核对完整信息
+    // 已结束的历史回答每轮默认只留一行标题，按用户路径逐轮点开后再核对完整信息
     await expandRound(segments[0]);
+    await expandRound(segments[1]);
     for (const segment of segments) {
       expect(segment.textContent).toContain("faux-reasoner");
     }
@@ -903,6 +911,12 @@ describe("子智能体：已成功结束的委派不继承父级后续状态", (
       expect(header).not.toContain("工具执行中");
       expect(header).not.toContain("中断");
       expect(header).not.toContain("出错");
+    }
+    // 已完成的子级每轮各占一行标题且全部收起，父级仍在生成也不自动展开子级末轮
+    for (const segment of childSegments()) {
+      expect(roundHeader(segment)!.getAttribute("aria-expanded")).toBe("false");
+      expect(segment.textContent).not.toContain("子智能体第");
+      expect(segment.textContent).not.toContain(CHILD_FINAL);
     }
     // 父级在途不是子级末轮成为「当前轮」的理由
     expect(roundHeader(childSegments()[1])!.getAttribute("aria-current")).toBeNull();

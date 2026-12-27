@@ -17,6 +17,7 @@ import {
   buttonByText,
   cleanupHarness,
   click,
+  container,
   mockSessions,
   mount,
   openProcessCard,
@@ -700,7 +701,7 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
 
     const childSegments = () =>
       [...delegateTool.querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[];
-    // 子级五轮各自从第 1 轮编号，逐行直接可见，无分组入口
+    // 子级五轮各自从第 1 轮编号，逐行直接可见且全部默认收起（含末轮），无分组入口
     expect(childSegments()).toHaveLength(5);
     expect(childSegments().map((el) => roundHeaderOf(el)?.textContent)).toEqual([
       expect.stringContaining("第 1 轮"),
@@ -710,8 +711,9 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       expect.stringContaining("第 5 轮"),
     ]);
     expect(delegateTool.textContent).not.toContain("更早");
-    // 非当前轮各一行：不铺开各自详情
-    for (const index of [0, 2, 3]) {
+    // 已完成的子智能体轨迹每轮只留一行标题：不铺开各自详情，末轮也不例外
+    for (let index = 0; index < 5; index++) {
+      expect(roundHeaderOf(childSegments()[index])!.getAttribute("aria-expanded")).toBe("false");
       expect(childSegments()[index].textContent).not.toContain(`子智能体第${index + 1}轮思考`);
       expect(childSegments()[index].querySelector('[data-testid="process-tool"]')).toBeNull();
     }
@@ -721,16 +723,19 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
     expect(childSegments()[1].textContent).toContain("子智能体第2轮思考：核对检索结果。");
     expect(childSegments()[1].querySelector('[data-testid="process-tool"]')).toBeTruthy();
     expect(childSegments()[0].textContent).not.toContain("子智能体第1轮思考");
+    expect(childSegments()[4].textContent).not.toContain("子智能体第5轮思考");
     await click(roundHeaderOf(childSegments()[1]));
     expect(childSegments()[1].textContent).not.toContain("子智能体第2轮思考");
     expect(childSegments()).toHaveLength(5);
 
-    // 父级仍为两轮，标题与编号不受子级开合影响
+    // 父级仍为两轮，标题、开合状态与编号不受子级开合影响
     expect(processSegments()).toHaveLength(2);
     expect(segmentHeaderTexts()).toEqual([
       expect.stringContaining("第 1 轮"),
       expect.stringContaining("第 2 轮"),
     ]);
+    expect(roundHeaders(processCard())[0].getAttribute("aria-expanded")).toBe("true");
+    expect(roundHeaders(processCard())[1].getAttribute("aria-expanded")).toBe("false");
   });
 
   it("待审批：当前轮手动收起后摘要仍标出待审批，审批卡仍在总卡外可操作并完成任务", async () => {
@@ -781,6 +786,15 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       }, 20000),
     ).toBe(true);
     expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeNull();
+    // 完成后重开：三轮均默认收起并保留已完成状态，审批不再阻塞
+    await openProcessCard();
+    expect(processSegments()).toHaveLength(3);
+    expect(
+      roundHeaders(processCard()).every((el) => el.getAttribute("aria-expanded") === "false"),
+    ).toBe(true);
+    for (const segment of processSegments()) {
+      expect(roundHeaderOf(segment)!.textContent).toContain("已完成");
+    }
   });
 
   it("工具报错：异常轮可直接从标题定位出错，展开后核对错误详情", async () => {
@@ -823,6 +837,10 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
     expect(roundHeaderOf(processSegments()[0])!.textContent).toContain("出错");
     expect(roundHeaderOf(processSegments()[0])!.textContent).toContain("远程执行受控命令");
     expect(roundHeaderOf(processSegments()[1])!.textContent).toContain("已完成");
+    // 已结束历史回看：六个轮次标题全部默认收起（含末轮），异常行可直接点开
+    expect(
+      roundHeaders(processCard()).every((el) => el.getAttribute("aria-expanded") === "false"),
+    ).toBe(true);
 
     // 点开异常轮即可定位错误详情，其他轮标题留在原位
     await click(roundHeaderOf(processSegments()[0]));
@@ -833,5 +851,329 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
     const toolCard = round1.querySelector('[data-testid="process-tool"]') as HTMLElement;
     await click(toolCard.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
     expect(toolCard.textContent).toContain("blocked by host policy");
+  });
+});
+
+describe("工单 02：已结束回答重开时所有轮次默认收起", () => {
+  it("20 轮回答完成后重开总卡：20 个标题全部收起，点开末轮才见详情，合上再开与整页重载仍全部收起", async () => {
+    const h = await setup({
+      responses: (host) => [
+        ...Array.from({ length: 19 }, (_, i) => toolRound(i + 1, host.id)),
+        finalRound(20),
+      ],
+    });
+
+    await startNewConversation("@istore 逐轮核对二十项检查");
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(FINAL_REPLY_TEXT));
+      }, 20000),
+    ).toBe(true);
+
+    const allCollapsed = () => {
+      const headers = roundHeaders(processCard());
+      return (
+        headers.length === 20 &&
+        headers.every((el) => el.getAttribute("aria-expanded") === "false")
+      );
+    };
+    // 整次回答结束：总卡自动收起并保留统计
+    expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeNull();
+    expect(processCard()!.textContent).toContain("20 轮推理");
+    expect(processCard()!.textContent).toContain("19 次工具调用");
+    expect(processCard()!.textContent).toContain("tokens");
+
+    // 重开总卡：20 个标题按序全部收起，末轮不例外
+    await openProcessCard();
+    expect(segmentHeaderTexts()).toEqual(
+      Array.from({ length: 20 }, (_, i) => expect.stringContaining(`第 ${i + 1} 轮`)),
+    );
+    expect(allCollapsed()).toBe(true);
+    expect(roundHeaderOf(processSegments()[19])!.textContent).toContain("已完成");
+    for (let i = 0; i < 20; i++) {
+      expect(processSegments()[i].textContent).not.toContain(ROUND_THOUGHT(i + 1));
+    }
+    expect(processCard()!.querySelector('[data-testid="process-thinking"]')).toBeNull();
+
+    // 点击末轮标题才看到其详情，其余轮次保持收起
+    await click(roundHeaders(processCard())[19]);
+    expect(roundHeaders(processCard())[19].getAttribute("aria-expanded")).toBe("true");
+    expect(processSegments()[19].textContent).toContain(ROUND_THOUGHT(20));
+    expect(processSegments()[19].querySelector('[data-testid="process-thinking"]')).toBeTruthy();
+    expect(processSegments()[0].textContent).not.toContain(ROUND_THOUGHT(1));
+
+    // 再次合上并重开总卡：全部轮次重新默认收起
+    await click(processCard()!.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+    expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeNull();
+    await openProcessCard();
+    expect(allCollapsed()).toBe(true);
+
+    // 整页重载（重新从历史消息恢复）：总卡默认收起，重开后 20 个标题仍全部收起
+    const sessionId = h.db.listConversations()[0].id;
+    unmount();
+    mount(`/agentic-chat/${sessionId}`);
+    expect(await waitFor(() => Boolean(processCard()), 12000)).toBe(true);
+    expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeNull();
+    await openProcessCard();
+    expect(segmentHeaderTexts()).toEqual(
+      Array.from({ length: 20 }, (_, i) => expect.stringContaining(`第 ${i + 1} 轮`)),
+    );
+    expect(allCollapsed()).toBe(true);
+  }, 60000);
+
+  it("单轮直答完成后重开：唯一轮次默认收起，点开才见思考，合上再开与整页重载仍收起", async () => {
+    const DIRECT_REPLY = "单轮直答：主机状态正常。";
+    const h = await setup({
+      responses: () => [
+        fauxAssistantMessage([fauxThinking(ROUND_THOUGHT(1)), fauxText(DIRECT_REPLY)]),
+      ],
+    });
+
+    await startNewConversation("主机状态如何");
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(DIRECT_REPLY));
+      }, 20000),
+    ).toBe(true);
+
+    // 整次回答结束：总卡自动收起并保留统计
+    expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeNull();
+    expect(processCard()!.textContent).toContain("1 轮推理");
+
+    // 重开总卡：唯一一轮也默认收起为一行标题
+    await openProcessCard();
+    expect(segmentHeaderTexts()).toEqual([expect.stringContaining("第 1 轮")]);
+    const header = roundHeaders(processCard())[0];
+    expect(header.textContent).toContain("已完成");
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(processSegments()[0].textContent).not.toContain(ROUND_THOUGHT(1));
+    expect(processCard()!.querySelector('[data-testid="process-thinking"]')).toBeNull();
+
+    // 点击标题后才展开该轮思考，最终回复不在详情内重渲染
+    await click(header);
+    expect(roundHeaders(processCard())[0].getAttribute("aria-expanded")).toBe("true");
+    expect(processSegments()[0].textContent).toContain(ROUND_THOUGHT(1));
+    expect(processSegments()[0].textContent).not.toContain(DIRECT_REPLY);
+
+    // 再次合上并重开总卡：唯一一轮重新默认收起
+    await click(processCard()!.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+    expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeNull();
+    await openProcessCard();
+    expect(roundHeaders(processCard())[0].getAttribute("aria-expanded")).toBe("false");
+
+    // 整页重载：总卡默认收起，重开后唯一轮次仍默认收起
+    const sessionId = h.db.listConversations()[0].id;
+    unmount();
+    mount(`/agentic-chat/${sessionId}`);
+    expect(await waitFor(() => Boolean(processCard()), 12000)).toBe(true);
+    expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeNull();
+    await openProcessCard();
+    expect(segmentHeaderTexts()).toEqual([expect.stringContaining("第 1 轮")]);
+    expect(roundHeaders(processCard())[0].getAttribute("aria-expanded")).toBe("false");
+  }, 45000);
+
+  it("父级仍在运行时已完成子智能体 5 轮：轨迹 5 个标题全收起且独立编号开合，父级后续失败不改写子级状态", async () => {
+    const CHILD_FINAL = "子智能体结论：默认超时为 30 秒。";
+    const h = await setup({
+      kbName: "架构文档库",
+      gatedExecutions: [0],
+      responses: (host) => [
+        fauxAssistantMessage(
+          [
+            fauxThinking(ROUND_THOUGHT(1)),
+            fauxToolCall(
+              "delegate_subagent",
+              { task: "检索 Redis 哨兵故障转移超时" },
+              { id: "call_sub_parent_1" },
+            ),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        ...Array.from({ length: 4 }, (_, i) =>
+          fauxAssistantMessage(
+            [
+              fauxThinking(`子智能体第${i + 1}轮思考：核对检索结果。`),
+              fauxToolCall(
+                "kb_search",
+                { query: `Redis 哨兵超时 ${i + 1}` },
+                { id: `sub_call_${i}` },
+              ),
+            ],
+            { stopReason: "toolUse" },
+          ),
+        ),
+        fauxAssistantMessage([
+          fauxThinking("子智能体第5轮思考：给出结论。"),
+          fauxText(CHILD_FINAL),
+        ]),
+        fauxAssistantMessage(
+          [
+            fauxThinking(ROUND_THOUGHT(2)),
+            fauxToolCall(
+              "host_exec",
+              { host_id: host.id, command: "uptime" },
+              { id: "call_parent_r2" },
+            ),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage([], {
+          stopReason: "error",
+          errorMessage: "insufficient_quota: 上游模型额度不足",
+        }),
+      ],
+    });
+    expect(h.kb).toBeTruthy();
+    await h.runtime.pipeline.ingest({
+      kbId: h.kb!.id,
+      filename: "redis-ha.md",
+      contentBuffer: Buffer.from("Redis 哨兵模式故障转移超时时间默认为 30 秒。"),
+      source: "upload",
+    });
+
+    await startNewConversation("@istore @架构文档库 Redis 哨兵故障转移超时是多久？");
+
+    // 父级第 2 轮工具被闸门暂停：父级仍在运行，而子智能体已在第 1 轮委派中完成 5 轮
+    expect(await waitFor(() => h.gates.get(0)!.started, 20000)).toBe(true);
+    expect(await waitFor(() => processSegments().length === 2, 8000)).toBe(true);
+    expect(segmentHeaderTexts()).toEqual([
+      expect.stringContaining("第 1 轮"),
+      expect.stringContaining("第 2 轮"),
+    ]);
+    expect(roundHeaders(processCard())[1].textContent).toContain("工具执行中");
+    expect(roundHeaders(processCard())[1].getAttribute("aria-current")).toBe("step");
+    // 运行中默认只展开当前第 2 轮，已完成的第 1 轮收起
+    expect(roundHeaders(processCard())[0].getAttribute("aria-expanded")).toBe("false");
+    expect(roundHeaders(processCard())[1].getAttribute("aria-expanded")).toBe("true");
+
+    // 点开父级第 1 轮与委派工具卡，进入已完成的子智能体轨迹
+    await click(roundHeaders(processCard())[0]);
+    const delegateTool = () =>
+      [...processCard()!.querySelectorAll('[data-testid="process-tool"]')].find((el) =>
+        el.textContent?.includes("委派子智能体深入处理"),
+      ) as HTMLElement;
+    await click(delegateTool().querySelector('[data-testid="process-tool-header"]') as HTMLElement);
+    const childSegments = () =>
+      [...delegateTool().querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[];
+
+    // 子级 5 个编号标题各占一行、全部收起（含末轮），即使父级仍在运行也不自动展开末轮
+    expect(childSegments()).toHaveLength(5);
+    expect(childSegments().map((el) => roundHeaderOf(el)?.textContent)).toEqual([
+      expect.stringContaining("第 1 轮"),
+      expect.stringContaining("第 2 轮"),
+      expect.stringContaining("第 3 轮"),
+      expect.stringContaining("第 4 轮"),
+      expect.stringContaining("第 5 轮"),
+    ]);
+    for (let i = 0; i < 5; i++) {
+      const header = roundHeaderOf(childSegments()[i])!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(header.getAttribute("aria-current")).toBeNull();
+      expect(header.textContent).toContain("已完成");
+      expect(header.textContent).not.toMatch(/生成中|工具执行中|出错|中断/);
+      expect(childSegments()[i].textContent).not.toContain(`子智能体第${i + 1}轮思考`);
+    }
+    expect(childSegments()[4].textContent).not.toContain(CHILD_FINAL);
+
+    // 点开子级第 2 轮：只展开该轮详情，父级两轮的开合与编号不受影响
+    await click(roundHeaderOf(childSegments()[1])!);
+    expect(roundHeaderOf(childSegments()[1])!.getAttribute("aria-expanded")).toBe("true");
+    expect(childSegments()[1].textContent).toContain("子智能体第2轮思考：核对检索结果。");
+    expect(childSegments()[0].textContent).not.toContain("子智能体第1轮思考");
+    expect(childSegments()[4].textContent).not.toContain("子智能体第5轮思考");
+    expect(roundHeaderOf(processSegments()[0])!.getAttribute("aria-expanded")).toBe("true");
+    expect(roundHeaderOf(processSegments()[1])!.getAttribute("aria-expanded")).toBe("true");
+
+    // 放行父级第 2 轮工具后父级模型调用失败：总卡自动收起，已完成子级不被改写成出错
+    h.gates.get(0)!.release();
+    expect(
+      await waitFor(
+        () =>
+          Boolean(
+            container
+              .querySelector('[data-testid="assistant-error"]')
+              ?.textContent?.includes("上游模型额度不足"),
+          ),
+        20000,
+      ),
+    ).toBe(true);
+    expect(processCard()!.querySelector('[data-testid="process-card-body"]')).toBeNull();
+    await openProcessCard();
+    expect(processSegments()).toHaveLength(2);
+    expect(roundHeaderOf(processSegments()[1])!.textContent).toContain("出错");
+    expect(roundHeaderOf(processSegments()[0])!.getAttribute("aria-expanded")).toBe("false");
+
+    await click(roundHeaderOf(processSegments()[0])!);
+    await click(delegateTool().querySelector('[data-testid="process-tool-header"]') as HTMLElement);
+    expect(childSegments()).toHaveLength(5);
+    for (let i = 0; i < 5; i++) {
+      const header = roundHeaderOf(childSegments()[i])!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(header.textContent).toContain("已完成");
+      expect(header.textContent).not.toContain("出错");
+      expect(header.textContent).not.toContain("中断");
+    }
+    await click(roundHeaderOf(childSegments()[1])!);
+    expect(childSegments()[1].textContent).toContain("子智能体第2轮思考：核对检索结果。");
+  }, 45000);
+
+  it("长工具名：已结束重开后收起标题保留完整动作名与出错状态，点开可核对完整动作与参数", async () => {
+    const LONG_TOOL =
+      "host_run_extremely_long_diagnostic_procedure_for_narrow_header_truncation_check";
+    mockSessions([
+      {
+        id: "u1",
+        session_id: "s1",
+        role: "user",
+        content: "清理磁盘",
+        created_at: "",
+        sources: [],
+      },
+      historyMessage([
+        {
+          thought: ROUND_THOUGHT(1),
+          tool: { name: "host_exec", input: { host_id: "h1", command: "uptime" }, output: "OK" },
+        },
+        {
+          thought: ROUND_THOUGHT(2),
+          tool: {
+            name: LONG_TOOL,
+            input: { target: "istore", detail: "full-action-params" },
+            error: "Tool is not available",
+          },
+        },
+        {
+          thought: ROUND_THOUGHT(3),
+          tool: { name: "host_exec", input: { host_id: "h1", command: "df -h" }, output: "OK" },
+        },
+      ]),
+    ]);
+    mount("/agentic-chat/s1");
+    expect(await waitFor(() => Boolean(processCard()), 10000)).toBe(true);
+    await openProcessCard();
+
+    const headers = roundHeaders(processCard());
+    expect(headers.map((el) => el.textContent)).toEqual([
+      expect.stringContaining("第 1 轮"),
+      expect.stringContaining("第 2 轮"),
+      expect.stringContaining("第 3 轮"),
+    ]);
+    expect(headers.every((el) => el.getAttribute("aria-expanded") === "false")).toBe(true);
+    expect(headers[1].textContent).toContain("出错");
+    expect(headers[1].textContent).toContain(LONG_TOOL);
+    // 标题动作名保留全名供窄屏省略时悬停核对
+    expect(headers[1].querySelector(`[title="${LONG_TOOL}"]`)).toBeTruthy();
+
+    // 点开异常轮与工具详情，核对完整动作名、输入参数与错误
+    await click(headers[1]);
+    const round2 = processSegments()[1];
+    expect(round2.textContent).toContain(LONG_TOOL);
+    const toolCard = round2.querySelector('[data-testid="process-tool"]') as HTMLElement;
+    await click(toolCard.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
+    expect(toolCard.textContent).toContain("失败");
+    expect(toolCard.textContent).toContain("full-action-params");
+    expect(toolCard.textContent).toContain("Tool is not available");
   });
 });
