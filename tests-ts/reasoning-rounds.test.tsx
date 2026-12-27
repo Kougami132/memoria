@@ -107,6 +107,31 @@ afterEach(async () => {
   await cleanupHarness();
 });
 
+/**
+ * 按用户路径打开某个过程总卡里的委派子智能体：必要时展开总卡与父级第 1 轮，再点开委派工具卡。
+ * 子级分段用取值函数现查：流式与轮询投影可能替换节点，不持有过期引用。
+ */
+async function openDelegatedChild(card: HTMLElement = processCard()!) {
+  if (!card.querySelector('[data-testid="process-card-body"]')) {
+    await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+  }
+  const topSegments = () =>
+    [...card.querySelectorAll('[data-testid="process-card-body"] > [data-testid="process-segment"]')].map(
+      (el) => el as HTMLElement,
+    );
+  const delegateTool = () =>
+    [...card.querySelectorAll('[data-testid="process-tool"]')].find((el) =>
+      el.textContent?.includes("委派子智能体深入处理"),
+    ) as HTMLElement;
+  await expandRound(topSegments()[0]);
+  await click(delegateTool().querySelector('[data-testid="process-tool-header"]') as HTMLElement);
+  return {
+    parentSegments: topSegments(),
+    childSegments: () =>
+      [...delegateTool().querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[],
+  };
+}
+
 describe("工单 01：推理轮次的编号与执行状态", () => {
   it("纯单轮直答：过程卡内标出第 1 轮与已完成，不虚构额外轮次", async () => {
     const h = await setup();
@@ -577,34 +602,17 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     expect(await waitFor(() => processCards().length === 2, 12000)).toBe(true);
     const [completedCard, interruptedCard] = processCards();
 
-    /** 打开总卡、点开委派轮与委派工具卡，取出父级轮次与子级轨迹分段。 */
-    const openSubagent = async (card: HTMLElement) => {
-      if (!card.querySelector('[data-testid="process-card-body"]')) {
-        await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
-      }
-      const parentSegments = [
-        ...card.querySelectorAll('[data-testid="process-card-body"] > [data-testid="process-segment"]'),
-      ] as HTMLElement[];
-      await expandRound(parentSegments[0]);
-      const delegateTool = parentSegments[0].querySelector('[data-testid="process-tool"]') as HTMLElement;
-      await click(delegateTool.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
-      return {
-        parentSegments,
-        childSegments: [...delegateTool.querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[],
-      };
-    };
+    const completed = await openDelegatedChild(completedCard);
+    expect(completed.childSegments()).toHaveLength(2);
+    expect(roundHeader(completed.childSegments()[0])!.textContent).toContain("已完成");
+    expect(roundHeader(completed.childSegments()[1])!.textContent).toContain("已完成");
 
-    const completed = await openSubagent(completedCard);
-    expect(completed.childSegments).toHaveLength(2);
-    expect(roundHeader(completed.childSegments[0])!.textContent).toContain("已完成");
-    expect(roundHeader(completed.childSegments[1])!.textContent).toContain("已完成");
-
-    const interrupted = await openSubagent(interruptedCard);
+    const interrupted = await openDelegatedChild(interruptedCard);
     expect(interrupted.parentSegments).toHaveLength(1);
     expect(roundHeader(interrupted.parentSegments[0])!.textContent).toContain("中断");
-    expect(interrupted.childSegments).toHaveLength(2);
-    expect(roundHeader(interrupted.childSegments[0])!.textContent).toContain("已完成");
-    const childLast = roundHeader(interrupted.childSegments[1])!.textContent ?? "";
+    expect(interrupted.childSegments()).toHaveLength(2);
+    expect(roundHeader(interrupted.childSegments()[0])!.textContent).toContain("已完成");
+    const childLast = roundHeader(interrupted.childSegments()[1])!.textContent ?? "";
     expect(childLast).toContain("第 2 轮");
     expect(childLast).toContain("中断");
     expect(childLast).not.toContain("已完成");
@@ -856,18 +864,6 @@ describe("子智能体：已成功结束的委派不继承父级后续状态", (
   const childFinalRound = () =>
     fauxAssistantMessage([fauxThinking("子智能体第2轮思考：给结论。"), fauxText(CHILD_FINAL)]);
 
-  /** 打开过程总卡、展开父级第 1 轮与委派工具卡，返回子智能体轨迹的分段。 */
-  const openDelegatedChild = async () => {
-    if (!processCard()!.querySelector('[data-testid="process-card-body"]')) await openProcessCard();
-    await expandRound(processSegments()[0]);
-    const delegateTool = [
-      ...processSegments()[0].querySelectorAll('[data-testid="process-tool"]'),
-    ].find((el) => el.textContent?.includes("委派子智能体深入处理")) as HTMLElement;
-    await click(delegateTool.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
-    return () =>
-      [...delegateTool.querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[];
-  };
-
   const childHeaderTexts = (segments: HTMLElement[]) =>
     segments.map((segment) => roundHeader(segment)?.textContent ?? "");
 
@@ -899,7 +895,7 @@ describe("子智能体：已成功结束的委派不继承父级后续状态", (
     ).toBe(true);
     expect(roundHeader(processSegments()[1])!.getAttribute("aria-current")).toBe("step");
 
-    const childSegments = await openDelegatedChild();
+    const { childSegments } = await openDelegatedChild();
     expect(childSegments()).toHaveLength(2);
     for (const header of childHeaderTexts(childSegments())) {
       expect(header).toContain("已完成");
@@ -953,7 +949,7 @@ describe("子智能体：已成功结束的委派不继承父级后续状态", (
       ),
     ).toBe(true);
 
-    const childSegments = await openDelegatedChild();
+    const { childSegments } = await openDelegatedChild();
     expect(processSegments()).toHaveLength(1);
     expect(roundHeader(processSegments()[0])!.textContent).toContain("出错");
     expect(childSegments()).toHaveLength(2);
@@ -1019,7 +1015,7 @@ describe("子智能体：已成功结束的委派不继承父级后续状态", (
 
     mount(`/agentic-chat/${sessionId}`);
     expect(await waitFor(() => Boolean(processCard()), 12000)).toBe(true);
-    const childSegments = await openDelegatedChild();
+    const { childSegments } = await openDelegatedChild();
     expect(processSegments()).toHaveLength(2);
     expect(roundHeader(processSegments()[0])!.textContent).toContain("已完成");
     expect(roundHeader(processSegments()[1])!.textContent).toContain("中断");
@@ -1068,7 +1064,7 @@ describe("子智能体：已成功结束的委派不继承父级后续状态", (
       ),
     ).toBe(true);
 
-    const childSegments = await openDelegatedChild();
+    const { childSegments } = await openDelegatedChild();
     expect(processSegments()).toHaveLength(1);
     expect(roundHeader(processSegments()[0])!.textContent).toContain("出错");
     expect(childSegments().length).toBeGreaterThan(0);

@@ -326,6 +326,15 @@ const ROUND_STATUS_META: Record<RoundStatus, { label: string; tone: string }> = 
   completed: { label: '已完成', tone: 'text-emerald-600 dark:text-emerald-400' },
 }
 
+/** 工具 span 的结束态：报错优先于未结束，缺结束时间且无错误才算仍在运行。 */
+type SpanOutcome = 'running' | 'error' | 'completed'
+
+function getSpanOutcome(span: AgentTraceSpan): SpanOutcome {
+  if (span.error) return 'error'
+  if (!span.ended_at) return 'running'
+  return 'completed'
+}
+
 /** 工具 span 是否正在等待人工审批（流式审批事件与轮询 Span 详情两种来源）。 */
 function isToolPendingApproval(span: AgentTraceSpan, pendingApprovalToolIds: string[]): boolean {
   if (span.ended_at || span.error) return false
@@ -879,8 +888,9 @@ function TraceSpanCard({
   const [expanded, setExpanded] = useState(false)
   const toolName = span.name
   const displayName = getToolDisplayName(toolName)
-  const isRunning = !span.ended_at && !span.error
-  const isError = Boolean(span.error)
+  const spanOutcome = getSpanOutcome(span)
+  const isRunning = spanOutcome === 'running'
+  const isError = spanOutcome === 'error'
   const agentName = span.agent_name || (span.agent_id === 'orchestrator' ? 'Orchestrator' : span.agent_id ? span.agent_id : 'Orchestrator')
   const isOrchestrator = span.agent_id === 'orchestrator'
 
@@ -890,11 +900,11 @@ function TraceSpanCard({
   const childSpans: AgentTraceSpan[] = Array.isArray((rawData as any)?.details?.spans)
     ? (rawData as any).details.spans
     : []
-  // 委派已明确成功结束（有结束时间且无错误）时子级轨迹是既成事实：不再继承父级后续的
-  // 在途/失败/中断状态，只按子级自身证据展示；未完成或出错的委派仍沿用父级状态。
-  const delegationSettled = Boolean(span.ended_at) && !span.error
-  const childIsInFlight = isInFlight && !delegationSettled
-  const childMessageStatus = delegationSettled ? undefined : messageStatus
+  // 该 span 已明确成功结束（有结束时间且无错误）时子级轨迹是既成事实：不再继承父级后续的
+  // 在途/失败/中断状态，只按子级自身证据展示；未完成或出错的仍沿用父级状态。
+  const spanCompleted = spanOutcome === 'completed'
+  const childIsInFlight = isInFlight && !spanCompleted
+  const childMessageStatus = spanCompleted ? undefined : messageStatus
   // 子智能体内部轨迹复用同一套按请求分段的统一过程视图（含收尾分段的结论文本）。
   const childSegments = buildProcessSegments(childSpans, {
     includeAllText: true,
