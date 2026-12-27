@@ -423,19 +423,30 @@ function ProcessSegments({
     }
   })
 
-  const layouts: RoundLayout[] = segments.map((segment, index) => {
+  // 轮次身份按推理轮次序号（而非 span id）：在飞的 span id 可能在流式/轮询投影间变化，
+  // 阅读位置与手动展开必须跨这种投影切换保持在同一轮上。
+  const roundKeyOf = (index: number): string => {
+    const meta = metas[index]
+    return meta ? `round_${meta.roundNumber}` : segments[index].key
+  }
+
+  const layouts: RoundLayout[] = segments.map((_segment, index) => {
     const meta = metas[index]
     if (!meta) return 'expanded'
-    const override = roundOverrides[segment.key]
+    const override = roundOverrides[roundKeyOf(index)]
     if (override === 'expanded') return 'expanded'
     if (meta.defaultLayout === 'hidden') return 'hidden'
     return override === 'collapsed' ? 'collapsed' : meta.defaultLayout
   })
 
+  const markRoundExpanded = (key: string) => {
+    setRoundOverrides((prev) => (prev[key] === 'expanded' ? prev : { ...prev, [key]: 'expanded' }))
+  }
+
   const toggleRound = (index: number) => {
-    const segment = segments[index]
     const meta = metas[index]
     if (!meta) return
+    const key = roundKeyOf(index)
     const collapsed = layouts[index] === 'expanded'
     const nextOverride: 'expanded' | 'collapsed' | null = collapsed
       ? // 本来属于「更早的轮次」的轮次收起后回到入口内，不留下滞存的单行摘要。
@@ -445,8 +456,8 @@ function ProcessSegments({
       : 'expanded'
     setRoundOverrides((prev) => {
       const next = { ...prev }
-      if (nextOverride) next[segment.key] = nextOverride
-      else delete next[segment.key]
+      if (nextOverride) next[key] = nextOverride
+      else delete next[key]
       return next
     })
   }
@@ -476,21 +487,22 @@ function ProcessSegments({
           <EarlierRounds
             key="earlier_rounds"
             rounds={hiddenIndices.map((hiddenIndex) => ({
-              key: segments[hiddenIndex].key,
+              key: roundKeyOf(hiddenIndex),
               meta: metas[hiddenIndex]!,
             }))}
             open={earlierOpen}
             onToggle={() => setEarlierOpen((v) => !v)}
-            onOpenRound={(key) => setRoundOverrides((prev) => ({ ...prev, [key]: 'expanded' }))}
+            onOpenRound={(key) => markRoundExpanded(key)}
           />,
         )
       }
       return
     }
-    pushDivider(segment.key)
+    const key = roundKeyOf(index)
+    pushDivider(key)
     blocks.push(
       <ProcessSegmentItem
-        key={segment.key}
+        key={key}
         segment={segment}
         isInFlight={isInFlight}
         pendingApprovalToolIds={pendingApprovalToolIds}
@@ -500,6 +512,7 @@ function ProcessSegments({
         isCurrentRound={meta?.isCurrentRound ?? false}
         expanded={layouts[index] === 'expanded'}
         onToggleRound={() => toggleRound(index)}
+        onUserExpand={meta ? () => markRoundExpanded(key) : undefined}
       />,
     )
   })
@@ -609,6 +622,7 @@ function ProcessSegmentItem({
   isCurrentRound = false,
   expanded = true,
   onToggleRound,
+  onUserExpand,
 }: {
   segment: ProcessSegment
   isInFlight: boolean
@@ -619,6 +633,8 @@ function ProcessSegmentItem({
   isCurrentRound?: boolean
   expanded?: boolean
   onToggleRound?: () => void
+  /** 用户在本轮内主动展开详情（思考全文/上下文/工具详情）时告知上层保留该轮。 */
+  onUserExpand?: () => void
 }) {
   const [contextOpen, setContextOpen] = useState(false)
   const usage = segment.usage
@@ -679,7 +695,10 @@ function ProcessSegmentItem({
           {hasContext && (
             <button
               data-testid="process-context-toggle"
-              onClick={() => setContextOpen((v) => !v)}
+              onClick={() => {
+                if (!contextOpen) onUserExpand?.()
+                setContextOpen((v) => !v)
+              }}
               className="text-primary/80 hover:text-primary underline-offset-2 hover:underline"
             >
               {contextOpen ? '收起上下文' : '查看上下文'}
@@ -715,7 +734,7 @@ function ProcessSegmentItem({
       )}
 
       {/* 2. 模型思考：主色左竖线导轨 + 弱化灰字 */}
-      {segment.thinking && <ThinkingBlock thinking={segment.thinking} />}
+      {segment.thinking && <ThinkingBlock thinking={segment.thinking} onExpandFull={onUserExpand} />}
 
       {/* 3. 中途过渡文本：无左竖线 + 高对比正文色 + 完整 GFM Markdown */}
       {segment.text && (
@@ -733,6 +752,7 @@ function ProcessSegmentItem({
               span={span}
               isInFlight={isInFlight}
               pendingApprovalToolIds={pendingApprovalToolIds}
+              onExpandDetails={onUserExpand}
             />
           ))}
         </div>
@@ -749,7 +769,14 @@ const FULL_MAX_LINES = 12
  * 模型思考：默认只预览渲染后末尾 3 行（显式换行与窄屏自动折行都计入），
  * 可原地展开约 12 行高的全文滚动区；全文在底部时跟随新增内容，上滚后保留阅读位置。
  */
-function ThinkingBlock({ thinking }: { thinking: string }) {
+function ThinkingBlock({
+  thinking,
+  onExpandFull,
+}: {
+  thinking: string
+  /** 用户主动展开全文时通知所属轮次保留展开状态。 */
+  onExpandFull?: () => void
+}) {
   const [expanded, setExpanded] = useState(false)
   const [overflowing, setOverflowing] = useState(
     () => thinking.split(/\r?\n/).length > PREVIEW_LINES,
@@ -788,6 +815,7 @@ function ThinkingBlock({ thinking }: { thinking: string }) {
   }, [expanded, thinking])
 
   const toggle = () => {
+    if (!expanded) onExpandFull?.()
     setExpanded((prev) => {
       if (!prev) followRef.current = true
       return !prev
@@ -856,10 +884,13 @@ function TraceSpanCard({
   span,
   isInFlight,
   pendingApprovalToolIds,
+  onExpandDetails,
 }: {
   span: AgentTraceSpan
   isInFlight: boolean
   pendingApprovalToolIds: string[]
+  /** 用户主动展开工具详情时通知所属轮次保留展开状态。 */
+  onExpandDetails?: () => void
 }) {
   const [expanded, setExpanded] = useState(false)
   const toolName = span.name
@@ -887,7 +918,10 @@ function TraceSpanCard({
     <div data-testid="process-tool" className="border border-border/70 rounded-md bg-background/50 overflow-hidden text-xs">
       <div
         data-testid="process-tool-header"
-        onClick={() => setExpanded(!expanded)}
+        onClick={() => {
+          if (!expanded) onExpandDetails?.()
+          setExpanded(!expanded)
+        }}
         className="flex items-center justify-between px-2.5 py-1.5 cursor-pointer hover:bg-muted/40 transition-colors"
       >
         <div className="flex items-center gap-2 overflow-hidden">

@@ -1,5 +1,5 @@
 import { Button } from '@/components/ui/button'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useParams } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
@@ -363,9 +363,16 @@ export function AgenticChat() {
     }
   }, [activeSessionId])
 
-  const handleMessagesScroll = () => {
+  const handleMessagesScroll = (event?: UIEvent<HTMLDivElement>) => {
     const el = messagesContainerRef.current
     if (!el) return
+    const target = event?.target as HTMLElement | null
+    // 嵌套滚动区（如思考全文）向上翻阅时同样暂停整页跟随，避免新输出把正在阅读的内容拉出视野；
+    // 该区回到底部且消息区本身在底部时再恢复跟随。
+    if (target && target !== el && el.contains(target) && target.scrollHeight - target.scrollTop - target.clientHeight >= 4) {
+      stickToBottomRef.current = false
+      return
+    }
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64
     stickToBottomRef.current = atBottom
   }
@@ -1138,6 +1145,7 @@ export function AgenticChat() {
         <div
           ref={messagesContainerRef}
           onScroll={handleMessagesScroll}
+          onScrollCapture={handleMessagesScroll}
           className="flex-1 overflow-y-auto p-4 space-y-6"
         >
           {messages.length === 0 && !streamState ? (
