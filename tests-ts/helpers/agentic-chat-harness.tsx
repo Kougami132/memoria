@@ -147,19 +147,9 @@ export const roundHeaders = (rootEl: ParentNode | null) =>
 export const roundHeaderOf = (segment: HTMLElement | null | undefined) =>
   (segment?.querySelector('[data-testid="process-round-header"]') as HTMLElement | null) ?? null;
 
-/** 顶层可见轮次自身的标题行（不含更早入口列表里的标题）。 */
+/** 顶层可见轮次自身的标题行。 */
 export const segmentHeaderTexts = () =>
   processSegments().map((segment) => roundHeaderOf(segment)?.textContent ?? "");
-
-export const earlierToggle = (scope: ParentNode = container) =>
-  scope.querySelector('[data-testid="process-earlier-toggle"]') as HTMLElement | null;
-
-export const earlierRows = (scope: ParentNode = container) =>
-  [
-    ...(scope.querySelectorAll(
-      '[data-testid="process-earlier-list"] [data-testid="process-round-header"]',
-    ) ?? []),
-  ] as HTMLElement[];
 
 export const answerBubbles = () =>
   [...container.querySelectorAll('[data-testid="assistant-answer"]')] as HTMLElement[];
