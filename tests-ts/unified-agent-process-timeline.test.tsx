@@ -378,9 +378,10 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
       expect(divider.className).toContain("border-t");
     }
 
-    // 前两轮默认各留一行摘要，按用户路径逐轮点开后再核对四层元素
+    // 已结束回答重开时每轮默认只留一行摘要，按用户路径逐轮点开后再核对四层元素
     await expandRound(segments[0]);
     await expandRound(segments[1]);
+    await expandRound(segments[2]);
     // 第 1 段：元信息 → 左竖线思考 → Markdown 中途文本 → 工具子卡片
     expect(processLayers(segments[0])).toEqual([
       "process-thinking",
@@ -560,8 +561,9 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     const nested = [...subTool!.querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[];
     expect(nested).toHaveLength(2);
     expect(subTool!.querySelectorAll('[data-testid="process-segment-divider"]')).toHaveLength(1);
-    // 子智能体第 1 段同样默认只留一行摘要，点开后核对思考 + 中途文本 + 子工具卡片
+    // 已完成的子智能体轨迹同样默认每轮各留一行摘要，点开后核对思考 + 中途文本 + 子工具卡片
     await expandRound(nested[0]);
+    await expandRound(nested[1]);
     expect(nested[0].textContent).toContain("子智能体思考：先查知识库");
     expect(nested[0].textContent).toContain("子智能体中途说明：正在检索知识库。");
     expect(
@@ -582,7 +584,7 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     expect(container.textContent).toContain("redis-ha.md");
   });
 
-  it("纯单轮直答：完成后保留默认收起的单行过程顶栏，点开可查看 Token 与原始输入上下文", async () => {
+  it("纯单轮直答：完成后保留默认收起的单行过程顶栏，点开总卡与唯一轮次可查看 Token 与原始输入上下文", async () => {
     const h = await setup();
     h.faux.setResponses([fauxAssistantMessage([fauxText(FINAL_REPLY_TEXT)])]);
 
@@ -603,6 +605,8 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
     const segments = processSegments();
     expect(segments).toHaveLength(1);
+    // 已结束总卡里的唯一轮次同样默认收起，点击标题后才展开详情
+    await expandRound(segments[0]);
     expect(segments[0].textContent).toContain("tokens");
     expect(segments[0].querySelector('[data-testid="process-thinking"]')).toBeNull();
     expect(segments[0].querySelector('[data-testid="process-mid-text"]')).toBeNull();
@@ -652,6 +656,10 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     for (const card of cards) {
       if (!card.querySelector('[data-testid="process-card-body"]')) {
         await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+      }
+      // 失败回答已落定：每轮默认收起为一行标题，点开后核对首轮思考与中途文本
+      for (const header of [...card.querySelectorAll('[data-testid="process-round-header"]')]) {
+        if (header.getAttribute("aria-expanded") === "false") await click(header as HTMLElement);
       }
     }
     const archived = cards.filter(

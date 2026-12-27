@@ -409,6 +409,16 @@ describe("Agent Tracing 完整性回归测试（LLM generation、新工具映射
         traceBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       });
 
+      // 已结束回答重开后轮次默认收起为一行标题，点击标题才展开轮次详情
+      const roundHeader = document.querySelector(
+        '[data-testid="process-round-header"]',
+      ) as HTMLElement | null;
+      expect(roundHeader).toBeTruthy();
+      expect(roundHeader!.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => {
+        roundHeader!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+
       const html = container.textContent || "";
       // 旧版「LLM 推理与决策」重型卡片行已淘汰，改为段首轻量模型元信息
       expect(html).not.toContain("LLM 推理与决策");

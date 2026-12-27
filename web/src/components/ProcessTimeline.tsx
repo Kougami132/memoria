@@ -378,11 +378,11 @@ function summarizeSegmentActions(segment: ProcessSegment): string {
   return names.join('、')
 }
 
-/** 折叠布局：当前轮默认展开，其余轮次各留一行标题，全部直接可见。 */
+/** 折叠布局：运行中仅当前轮默认展开；已结束（含历史回看与再次开合）每轮都默认收起为一行标题。 */
 type RoundLayout = 'expanded' | 'collapsed'
 
-function defaultRoundLayout(roundsFromEnd: number): RoundLayout {
-  return roundsFromEnd === 0 ? 'expanded' : 'collapsed'
+function defaultRoundLayout(isInFlight: boolean, roundsFromEnd: number): RoundLayout {
+  return isInFlight && roundsFromEnd === 0 ? 'expanded' : 'collapsed'
 }
 
 interface RoundMeta {
@@ -427,7 +427,7 @@ function ProcessSegments({
         messageStatus,
       }),
       actionLabel: summarizeSegmentActions(segment),
-      defaultLayout: defaultRoundLayout(generationCount - roundNumber),
+      defaultLayout: defaultRoundLayout(isInFlight, generationCount - roundNumber),
     }
   })
 
