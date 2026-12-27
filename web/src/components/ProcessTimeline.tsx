@@ -378,13 +378,11 @@ function summarizeSegmentActions(segment: ProcessSegment): string {
   return names.join('、')
 }
 
-/** 折叠布局：最近一轮展开，前两轮各一行摘要，更早的轮次归入「更早的轮次」入口。 */
-type RoundLayout = 'expanded' | 'collapsed' | 'hidden'
+/** 折叠布局：当前轮默认展开，其余轮次各留一行标题，全部直接可见。 */
+type RoundLayout = 'expanded' | 'collapsed'
 
 function defaultRoundLayout(roundsFromEnd: number): RoundLayout {
-  if (roundsFromEnd === 0) return 'expanded'
-  if (roundsFromEnd <= 2) return 'collapsed'
-  return 'hidden'
+  return roundsFromEnd === 0 ? 'expanded' : 'collapsed'
 }
 
 interface RoundMeta {
@@ -409,7 +407,6 @@ function ProcessSegments({
 }) {
   // 用户手动展开/收起的轮次：新轮次到来、增量更新与轮询刷新都尊重该选择。
   const [roundOverrides, setRoundOverrides] = useState<Record<string, 'expanded' | 'collapsed'>>({})
-  const [earlierOpen, setEarlierOpen] = useState(false)
 
   const lastGenerationIndex = segments.reduce(
     (last, segment, index) => (segment.isGeneration ? index : last),
@@ -444,10 +441,7 @@ function ProcessSegments({
   const layouts: RoundLayout[] = segments.map((_segment, index) => {
     const meta = metas[index]
     if (!meta) return 'expanded'
-    const override = roundOverrides[roundKeyOf(index)]
-    if (override === 'expanded') return 'expanded'
-    if (meta.defaultLayout === 'hidden') return 'hidden'
-    return override === 'collapsed' ? 'collapsed' : meta.defaultLayout
+    return roundOverrides[roundKeyOf(index)] ?? meta.defaultLayout
   })
 
   const markRoundExpanded = (key: string) => {
@@ -458,25 +452,12 @@ function ProcessSegments({
     const meta = metas[index]
     if (!meta) return
     const key = roundKeyOf(index)
-    const collapsed = layouts[index] === 'expanded'
-    const nextOverride: 'expanded' | 'collapsed' | null = collapsed
-      ? // 本来属于「更早的轮次」的轮次收起后回到入口内，不留下滞存的单行摘要。
-        meta.defaultLayout === 'hidden'
-        ? null
-        : 'collapsed'
-      : 'expanded'
-    setRoundOverrides((prev) => {
-      const next = { ...prev }
-      if (nextOverride) next[key] = nextOverride
-      else delete next[key]
-      return next
-    })
+    // 收起只收起该轮详情，标题留在原位；展开/收起都由用户选择覆盖默认布局。
+    const nextOverride = layouts[index] === 'expanded' ? 'collapsed' : 'expanded'
+    setRoundOverrides((prev) =>
+      prev[key] === nextOverride ? prev : { ...prev, [key]: nextOverride },
+    )
   }
-
-  const hiddenIndices = layouts.reduce<number[]>(
-    (hidden, layout, index) => (layout === 'hidden' ? [...hidden, index] : hidden),
-    [],
-  )
 
   const blocks: ReactNode[] = []
   const pushDivider = (key: string) => {
@@ -491,24 +472,6 @@ function ProcessSegments({
   }
   segments.forEach((segment, index) => {
     const meta = metas[index]
-    if (layouts[index] === 'hidden') {
-      if (meta && hiddenIndices[0] === index) {
-        pushDivider('earlier_rounds')
-        blocks.push(
-          <EarlierRounds
-            key="earlier_rounds"
-            rounds={hiddenIndices.map((hiddenIndex) => ({
-              key: roundKeyOf(hiddenIndex),
-              meta: metas[hiddenIndex]!,
-            }))}
-            open={earlierOpen}
-            onToggle={() => setEarlierOpen((v) => !v)}
-            onOpenRound={(key) => markRoundExpanded(key)}
-          />,
-        )
-      }
-      return
-    }
     const key = roundKeyOf(index)
     pushDivider(key)
     blocks.push(
@@ -527,46 +490,6 @@ function ProcessSegments({
   })
 
   return <>{blocks}</>
-}
-
-/** 更早的轮次入口：只展开按原始编号与时间顺序排列的标题列表，任一轮可单独查看。 */
-function EarlierRounds({
-  rounds,
-  open,
-  onToggle,
-  onOpenRound,
-}: {
-  rounds: Array<{ key: string; meta: RoundMeta }>
-  open: boolean
-  onToggle: () => void
-  onOpenRound: (key: string) => void
-}) {
-  return (
-    <div data-testid="process-earlier" className="px-3 py-2">
-      <button
-        type="button"
-        data-testid="process-earlier-toggle"
-        aria-expanded={open}
-        onClick={onToggle}
-        className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors"
-      >
-        {open ? <ChevronUp className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-        <span>{open ? `收起更早的 ${rounds.length} 轮` : `查看更早的 ${rounds.length} 轮`}</span>
-      </button>
-      {open && (
-        <div data-testid="process-earlier-list" className="mt-1 space-y-0.5">
-          {rounds.map(({ key, meta }) => (
-            <RoundHeader
-              key={key}
-              meta={meta}
-              expanded={false}
-              onToggle={() => onOpenRound(key)}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  )
 }
 
 /** 推理轮次标题行：编号优先，附带文字状态；同时是展开/收起该轮的操作入口。 */
@@ -588,7 +511,7 @@ function RoundHeader({
       aria-current={isCurrentRound ? 'step' : undefined}
       aria-expanded={expanded}
       onClick={onToggle}
-      className={`w-full flex items-center gap-1.5 rounded-md text-left transition-colors hover:bg-muted/40 ${
+      className={`w-full min-w-0 flex items-center gap-1.5 rounded-md text-left transition-colors hover:bg-muted/40 ${
         isCurrentRound
           ? 'text-xs font-semibold text-primary bg-primary/10 px-2 py-1 -mx-2'
           : 'text-[11px] font-medium text-muted-foreground px-1.5 py-1'
@@ -599,13 +522,18 @@ function RoundHeader({
       ) : (
         <ChevronRight className="w-3 h-3 flex-shrink-0" />
       )}
-      <span className="flex-shrink-0">第 {roundNumber} 轮</span>
-      <span className="text-muted-foreground">·</span>
-      <span className={`font-semibold ${statusMeta.tone}`}>{statusMeta.label}</span>
+      <span className="flex-shrink-0 whitespace-nowrap">第 {roundNumber} 轮</span>
+      <span className="flex-shrink-0 text-muted-foreground">·</span>
+      <span className={`flex-shrink-0 whitespace-nowrap font-semibold ${statusMeta.tone}`}>
+        {statusMeta.label}
+      </span>
       {actionLabel && (
         <>
-          <span className="text-muted-foreground">·</span>
-          <span className="font-normal text-muted-foreground truncate">{actionLabel}</span>
+          <span className="flex-shrink-0 text-muted-foreground">·</span>
+          {/* 窄屏下动作名在行尾省略，标题保持单行；完整动作可在展开后的工具详情核对 */}
+          <span className="min-w-0 truncate font-normal text-muted-foreground" title={actionLabel}>
+            {actionLabel}
+          </span>
         </>
       )}
     </button>
