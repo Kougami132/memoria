@@ -15,6 +15,7 @@ import {
   cleanupHarness,
   click,
   container,
+  expandAllRounds,
   flush,
   mockSessions,
   mockScrollBox,
@@ -42,13 +43,6 @@ async function openAllProcessCards() {
     if (!card.querySelector('[data-testid="process-card-body"]')) {
       await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
     }
-  }
-}
-
-/** 已结束回答重开总卡后每轮默认收起；按用户路径点击标题展开该轮详情。 */
-async function openAllRounds() {
-  for (const header of [...container.querySelectorAll('[data-testid="process-round-header"]')]) {
-    if (header.getAttribute("aria-expanded") === "false") await click(header as HTMLElement);
   }
 }
 
@@ -140,7 +134,7 @@ describe("工单 02：思考预览与全文滚动", () => {
     await startFullStack(LONG_THOUGHT);
 
     await openAllProcessCards();
-    await openAllRounds();
+    await expandAllRounds();
     const block = thinkingBlocks()[0];
     expect(block).toBeTruthy();
     // 默认是预览态，完整原文已保留在预览内容中
@@ -194,7 +188,7 @@ describe("工单 02：思考预览与全文滚动", () => {
     mount("/agentic-chat/s1");
     expect(await waitFor(() => processCards().length === 2, 8000)).toBe(true);
     await openAllProcessCards();
-    await openAllRounds();
+    await expandAllRounds();
 
     const blocks = thinkingBlocks();
     expect(blocks).toHaveLength(1);
@@ -212,7 +206,7 @@ describe("工单 02：思考预览与全文滚动", () => {
     mount("/agentic-chat/s1");
     expect(await waitFor(() => processCards().length === 1, 8000)).toBe(true);
     await openAllProcessCards();
-    await openAllRounds();
+    await expandAllRounds();
 
     const block = thinkingBlocks()[0];
     const preview = previewIn(block)!;
@@ -337,13 +331,13 @@ describe("工单 02：思考预览与全文滚动", () => {
     mount("/agentic-chat/s1");
     expect(await waitFor(() => processCards().length === 1, 8000)).toBe(true);
     await openAllProcessCards();
-    await openAllRounds();
+    await expandAllRounds();
 
     const toolCard = container.querySelector('[data-testid="process-tool"]') as HTMLElement;
     expect(toolCard).toBeTruthy();
     await click(toolCard.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
     // 已完成的子智能体轨迹同样默认每轮收起为一行标题，点开后才显露思考块
-    await openAllRounds();
+    await expandAllRounds();
 
     const nestedBlock = thinkingBlocks(toolCard)[0];
     expect(nestedBlock).toBeTruthy();

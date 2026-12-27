@@ -18,6 +18,7 @@ import {
   cleanupHarness,
   click,
   container,
+  expectNoEarlierGroup,
   mockSessions,
   mount,
   openProcessCard,
@@ -25,6 +26,7 @@ import {
   processSegments,
   roundHeaderOf,
   roundHeaders,
+  segmentDividers,
   segmentHeaderTexts,
   startNewConversation,
   trackHarnessResources,
@@ -149,8 +151,6 @@ afterEach(async () => {
   await cleanupHarness();
 });
 
-/** 主级标题文本：按可见轮次顺序。 */
-
 const headerTexts = (scope: ParentNode | null) =>
   roundHeaders(scope).map((el) => el.textContent ?? "");
 
@@ -265,10 +265,8 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       expect.stringContaining("第 3 轮"),
       expect.stringContaining("第 4 轮"),
     ]);
-    expect(
-      [...processCard()!.querySelectorAll('[data-testid="process-segment-divider"]')],
-    ).toHaveLength(3);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expect(segmentDividers()).toHaveLength(3);
+    expectNoEarlierGroup();
 
     // 只有当前轮（第 4 轮）默认展开，前 3 轮各一行且不铺开详情
     const segmentsAtFour = processSegments();
@@ -317,10 +315,8 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
     expect(headers.map((el) => el.textContent)).toEqual(
       Array.from({ length: 20 }, (_, i) => expect.stringContaining(`第 ${i + 1} 轮`)),
     );
-    expect(
-      [...processCard()!.querySelectorAll('[data-testid="process-segment-divider"]')],
-    ).toHaveLength(19);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expect(segmentDividers()).toHaveLength(19);
+    expectNoEarlierGroup();
 
     // 前 19 轮各一行（详情收起），第 20 轮默认展开并预览最新 3 行思考
     const segmentsAtTwenty = processSegments();
@@ -331,10 +327,13 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
     const current = segmentsAtTwenty[19];
     const preview = current.querySelector('[data-testid="process-thinking-preview"]') as HTMLElement;
     expect(preview.textContent).toContain(ROUND20_THOUGHT);
-    expect(preview.style.maxHeight).toBeTruthy();
-    expect(
-      current.querySelector('[data-testid="process-thinking-toggle"]')?.textContent,
-    ).toContain("查看全文");
+    expect(current.querySelector('[data-testid="process-thinking-full"]')).toBeNull();
+    const toggle = current.querySelector('[data-testid="process-thinking-toggle"]') as HTMLElement;
+    expect(toggle.textContent).toContain("查看全文");
+    await click(toggle);
+    expect(current.querySelector('[data-testid="process-thinking-full"]')?.textContent).toContain(
+      ROUND20_THOUGHT,
+    );
     expect(headers[19].getAttribute("aria-current")).toBe("step");
     expect(headers[0].getAttribute("aria-current")).toBeNull();
 
@@ -389,10 +388,8 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       Array.from({ length: 20 }, (_, i) => expect.stringContaining(`第 ${i + 1} 轮`)),
     );
     expect(processSegments()).toHaveLength(20);
-    expect(
-      [...processCard()!.querySelectorAll('[data-testid="process-segment-divider"]')],
-    ).toHaveLength(19);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expect(segmentDividers()).toHaveLength(19);
+    expectNoEarlierGroup();
     // 任意一轮都能单独打开
     await click(roundHeaders(processCard())[0]);
     expect(processSegments()[0].textContent).toContain(ROUND_THOUGHT(1));
@@ -493,10 +490,8 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       expect.stringContaining("第 6 轮"),
     ]);
     expect(processSegments()).toHaveLength(6);
-    expect(
-      [...processCard()!.querySelectorAll('[data-testid="process-segment-divider"]')],
-    ).toHaveLength(5);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expect(segmentDividers()).toHaveLength(5);
+    expectNoEarlierGroup();
     // 非当前轮各一行：不铺开各自详情
     expect(processSegments()[0].textContent).not.toContain(ROUND_THOUGHT(1));
     expect(processSegments()[2].textContent).not.toContain(ROUND_THOUGHT(3));
@@ -620,7 +615,7 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       expect.stringContaining("第 3 轮"),
       expect.stringContaining("第 4 轮"),
     ]);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expectNoEarlierGroup();
     expect(processSegments()[0].textContent).not.toContain(ROUND_THOUGHT(1));
     expect(processSegments()[1].textContent).not.toContain(ROUND_THOUGHT(2));
     expect(processSegments()[2].textContent).not.toContain(ROUND_THOUGHT(3));
@@ -689,7 +684,7 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       expect.stringContaining("第 1 轮"),
       expect.stringContaining("第 2 轮"),
     ]);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expectNoEarlierGroup();
     expect(roundHeaderOf(processSegments()[0])!.textContent).toContain("委派子智能体深入处理");
 
     // 点开父级第 1 轮才能进入子智能体轨迹
@@ -710,7 +705,7 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       expect.stringContaining("第 4 轮"),
       expect.stringContaining("第 5 轮"),
     ]);
-    expect(delegateTool.textContent).not.toContain("更早");
+    expectNoEarlierGroup(delegateTool);
     // 已完成的子智能体轨迹每轮只留一行标题：不铺开各自详情，末轮也不例外
     for (let index = 0; index < 5; index++) {
       expect(roundHeaderOf(childSegments()[index])!.getAttribute("aria-expanded")).toBe("false");
@@ -833,7 +828,7 @@ describe("工单 01：逐行展示全部推理轮次并保留运行中的开合"
       expect.stringContaining("第 6 轮"),
     ]);
     expect(processSegments()).toHaveLength(6);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expectNoEarlierGroup();
     expect(roundHeaderOf(processSegments()[0])!.textContent).toContain("出错");
     expect(roundHeaderOf(processSegments()[0])!.textContent).toContain("远程执行受控命令");
     expect(roundHeaderOf(processSegments()[1])!.textContent).toContain("已完成");
@@ -1163,14 +1158,13 @@ describe("工单 02：已结束回答重开时所有轮次默认收起", () => {
     expect(headers.every((el) => el.getAttribute("aria-expanded") === "false")).toBe(true);
     expect(headers[1].textContent).toContain("出错");
     expect(headers[1].textContent).toContain(LONG_TOOL);
-    // 标题动作名保留全名供窄屏省略时悬停核对
-    expect(headers[1].querySelector(`[title="${LONG_TOOL}"]`)).toBeTruthy();
 
-    // 点开异常轮与工具详情，核对完整动作名、输入参数与错误
+    // 点开异常轮：窄屏省略的完整动作名在展开的轮次与工具详情里可见
     await click(headers[1]);
     const round2 = processSegments()[1];
     expect(round2.textContent).toContain(LONG_TOOL);
     const toolCard = round2.querySelector('[data-testid="process-tool"]') as HTMLElement;
+    expect(toolCard.textContent).toContain(LONG_TOOL);
     await click(toolCard.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
     expect(toolCard.textContent).toContain("失败");
     expect(toolCard.textContent).toContain("full-action-params");

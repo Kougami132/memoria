@@ -444,19 +444,16 @@ function ProcessSegments({
     return roundOverrides[roundKeyOf(index)] ?? meta.defaultLayout
   })
 
-  const markRoundExpanded = (key: string) => {
-    setRoundOverrides((prev) => (prev[key] === 'expanded' ? prev : { ...prev, [key]: 'expanded' }))
+  // 用户开合覆盖的统一写入口：值未变化时不触发重渲染。
+  const setRoundOverride = (key: string, layout: RoundLayout) => {
+    setRoundOverrides((prev) => (prev[key] === layout ? prev : { ...prev, [key]: layout }))
   }
 
   const toggleRound = (index: number) => {
     const meta = metas[index]
     if (!meta) return
-    const key = roundKeyOf(index)
     // 收起只收起该轮详情，标题留在原位；展开/收起都由用户选择覆盖默认布局。
-    const nextOverride = layouts[index] === 'expanded' ? 'collapsed' : 'expanded'
-    setRoundOverrides((prev) =>
-      prev[key] === nextOverride ? prev : { ...prev, [key]: nextOverride },
-    )
+    setRoundOverride(roundKeyOf(index), layouts[index] === 'expanded' ? 'collapsed' : 'expanded')
   }
 
   const blocks: ReactNode[] = []
@@ -484,7 +481,7 @@ function ProcessSegments({
         meta={meta}
         expanded={layouts[index] === 'expanded'}
         onToggleRound={() => toggleRound(index)}
-        onUserExpand={meta ? () => markRoundExpanded(key) : undefined}
+        onUserExpand={meta ? () => setRoundOverride(key, 'expanded') : undefined}
       />,
     )
   })
@@ -511,10 +508,10 @@ function RoundHeader({
       aria-current={isCurrentRound ? 'step' : undefined}
       aria-expanded={expanded}
       onClick={onToggle}
-      className={`w-full min-w-0 flex items-center gap-1.5 rounded-md text-left transition-colors hover:bg-muted/40 ${
+      className={`-mx-2 w-[calc(100%+1rem)] min-w-0 flex items-center gap-1 rounded-md text-left transition-colors hover:bg-muted/40 ${
         isCurrentRound
-          ? 'text-xs font-semibold text-primary bg-primary/10 px-2 py-1 -mx-2'
-          : 'text-[11px] font-medium text-muted-foreground px-1.5 py-1'
+          ? 'text-xs font-semibold text-primary bg-primary/10 px-2 py-1'
+          : 'text-[11px] font-medium text-muted-foreground px-1 py-1'
       }`}
     >
       {expanded ? (
@@ -523,18 +520,15 @@ function RoundHeader({
         <ChevronRight className="w-3 h-3 flex-shrink-0" />
       )}
       <span className="flex-shrink-0 whitespace-nowrap">第 {roundNumber} 轮</span>
-      <span className="flex-shrink-0 text-muted-foreground">·</span>
       <span className={`flex-shrink-0 whitespace-nowrap font-semibold ${statusMeta.tone}`}>
         {statusMeta.label}
       </span>
       {actionLabel && (
-        <>
-          <span className="flex-shrink-0 text-muted-foreground">·</span>
-          {/* 窄屏下动作名在行尾省略，标题保持单行；完整动作可在展开后的工具详情核对 */}
-          <span className="min-w-0 truncate font-normal text-muted-foreground" title={actionLabel}>
-            {actionLabel}
-          </span>
-        </>
+        // 动作名占据剩余行宽并在行尾省略：窄屏仍能看到截断文本，标题保持单行；
+        // 轮号、状态与开合控件优先保留，完整动作可在展开后的工具详情核对。
+        <span className="min-w-0 flex-1 truncate font-normal text-muted-foreground">
+          {actionLabel}
+        </span>
       )}
     </button>
   )

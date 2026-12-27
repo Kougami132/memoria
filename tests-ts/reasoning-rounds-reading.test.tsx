@@ -17,6 +17,7 @@ import {
   click,
   container,
   controlAgentStream,
+  expectNoEarlierGroup,
   flush,
   messageLog,
   mockScrollBox,
@@ -27,6 +28,7 @@ import {
   processSegments,
   roundHeaderOf,
   roundHeaders,
+  segmentDividers,
   segmentHeaderTexts,
   startNewConversation,
   submitMainForm,
@@ -244,7 +246,7 @@ describe("工单 01：逐行展示轮次并保留阅读位置", () => {
       expect.stringContaining("第 4 轮"),
       expect.stringContaining("第 5 轮"),
     ]);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expectNoEarlierGroup();
     const preservedRound2 = processSegments()[1];
     expect(thinkingFullIn(thinkingBlockIn(preservedRound2))?.textContent).toContain(
       "第2轮思考A：核对磁盘使用率。",
@@ -331,7 +333,7 @@ describe("工单 01：逐行展示轮次并保留阅读位置", () => {
       expect.stringContaining("第 3 轮"),
       expect.stringContaining("第 4 轮"),
     ]);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expectNoEarlierGroup();
 
     // 第 4 轮是当前在飞轮（默认展开）：用户主动展开思考全文并打开上下文抽屉
     const liveRound4 = processSegments()[3];
@@ -511,7 +513,7 @@ describe("工单 01：逐行展示轮次并保留阅读位置", () => {
       expect.stringContaining("第 4 轮"),
       expect.stringContaining("第 5 轮"),
     ]);
-    expect(processCard()!.textContent).not.toContain("更早");
+    expectNoEarlierGroup();
     const preservedFull = thinkingFullIn(thinkingBlockIn(processSegments()[1]));
     expect(preservedFull).toBe(full);
     expect(preservedFull!.scrollTop).toBe(120);
@@ -662,14 +664,12 @@ describe("工单 01：逐行展示轮次并保留阅读位置", () => {
     // 第二篇回答从第 1 轮独立编号，不延续第一问的轮次，标题直接可见
     await click(processCards()[1].querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
     const secondCard = processCards()[1];
-    expect(secondCard.textContent).not.toContain("更早");
+    expectNoEarlierGroup(secondCard);
     expect(roundHeaders(secondCard).map((el) => el.textContent ?? "")).toEqual([
       expect.stringContaining("第 1 轮"),
       expect.stringContaining("第 2 轮"),
     ]);
-    expect(
-      [...secondCard.querySelectorAll('[data-testid="process-segment-divider"]')],
-    ).toHaveLength(1);
+    expect(segmentDividers(secondCard)).toHaveLength(1);
     expect(secondCard.textContent).not.toContain("第 3 轮");
   }, 30000);
 });

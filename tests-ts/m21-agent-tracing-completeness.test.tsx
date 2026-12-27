@@ -19,6 +19,7 @@ import { createApp } from "../src/server/app.ts";
 // 放进用例体内会计入 15s 单测超时，导致用例假失败。
 import * as api from "@/api";
 import { AgenticChat } from "../web/src/pages/AgenticChat.tsx";
+import { click, roundHeaders } from "./helpers/agentic-chat-harness.tsx";
 
 declare global {
   // eslint-disable-next-line no-var
@@ -410,14 +411,10 @@ describe("Agent Tracing 完整性回归测试（LLM generation、新工具映射
       });
 
       // 已结束回答重开后轮次默认收起为一行标题，点击标题才展开轮次详情
-      const roundHeader = document.querySelector(
-        '[data-testid="process-round-header"]',
-      ) as HTMLElement | null;
+      const roundHeader = roundHeaders(container)[0];
       expect(roundHeader).toBeTruthy();
-      expect(roundHeader!.getAttribute("aria-expanded")).toBe("false");
-      await act(async () => {
-        roundHeader!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
+      expect(roundHeader.getAttribute("aria-expanded")).toBe("false");
+      await click(roundHeader);
 
       const html = container.textContent || "";
       // 旧版「LLM 推理与决策」重型卡片行已淘汰，改为段首轻量模型元信息

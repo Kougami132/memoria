@@ -16,6 +16,11 @@ import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
 import { AgenticChat } from "../web/src/pages/AgenticChat.tsx";
+import {
+  expandAllRounds,
+  expandRound,
+  segmentDividers,
+} from "./helpers/agentic-chat-harness.tsx";
 
 // 工单 02：Web「思考与执行过程」统一时序折叠卡片 —— 全栈 JSDOM 集成测试。
 // 唯一接缝：`globalThis.fetch` 直连内存 `createApp(runtime).request`（真实 HTTP + SSE），
@@ -226,12 +231,6 @@ const processSegments = () =>
     ) ?? []),
   ] as HTMLElement[];
 
-/** 按用户路径展开某轮详情：只有当前轮默认展开，其余轮次需点开自己的标题行。 */
-async function expandRound(segment: HTMLElement | null | undefined) {
-  const header = segment?.querySelector('[data-testid="process-round-header"]') as HTMLElement | null;
-  if (header?.getAttribute("aria-expanded") === "false") await click(header);
-}
-
 const processLayers = (segment: HTMLElement) =>
   [
     ...segment.querySelectorAll(
@@ -369,7 +368,7 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
     await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
     const segments = processSegments();
     expect(segments).toHaveLength(3);
-    const dividers = [...card.querySelectorAll('[data-testid="process-segment-divider"]')];
+    const dividers = segmentDividers(card);
     expect(dividers).toHaveLength(2);
     const body = card.querySelector('[data-testid="process-card-body"]') as HTMLElement;
     expect(body.className).not.toMatch(/\bpx-|\bp-/);
@@ -560,7 +559,7 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
 
     const nested = [...subTool!.querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[];
     expect(nested).toHaveLength(2);
-    expect(subTool!.querySelectorAll('[data-testid="process-segment-divider"]')).toHaveLength(1);
+    expect(segmentDividers(subTool!)).toHaveLength(1);
     // 已完成的子智能体轨迹同样默认每轮各留一行摘要，点开后核对思考 + 中途文本 + 子工具卡片
     await expandRound(nested[0]);
     await expandRound(nested[1]);
@@ -658,9 +657,7 @@ describe("工单 02：统一「思考与执行过程」时序折叠卡片", () =
         await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
       }
       // 失败回答已落定：每轮默认收起为一行标题，点开后核对首轮思考与中途文本
-      for (const header of [...card.querySelectorAll('[data-testid="process-round-header"]')]) {
-        if (header.getAttribute("aria-expanded") === "false") await click(header as HTMLElement);
-      }
+      await expandAllRounds(card);
     }
     const archived = cards.filter(
       (card) =>
