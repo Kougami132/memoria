@@ -1,10 +1,5 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act } from "react";
-import { createRoot } from "react-dom/client";
-import type { Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   fauxAssistantMessage,
   fauxProvider,
@@ -16,18 +11,32 @@ import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
 import * as api from "@/api";
-import { AgenticChat } from "../web/src/pages/AgenticChat.tsx";
+import {
+  answerBubbles,
+  approvalCard,
+  buttonByText,
+  cleanupHarness,
+  click,
+  earlierRows,
+  earlierToggle,
+  mockSessions,
+  mount,
+  openProcessCard,
+  processCard,
+  processSegments,
+  roundHeaderOf,
+  roundHeaders,
+  segmentHeaderTexts,
+  startNewConversation,
+  trackHarnessResources,
+  unmount,
+  waitFor,
+} from "./helpers/agentic-chat-harness.tsx";
 
 // 工单 03：默认只展开当前轮，前两轮各一行摘要，更早的轮次按组回看。
 // 唯一接缝：`globalThis.fetch` 直连内存 `createApp(runtime).request`（真实 HTTP + SSE），
 // 底层只替换外部模型网络边界（fauxProvider）与 SSH 传输边界（hostRunner）；
 // 断言只看 Web 工作台可见文本与交互。
-
-declare global {
-  // eslint-disable-next-line no-var
-  var IS_REACT_ACT_ENVIRONMENT: boolean;
-}
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const FINAL_REPLY_TEXT = "二十轮排查完成，主机状态正常。";
 const INTERMEDIATE_TEXT = "我先在受控主机上确认一下运行状态。";
@@ -67,12 +76,6 @@ function toolRound(round: number, hostId: string, text?: string) {
 function finalRound(round: number, text = FINAL_REPLY_TEXT) {
   return fauxAssistantMessage([fauxThinking(ROUND_THOUGHT(round)), fauxText(text)]);
 }
-
-let container: HTMLDivElement;
-let root: Root | null = null;
-let activeRuntime: MemoriaAgentRuntime | null = null;
-let activeGates: Gate[] = [];
-let restoreFetch: (() => void) | null = null;
 
 interface SetupOptions {
   responses: (host: any) => any[];
@@ -125,107 +128,21 @@ async function setup(options: SetupOptions) {
     const { signal: _signal, ...rest } = init ?? {};
     return app.request(url, rest);
   }) as any;
-  restoreFetch = () => {
-    globalThis.fetch = origFetch;
-  };
   Element.prototype.scrollIntoView = vi.fn();
   faux.setResponses(options.responses(host));
-  activeRuntime = runtime;
-  activeGates = [...gates.values()];
+  trackHarnessResources({
+    runtime,
+    restoreFetch: () => {
+      globalThis.fetch = origFetch;
+    },
+    releases: [...gates.values()].map((gate) => gate.release),
+  });
   return { db, faux, runtime, app, host, kb, gates };
 }
 
-function mount(path: string) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
-  act(() => {
-    root!.render(
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>
-          <Routes>
-            <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
-            <Route path="/agentic-chat" element={<AgenticChat />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-  });
-}
-
-function unmount() {
-  act(() => root?.unmount());
-  root = null;
-  container?.remove();
-}
-
 afterEach(async () => {
-  unmount();
-  restoreFetch?.();
-  restoreFetch = null;
-  for (const gate of activeGates) gate.release();
-  activeGates = [];
-  const runtime = activeRuntime;
-  activeRuntime = null;
-  if (runtime) await runtime.close();
-  vi.restoreAllMocks();
+  await cleanupHarness();
 });
-
-const flush = async (ms = 0) => {
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, ms));
-  });
-};
-
-async function waitFor(check: () => boolean, timeout = 8000): Promise<boolean> {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    if (check()) return true;
-    await flush(15);
-  }
-  return check();
-}
-
-async function click(el: HTMLElement | null) {
-  expect(el).toBeTruthy();
-  await act(async () => {
-    el!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-}
-
-async function typeInto(el: HTMLTextAreaElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-  await act(async () => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
-async function submitMainForm() {
-  const form = container.querySelector("form")!;
-  await act(async () => {
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  });
-  await flush();
-}
-
-const processCard = () =>
-  container.querySelector('[data-testid="process-card"]') as HTMLElement | null;
-
-/** 只取过程总卡内的顶层分段（不含子智能体工具卡内部的嵌套分段）。 */
-const processSegments = () =>
-  [
-    ...(processCard()?.querySelectorAll(
-      '[data-testid="process-card-body"] > [data-testid="process-segment"]',
-    ) ?? []),
-  ] as HTMLElement[];
-
-const roundHeaders = (rootEl: ParentNode | null) =>
-  [...(rootEl?.querySelectorAll('[data-testid="process-round-header"]') ?? [])] as HTMLElement[];
-
-const earlierToggle = (scope: ParentNode = container) =>
-  scope.querySelector('[data-testid="process-earlier-toggle"]') as HTMLElement | null;
 
 /** 主级（顶层）更早入口：不含子智能体工具卡内部的嵌套轨道。 */
 const topLevelEarlier = () =>
@@ -233,54 +150,8 @@ const topLevelEarlier = () =>
     '[data-testid="process-card-body"] > [data-testid="process-earlier"]',
   ) ?? null) as HTMLElement | null;
 
-const earlierRows = (scope: ParentNode = container) =>
-  [
-    ...(scope.querySelectorAll(
-      '[data-testid="process-earlier-list"] [data-testid="process-round-header"]',
-    ) ?? []),
-  ] as HTMLElement[];
-
-const answerBubbles = () =>
-  [...container.querySelectorAll('[data-testid="assistant-answer"]')] as HTMLElement[];
-
-const approvalCard = () =>
-  container.querySelector('[data-testid="approval-card"]') as HTMLElement | null;
-
-const buttonByText = (text: string) =>
-  ([...container.querySelectorAll("button")].find((b) => b.textContent?.includes(text)) ??
-    null) as HTMLElement | null;
-
-async function openProcessCard() {
-  const card = processCard()!;
-  if (!card.querySelector('[data-testid="process-card-body"]')) {
-    await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
-  }
-}
-
-async function startNewConversation(prompt: string) {
-  mount("/agentic-chat");
-  expect(
-    await waitFor(
-      () =>
-        container
-          .querySelector('[data-testid="model-selector-trigger"]')
-          ?.getAttribute("data-value") === "faux::faux-reasoner",
-      10000,
-    ),
-  ).toBe(true);
-  await typeInto(container.querySelector("textarea")!, prompt);
-  await submitMainForm();
-}
-
 const headerTexts = (scope: ParentNode | null) =>
   roundHeaders(scope).map((el) => el.textContent ?? "");
-
-const roundHeaderOf = (segment: HTMLElement | null | undefined) =>
-  (segment?.querySelector('[data-testid="process-round-header"]') as HTMLElement | null) ?? null;
-
-/** 顶层可见轮次自身的标题行（不含更早入口列表里的标题）。 */
-const segmentHeaderTexts = () =>
-  processSegments().map((segment) => roundHeaderOf(segment)?.textContent ?? "");
 
 const processLayers = (segment: HTMLElement) =>
   [
@@ -290,23 +161,6 @@ const processLayers = (segment: HTMLElement) =>
   ]
     .filter((el) => el.closest('[data-testid="process-segment"]') === segment)
     .map((el) => el.getAttribute("data-testid"));
-
-function mockSessions(
-  messages: any[] | (() => Promise<any[]>),
-) {
-  vi.spyOn(api, "listAgentSessions").mockResolvedValue([
-    { id: "s1", title: "推理轮次回看", thinkingLevel: "medium", scope: undefined } as any,
-  ]);
-  vi.spyOn(api, "listAvailableModels").mockResolvedValue([]);
-  vi.spyOn(api, "listKBs").mockResolvedValue([]);
-  vi.spyOn(api, "listHosts").mockResolvedValue([]);
-  vi.spyOn(api, "getSettings").mockResolvedValue({
-    llm_model: "faux-reasoner",
-    default_provider: "faux",
-  } as any);
-  const resolver = typeof messages === "function" ? messages : async () => messages;
-  vi.spyOn(api, "getAgentMessages").mockImplementation(() => resolver() as any);
-}
 
 interface HistoryRound {
   thought: string;

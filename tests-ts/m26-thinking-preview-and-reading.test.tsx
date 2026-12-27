@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import type { Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   fauxAssistantMessage,
   fauxProvider,
@@ -15,84 +11,31 @@ import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
 import * as api from "@/api";
-import { AgenticChat } from "../web/src/pages/AgenticChat.tsx";
+import {
+  cleanupHarness,
+  click,
+  container,
+  flush,
+  mockSessions,
+  mockScrollBox,
+  mount,
+  processCards,
+  thinkingBlocks,
+  thinkingFullIn as fullIn,
+  thinkingPreviewIn as previewIn,
+  thinkingToggleIn as toggleIn,
+  trackHarnessResources,
+  typeInto,
+  waitFor,
+} from "./helpers/agentic-chat-harness.tsx";
 
 // 工单 02：推理轮次思考预览（末尾 3 行）与原处展开可滚动全文（约 12 行高）。
 // 验收接缝：Web 对话工作台可见文本与交互。实际渲染行数与换行由真实浏览器核验，
 // 这里覆盖展开/收起、流式追加的跟随/暂停/恢复与旧记录回退展示。
 
-declare global {
-  // eslint-disable-next-line no-var
-  var IS_REACT_ACT_ENVIRONMENT: boolean;
-}
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
 const LINES = Array.from({ length: 8 }, (_, i) => `思考第${i + 1}行：逐步核对主机状态。`);
 const LONG_THOUGHT = LINES.join("\n");
 const FINAL_REPLY_TEXT = "主机状态正常。";
-
-let container: HTMLDivElement;
-let root: Root | null = null;
-let restoreFetch: (() => void) | null = null;
-let activeRuntime: MemoriaAgentRuntime | null = null;
-
-function mount(path: string) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
-  act(() => {
-    root!.render(
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>
-          <Routes>
-            <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
-            <Route path="/agentic-chat" element={<AgenticChat />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-  });
-}
-
-function unmount() {
-  act(() => root?.unmount());
-  root = null;
-  container?.remove();
-}
-
-const flush = async (ms = 0) => {
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, ms));
-  });
-};
-
-async function waitFor(check: () => boolean, timeout = 8000): Promise<boolean> {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    if (check()) return true;
-    await flush(15);
-  }
-  return check();
-}
-
-const click = async (el: HTMLElement | null | undefined) => {
-  expect(el).toBeTruthy();
-  await act(async () => {
-    el!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-};
-
-async function typeInto(el: HTMLTextAreaElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-  await act(async () => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
-const processCards = () =>
-  [...container.querySelectorAll('[data-testid="process-card"]')] as HTMLElement[];
 
 async function openAllProcessCards() {
   for (const card of processCards()) {
@@ -102,70 +45,9 @@ async function openAllProcessCards() {
   }
 }
 
-function thinkingBlocks(scope: ParentNode = container) {
-  return [...scope.querySelectorAll('[data-testid="process-thinking"]')] as HTMLElement[];
-}
-
-const toggleIn = (block: HTMLElement) =>
-  block.querySelector('[data-testid="process-thinking-toggle"]') as HTMLElement | null;
-const previewIn = (block: HTMLElement) =>
-  block.querySelector('[data-testid="process-thinking-preview"]') as HTMLElement | null;
-const fullIn = (block: HTMLElement) =>
-  block.querySelector('[data-testid="process-thinking-full"]') as HTMLElement | null;
-
-/** 让对话滚动容器的 scrollTop 行为可控（jsdom 无布局）。 */
-function mockScrollBox(el: HTMLElement, metrics: { scrollHeight: number; clientHeight: number }) {
-  Object.defineProperty(el, "scrollHeight", {
-    configurable: true,
-    get: () => metrics.scrollHeight,
-  });
-  Object.defineProperty(el, "clientHeight", {
-    configurable: true,
-    get: () => metrics.clientHeight,
-  });
-  let top = 0;
-  Object.defineProperty(el, "scrollTop", {
-    configurable: true,
-    get: () => top,
-    set: (v: number) => {
-      top = v;
-    },
-  });
-  return {
-    setScrollTop: (v: number) => {
-      top = v;
-    },
-    dispatchScroll: async () => {
-      await act(async () => {
-        el.dispatchEvent(new Event("scroll", { bubbles: true }));
-      });
-    },
-  };
-}
-
 afterEach(async () => {
-  unmount();
-  restoreFetch?.();
-  restoreFetch = null;
-  const runtime = activeRuntime;
-  activeRuntime = null;
-  if (runtime) await runtime.close();
-  vi.restoreAllMocks();
+  await cleanupHarness();
 });
-
-function mockSessions(messages: any[]) {
-  vi.spyOn(api, "listAgentSessions").mockResolvedValue([
-    { id: "s1", title: "思考预览", thinkingLevel: "medium", scope: undefined } as any,
-  ]);
-  vi.spyOn(api, "listAvailableModels").mockResolvedValue([]);
-  vi.spyOn(api, "listKBs").mockResolvedValue([]);
-  vi.spyOn(api, "listHosts").mockResolvedValue([]);
-  vi.spyOn(api, "getSettings").mockResolvedValue({
-    llm_model: "faux-reasoner",
-    default_provider: "faux",
-  } as any);
-  vi.spyOn(api, "getAgentMessages").mockResolvedValue(messages);
-}
 
 function generationMessage(thought: string, id = "msg_a") {
   return {
@@ -206,7 +88,6 @@ async function startFullStack(thought: string) {
   });
   faux.setResponses([fauxAssistantMessage([fauxThinking(thought), fauxText(FINAL_REPLY_TEXT)])]);
   const runtime = await MemoriaAgentRuntime.create({ db, customProviders: [faux.provider] });
-  activeRuntime = runtime;
   db.setSetting("default_provider", "faux");
   db.setSetting("llm_model", "faux-reasoner");
   const app = createApp(runtime);
@@ -218,10 +99,13 @@ async function startFullStack(thought: string) {
     const { signal: _signal, ...rest } = init ?? {};
     return app.request(url, rest);
   }) as any;
-  restoreFetch = () => {
-    globalThis.fetch = origFetch;
-  };
   Element.prototype.scrollIntoView = vi.fn();
+  trackHarnessResources({
+    runtime,
+    restoreFetch: () => {
+      globalThis.fetch = origFetch;
+    },
+  });
 
   mount("/agentic-chat");
   expect(
@@ -513,7 +397,7 @@ describe("工单 02：思考预览与全文滚动", () => {
     const scroller = mockScrollBox(full, { scrollHeight: 600, clientHeight: 120 });
     // 初始展开跟随到底部
     scroller.setScrollTop(480);
-    await scroller.dispatchScroll();
+    await scroller.dispatchScroll(true);
 
     // 底部时新增内容：跟随新增内容滚动到底部
     await act(async () => {
@@ -524,7 +408,7 @@ describe("工单 02：思考预览与全文滚动", () => {
 
     // 用户上滚阅读：记下当前阅读位置
     scroller.setScrollTop(120);
-    await scroller.dispatchScroll();
+    await scroller.dispatchScroll(true);
     await act(async () => {
       push({ type: "thought_delta", delta: "\n思考第10行：继续新增。" });
     });
@@ -535,7 +419,7 @@ describe("工单 02：思考预览与全文滚动", () => {
 
     // 回到底部后恢复跟随
     scroller.setScrollTop(480);
-    await scroller.dispatchScroll();
+    await scroller.dispatchScroll(true);
     await act(async () => {
       push({ type: "thought_delta", delta: "\n思考第11行：恢复跟随。" });
     });

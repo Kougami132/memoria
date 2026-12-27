@@ -1,10 +1,5 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act } from "react";
-import { createRoot } from "react-dom/client";
-import type { Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   fauxAssistantMessage,
   fauxProvider,
@@ -16,30 +11,37 @@ import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
 import * as api from "@/api";
-import { AgenticChat } from "../web/src/pages/AgenticChat.tsx";
+import {
+  answerBubbles,
+  approvalCard,
+  buttonByText,
+  cleanupHarness,
+  click,
+  container,
+  expandRound,
+  mount,
+  openProcessCard,
+  processCard,
+  processCards,
+  processSegments,
+  roundHeaderOf as roundHeader,
+  roundHeaders,
+  startNewConversation,
+  trackHarnessResources,
+  unmount,
+  waitFor,
+} from "./helpers/agentic-chat-harness.tsx";
 
 // 工单 01：Web「思考与执行过程」中每个推理轮次的编号与执行状态。
 // 唯一接缝：`globalThis.fetch` 直连内存 `createApp(runtime).request`（真实 HTTP + SSE），
 // 底层只替换外部模型网络边界（fauxProvider）与 SSH 传输边界（hostRunner）；
 // 断言只看 Web 工作台可见文本与交互。
 
-declare global {
-  // eslint-disable-next-line no-var
-  var IS_REACT_ACT_ENVIRONMENT: boolean;
-}
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
 const FINAL_REPLY_TEXT = "主机已连续运行三十八天，负载一切正常。";
 const ROUND1_THOUGHT = "第一轮：先确认运行时间和日志。";
 const ROUND2_THOUGHT = "第二轮：再看一下负载情况。";
 const ROUND3_THOUGHT = "第三轮：信息齐了，可以给出结论。";
 const INTERMEDIATE_TEXT = "我先在受控主机上确认一下运行状态。";
-
-let container: HTMLDivElement;
-let root: Root | null = null;
-let activeRuntime: MemoriaAgentRuntime | null = null;
-let activeReleases: Array<() => void> = [];
-let restoreFetch: (() => void) | null = null;
 
 async function setup(
   options: { gates?: number; hostSecurityProfile?: string; tokensPerSecond?: number } = {},
@@ -90,144 +92,20 @@ async function setup(
     const { signal: _signal, ...rest } = init ?? {};
     return app.request(url, rest);
   }) as any;
-  restoreFetch = () => {
-    globalThis.fetch = origFetch;
-  };
   Element.prototype.scrollIntoView = vi.fn();
-  activeRuntime = runtime;
-  activeReleases = gates.map((gate) => gate.release);
+  trackHarnessResources({
+    runtime,
+    restoreFetch: () => {
+      globalThis.fetch = origFetch;
+    },
+    releases: gates.map((gate) => gate.release),
+  });
   return { db, faux, runtime, app, host, gates };
 }
 
-function mount(path: string) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
-  act(() => {
-    root!.render(
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>
-          <Routes>
-            <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
-            <Route path="/agentic-chat" element={<AgenticChat />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-  });
-}
-
-function unmount() {
-  act(() => root?.unmount());
-  root = null;
-  container?.remove();
-}
-
 afterEach(async () => {
-  unmount();
-  restoreFetch?.();
-  restoreFetch = null;
-  for (const release of activeReleases) release();
-  activeReleases = [];
-  const runtime = activeRuntime;
-  activeRuntime = null;
-  if (runtime) await runtime.close();
-  vi.restoreAllMocks();
+  await cleanupHarness();
 });
-
-const flush = async (ms = 0) => {
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, ms));
-  });
-};
-
-async function waitFor(check: () => boolean, timeout = 8000): Promise<boolean> {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    if (check()) return true;
-    await flush(15);
-  }
-  return check();
-}
-
-async function click(el: HTMLElement | null) {
-  expect(el).toBeTruthy();
-  await act(async () => {
-    el!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-}
-
-async function typeInto(el: HTMLTextAreaElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-  await act(async () => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
-async function submitMainForm() {
-  const form = container.querySelector("form")!;
-  await act(async () => {
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  });
-  await flush();
-}
-
-const processCard = () =>
-  container.querySelector('[data-testid="process-card"]') as HTMLElement | null;
-
-const processSegments = () =>
-  [
-    ...(processCard()?.querySelectorAll(
-      '[data-testid="process-card-body"] > [data-testid="process-segment"]',
-    ) ?? []),
-  ] as HTMLElement[];
-
-const roundHeader = (segment: HTMLElement | null | undefined) =>
-  (segment?.querySelector('[data-testid="process-round-header"]') as HTMLElement | null) ?? null;
-
-const roundHeaders = (rootEl: HTMLElement | null) =>
-  [...(rootEl?.querySelectorAll('[data-testid="process-round-header"]') ?? [])] as HTMLElement[];
-
-const answerBubbles = () =>
-  [...container.querySelectorAll('[data-testid="assistant-answer"]')] as HTMLElement[];
-
-const buttonByText = (text: string) =>
-  ([...container.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes(text),
-  ) ?? null) as HTMLElement | null;
-
-const approvalCard = () =>
-  container.querySelector('[data-testid="approval-card"]') as HTMLElement | null;
-
-async function openProcessCard() {
-  const card = processCard()!;
-  if (!card.querySelector('[data-testid="process-card-body"]')) {
-    await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
-  }
-}
-
-/** 按用户路径展开某轮详情：只有当前轮默认展开，其余轮次需点开自己的标题行。 */
-async function expandRound(segment: HTMLElement | null | undefined) {
-  const header = roundHeader(segment);
-  if (header?.getAttribute("aria-expanded") === "false") await click(header);
-}
-
-async function startNewConversation(prompt: string) {
-  mount("/agentic-chat");
-  expect(
-    await waitFor(
-      () =>
-        container
-          .querySelector('[data-testid="model-selector-trigger"]')
-          ?.getAttribute("data-value") === "faux::faux-reasoner",
-      10000,
-    ),
-  ).toBe(true);
-  await typeInto(container.querySelector("textarea")!, prompt);
-  await submitMainForm();
-}
 
 describe("工单 01：推理轮次的编号与执行状态", () => {
   it("纯单轮直答：过程卡内标出第 1 轮与已完成，不虚构额外轮次", async () => {
@@ -547,6 +425,189 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     expect(toolCard.textContent).toContain("输入参数");
     expect(toolCard.textContent).toContain("uptime");
     expect(toolCard.textContent).toContain("Tool host_exec was aborted");
+  });
+
+  it("失败：模型调用失败的回答末轮标为出错，错误提醒保留且不冒充最终回复", async () => {
+    const h = await setup();
+    h.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxThinking(ROUND1_THOUGHT),
+          fauxText(INTERMEDIATE_TEXT),
+          fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_fail_1" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      // 非重试类错误，避免等待退避
+      fauxAssistantMessage([], {
+        stopReason: "error",
+        errorMessage: "insufficient_quota: 上游模型额度不足",
+      }),
+    ]);
+
+    await startNewConversation("@istore 检查主机状态");
+
+    const errorBanner = () =>
+      container.querySelector('[data-testid="assistant-error"]') as HTMLElement | null;
+    expect(
+      await waitFor(() => Boolean(errorBanner()?.textContent?.includes("上游模型额度不足")), 20000),
+    ).toBe(true);
+    // 中途说明不被冒充为最终回复
+    expect(answerBubbles()).toHaveLength(0);
+
+    await openProcessCard();
+    const segments = processSegments();
+    expect(segments).toHaveLength(1);
+    const header = roundHeader(segments[0])!;
+    expect(header.textContent).toContain("第 1 轮");
+    expect(header.textContent).toContain("出错");
+    expect(header.textContent).not.toContain("已完成");
+    expect(roundHeaders(processCard())).toHaveLength(1);
+    expect(segments[0].textContent).toContain(INTERMEDIATE_TEXT);
+  });
+
+  it("子智能体中断：被中断回答的子级末轮同样标为中断，与主智能体沿用同一套状态规则", async () => {
+    const childSpans = [
+      {
+        id: "gen_c1",
+        type: "generation",
+        name: "faux-reasoner",
+        agent_id: "orchestrator",
+        agent_name: "Orchestrator",
+        started_at: "2026-10-27T08:00:01.000Z",
+        ended_at: "2026-10-27T08:00:01.500Z",
+        duration_ms: 500,
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        data: {
+          input: [{ role: "user", content: "检索 Redis 哨兵配置" }],
+          output: { thought: "子智能体第1轮思考", tool_calls: [{ id: "sub_call_1" }] },
+        },
+      },
+      {
+        id: "sub_call_1",
+        type: "tool",
+        name: "kb_search",
+        agent_id: "knowledge_agent",
+        agent_name: "KnowledgeAgent",
+        started_at: "2026-10-27T08:00:01.600Z",
+        ended_at: "2026-10-27T08:00:01.800Z",
+        duration_ms: 200,
+        data: { input: { query: "Redis 哨兵" }, output: "命中 1 个切片" },
+      },
+      {
+        id: "gen_c2",
+        type: "generation",
+        name: "faux-reasoner",
+        agent_id: "orchestrator",
+        agent_name: "Orchestrator",
+        started_at: "2026-10-27T08:00:02.000Z",
+        ended_at: "2026-10-27T08:00:02.500Z",
+        duration_ms: 500,
+        usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 },
+        data: {
+          input: [{ role: "user", content: "检索 Redis 哨兵配置" }],
+          output: { thought: "子智能体第2轮思考" },
+        },
+      },
+    ];
+    const subagentMessage = (id: string, status: string) => ({
+      id,
+      session_id: "s1",
+      role: "assistant",
+      content: "",
+      status,
+      created_at: "",
+      sources: [],
+      trace: {
+        trace_id: `t_${id}`,
+        workflow_name: "pi-durable-agent",
+        metadata: {},
+        spans: [
+          {
+            id: "gen_p1",
+            type: "generation",
+            name: "faux-reasoner",
+            agent_id: "orchestrator",
+            agent_name: "Orchestrator",
+            started_at: "2026-10-27T08:00:00.000Z",
+            ended_at: "2026-10-27T08:00:00.500Z",
+            duration_ms: 500,
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            data: {
+              input: [{ role: "user", content: "检查主机状态" }],
+              output: {
+                thought: "父级委派思考",
+                tool_calls: [{ id: "call_sub" }],
+              },
+            },
+          },
+          {
+            id: "call_sub",
+            type: "tool",
+            name: "delegate_subagent",
+            agent_id: "orchestrator",
+            agent_name: "Orchestrator",
+            started_at: "2026-10-27T08:00:00.600Z",
+            data: {
+              input: { task: "检索 Redis 哨兵配置" },
+              output: "子智能体完成",
+              details: { spans: childSpans },
+            },
+          },
+        ],
+      },
+    });
+
+    vi.spyOn(api, "listAgentSessions").mockResolvedValue([
+      { id: "s1", title: "子智能体中断", thinkingLevel: "medium", scope: undefined } as any,
+    ]);
+    vi.spyOn(api, "listAvailableModels").mockResolvedValue([]);
+    vi.spyOn(api, "listKBs").mockResolvedValue([]);
+    vi.spyOn(api, "listHosts").mockResolvedValue([]);
+    vi.spyOn(api, "getSettings").mockResolvedValue({
+      llm_model: "faux-reasoner",
+      default_provider: "faux",
+    } as any);
+    vi.spyOn(api, "getAgentMessages").mockResolvedValue([
+      subagentMessage("msg_done", "completed"),
+      subagentMessage("msg_interrupted", "interrupted"),
+    ] as any);
+
+    mount("/agentic-chat/s1");
+    expect(await waitFor(() => processCards().length === 2, 12000)).toBe(true);
+    const [completedCard, interruptedCard] = processCards();
+
+    /** 打开总卡、点开委派轮与委派工具卡，取出父级轮次与子级轨迹分段。 */
+    const openSubagent = async (card: HTMLElement) => {
+      if (!card.querySelector('[data-testid="process-card-body"]')) {
+        await click(card.querySelector('[data-testid="process-card-toggle"]') as HTMLElement);
+      }
+      const parentSegments = [
+        ...card.querySelectorAll('[data-testid="process-card-body"] > [data-testid="process-segment"]'),
+      ] as HTMLElement[];
+      await expandRound(parentSegments[0]);
+      const delegateTool = parentSegments[0].querySelector('[data-testid="process-tool"]') as HTMLElement;
+      await click(delegateTool.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
+      return {
+        parentSegments,
+        childSegments: [...delegateTool.querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[],
+      };
+    };
+
+    const completed = await openSubagent(completedCard);
+    expect(completed.childSegments).toHaveLength(2);
+    expect(roundHeader(completed.childSegments[0])!.textContent).toContain("已完成");
+    expect(roundHeader(completed.childSegments[1])!.textContent).toContain("已完成");
+
+    const interrupted = await openSubagent(interruptedCard);
+    expect(interrupted.parentSegments).toHaveLength(1);
+    expect(roundHeader(interrupted.parentSegments[0])!.textContent).toContain("中断");
+    expect(interrupted.childSegments).toHaveLength(2);
+    expect(roundHeader(interrupted.childSegments[0])!.textContent).toContain("已完成");
+    const childLast = roundHeader(interrupted.childSegments[1])!.textContent ?? "";
+    expect(childLast).toContain("第 2 轮");
+    expect(childLast).toContain("中断");
+    expect(childLast).not.toContain("已完成");
   });
 
   it("子智能体：父级与子级各自从第 1 轮编号，子级轮次不改变父级编号或总数", async () => {
