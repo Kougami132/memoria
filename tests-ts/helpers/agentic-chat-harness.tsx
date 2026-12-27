@@ -4,7 +4,8 @@ import { expect, vi } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
+import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as api from "@/api";
 import { AgenticChat } from "../../web/src/pages/AgenticChat.tsx";
@@ -34,23 +35,36 @@ export function trackHarnessResources(resources: {
   if (resources.releases) activeReleases = resources.releases;
 }
 
-export function mount(path: string) {
+function chatRoutes() {
+  return (
+    <Routes>
+      <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
+      <Route path="/agentic-chat" element={<AgenticChat />} />
+    </Routes>
+  );
+}
+
+function renderApp(router: ReactNode) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root!.render(
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>
-          <Routes>
-            <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
-            <Route path="/agentic-chat" element={<AgenticChat />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    root!.render(<QueryClientProvider client={client}>{router}</QueryClientProvider>);
   });
+}
+
+export function mount(path: string) {
+  renderApp(<MemoryRouter initialEntries={[path]}>{chatRoutes()}</MemoryRouter>);
+}
+
+/**
+ * 真实 `BrowserRouter` 挂载：地址切换走真实 history + react-router v7 的 `startTransition`，
+ * 与线上「新会话首次提交后自动切地址」的地址与路由提交时序一致。
+ */
+export function mountBrowser(path: string) {
+  window.history.replaceState({}, "", path);
+  renderApp(<BrowserRouter>{chatRoutes()}</BrowserRouter>);
 }
 
 export function unmount() {
