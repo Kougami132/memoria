@@ -29,6 +29,16 @@ export type {
   FetchedModelInfo,
 } from '../../shared/types.ts'
 
+/**
+ * 待审批判定的唯一来源：流式审批事件、轮询 Span 详情与过程卡轮次状态共用同一规则。
+ * 审批详情缺失 `status` 时同样视为待审批（已登记审批单但尚未落裁决）。
+ */
+export function isPendingApprovalDetails(details: unknown): boolean {
+  const approval = details as { approval_id?: unknown; status?: unknown } | null | undefined
+  if (!approval?.approval_id) return false
+  return !approval.status || approval.status === 'pending_approval'
+}
+
 export type HostSecurityMode = 'read_only' | 'ask_confirmation' | 'unrestricted'
 
 /** 主机安全画像：主机不可突破的最高权限上限（Ceiling），三档阶梯。 */
@@ -189,6 +199,17 @@ export interface Message {
   sources: Source[]
   trace?: AgentTrace | null
 }
+
+/**
+ * 助手回答的终态，与 `src/agent/runtime.ts` 的 `FormattedMessage.status` 一致。
+ * 用于把回答级结果（失败/中断）映射到推理轮次状态，避免在组件里比对魔法字面量。
+ */
+export type AssistantMessageStatus =
+  | 'completed'
+  | 'streaming'
+  | 'pending_approval'
+  | 'interrupted'
+  | 'failed'
 
 export interface Source {
   text: string
@@ -1076,11 +1097,7 @@ export async function* streamAgentChat(
                     },
                   }
                 }
-                if (
-                  t?.status !== 'done' &&
-                  t?.details?.approval_id &&
-                  (!t.details.status || t.details.status === 'pending_approval')
-                ) {
+                if (t?.status !== 'done' && isPendingApprovalDetails(t?.details)) {
                   yield {
                     type: 'approval_required',
                     approval_id: t.details.approval_id,
@@ -1289,10 +1306,7 @@ export async function* streamAgentChat(
                 sources: ev.details.sources,
               }
             }
-            if (
-              ev.details?.approval_id &&
-              (!ev.details?.status || ev.details?.status === 'pending_approval')
-            ) {
+            if (isPendingApprovalDetails(ev.details)) {
               yield {
                 type: 'approval_required',
                 approval_id: ev.details.approval_id,

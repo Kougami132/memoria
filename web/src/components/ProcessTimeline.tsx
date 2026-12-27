@@ -19,7 +19,12 @@ import {
   Terminal,
   Wrench,
 } from 'lucide-react'
-import type { AgentTraceSpan, AgentTraceSummary } from '@/api'
+import {
+  isPendingApprovalDetails,
+  type AgentTraceSpan,
+  type AgentTraceSummary,
+  type AssistantMessageStatus,
+} from '@/api'
 import { MarkdownContent } from './MarkdownContent'
 
 const TOOL_CN_MAP: Record<string, string> = {
@@ -220,7 +225,7 @@ export function processStats(spans: AgentTraceSpan[] | undefined, summary?: Agen
   }
 }
 
-/** 统一「思考与执行过程」折叠总卡：在途展开、落定自动收起，内容按模型请求分段。 */
+/** 统一「思考与执行过程」折叠总卡：在途默认展开，落定自动收起，内容按模型请求分段。 */
 export function ProcessTimeline({
   segments,
   isInFlight,
@@ -232,7 +237,8 @@ export function ProcessTimeline({
   isInFlight: boolean
   stats: ReturnType<typeof processStats>
   pendingApprovalToolIds?: string[]
-  messageStatus?: string
+  /** 回答级终态：失败与中断需要反映到轮次状态上。 */
+  messageStatus?: AssistantMessageStatus
 }) {
   const [expanded, setExpanded] = useState(isInFlight)
   const wasInFlightRef = useRef(isInFlight)
@@ -310,22 +316,14 @@ type RoundStatus =
   | 'error'
   | 'completed'
 
-const ROUND_STATUS_LABELS: Record<RoundStatus, string> = {
-  generating: '生成中',
-  tool_running: '工具执行中',
-  pending_approval: '待审批',
-  interrupted: '中断',
-  error: '出错',
-  completed: '已完成',
-}
-
-const ROUND_STATUS_TONES: Record<RoundStatus, string> = {
-  generating: 'text-primary',
-  tool_running: 'text-blue-600 dark:text-blue-400',
-  pending_approval: 'text-amber-600 dark:text-amber-400',
-  interrupted: 'text-amber-600 dark:text-amber-400',
-  error: 'text-destructive',
-  completed: 'text-emerald-600 dark:text-emerald-400',
+/** 轮次状态的文字与色调同表维护，避免同键的两张表彼此漂移。 */
+const ROUND_STATUS_META: Record<RoundStatus, { label: string; tone: string }> = {
+  generating: { label: '生成中', tone: 'text-primary' },
+  tool_running: { label: '工具执行中', tone: 'text-blue-600 dark:text-blue-400' },
+  pending_approval: { label: '待审批', tone: 'text-amber-600 dark:text-amber-400' },
+  interrupted: { label: '中断', tone: 'text-amber-600 dark:text-amber-400' },
+  error: { label: '出错', tone: 'text-destructive' },
+  completed: { label: '已完成', tone: 'text-emerald-600 dark:text-emerald-400' },
 }
 
 /** 工具 span 是否正在等待人工审批（流式审批事件与轮询 Span 详情两种来源）。 */
@@ -333,17 +331,18 @@ function isToolPendingApproval(span: AgentTraceSpan, pendingApprovalToolIds: str
   if (span.ended_at || span.error) return false
   const id = span.id ? String(span.id) : ''
   if (id && pendingApprovalToolIds.includes(id)) return true
-  const details = (span.data as any)?.details
-  if (!details?.approval_id) return false
-  return !details.status || details.status === 'pending_approval'
+  return isPendingApprovalDetails((span.data as any)?.details)
 }
 
-/** 推理轮次状态：只按该轮真实事件推断，工具仍在执行时绝不提前标成已完成。 */
+/**
+ * 推理轮次状态：只按该轮真实事件推断，工具仍在执行时绝不提前标成已完成。
+ * 末轮还要反映回答级终态：模型调用失败归为出错，被中止归为中断。
+ */
 function getRoundStatus(
   segment: ProcessSegment,
   isInFlight: boolean,
   pendingApprovalToolIds: string[],
-  context: { isLastGeneration: boolean; messageStatus?: string },
+  context: { isLastGeneration: boolean; messageStatus?: AssistantMessageStatus },
 ): RoundStatus {
   if (segment.toolSpans.some((span) => isToolPendingApproval(span, pendingApprovalToolIds))) {
     return 'pending_approval'
@@ -352,7 +351,10 @@ function getRoundStatus(
     return 'tool_running'
   }
   if (segment.live) return 'generating'
-  if (context.isLastGeneration && context.messageStatus === 'interrupted') return 'interrupted'
+  if (context.isLastGeneration) {
+    if (context.messageStatus === 'failed') return 'error'
+    if (context.messageStatus === 'interrupted') return 'interrupted'
+  }
   if (segment.toolSpans.some((span) => Boolean(span.error))) return 'error'
   return 'completed'
 }
@@ -394,7 +396,7 @@ function ProcessSegments({
   segments: ProcessSegment[]
   isInFlight: boolean
   pendingApprovalToolIds: string[]
-  messageStatus?: string
+  messageStatus?: AssistantMessageStatus
 }) {
   // 用户手动展开/收起的轮次：新轮次到来、增量更新与轮询刷新都尊重该选择。
   const [roundOverrides, setRoundOverrides] = useState<Record<string, 'expanded' | 'collapsed'>>({})
@@ -506,10 +508,8 @@ function ProcessSegments({
         segment={segment}
         isInFlight={isInFlight}
         pendingApprovalToolIds={pendingApprovalToolIds}
-        roundNumber={meta?.roundNumber}
-        roundStatus={meta?.roundStatus}
-        actionLabel={meta?.actionLabel}
-        isCurrentRound={meta?.isCurrentRound ?? false}
+        messageStatus={messageStatus}
+        meta={meta}
         expanded={layouts[index] === 'expanded'}
         onToggleRound={() => toggleRound(index)}
         onUserExpand={meta ? () => markRoundExpanded(key) : undefined}
@@ -549,10 +549,7 @@ function EarlierRounds({
           {rounds.map(({ key, meta }) => (
             <RoundHeader
               key={key}
-              roundNumber={meta.roundNumber}
-              roundStatus={meta.roundStatus}
-              actionLabel={meta.actionLabel}
-              isCurrentRound={false}
+              meta={meta}
               expanded={false}
               onToggle={() => onOpenRound(key)}
             />
@@ -565,20 +562,16 @@ function EarlierRounds({
 
 /** 推理轮次标题行：编号优先，附带文字状态；同时是展开/收起该轮的操作入口。 */
 function RoundHeader({
-  roundNumber,
-  roundStatus,
-  actionLabel,
-  isCurrentRound,
+  meta,
   expanded,
   onToggle,
 }: {
-  roundNumber: number
-  roundStatus: RoundStatus
-  actionLabel: string
-  isCurrentRound: boolean
+  meta: RoundMeta
   expanded: boolean
   onToggle: () => void
 }) {
+  const { roundNumber, roundStatus, actionLabel, isCurrentRound } = meta
+  const statusMeta = ROUND_STATUS_META[roundStatus]
   return (
     <button
       type="button"
@@ -599,9 +592,7 @@ function RoundHeader({
       )}
       <span className="flex-shrink-0">第 {roundNumber} 轮</span>
       <span className="text-muted-foreground">·</span>
-      <span className={`font-semibold ${ROUND_STATUS_TONES[roundStatus]}`}>
-        {ROUND_STATUS_LABELS[roundStatus]}
-      </span>
+      <span className={`font-semibold ${statusMeta.tone}`}>{statusMeta.label}</span>
       {actionLabel && (
         <>
           <span className="text-muted-foreground">·</span>
@@ -616,10 +607,8 @@ function ProcessSegmentItem({
   segment,
   isInFlight,
   pendingApprovalToolIds,
-  roundNumber,
-  roundStatus,
-  actionLabel = '',
-  isCurrentRound = false,
+  messageStatus,
+  meta,
   expanded = true,
   onToggleRound,
   onUserExpand,
@@ -627,10 +616,9 @@ function ProcessSegmentItem({
   segment: ProcessSegment
   isInFlight: boolean
   pendingApprovalToolIds: string[]
-  roundNumber?: number
-  roundStatus?: RoundStatus
-  actionLabel?: string
-  isCurrentRound?: boolean
+  messageStatus?: AssistantMessageStatus
+  /** 该分段所属的推理轮次；缺失分段信息的旧记录回退段为 null。 */
+  meta: RoundMeta | null
   expanded?: boolean
   onToggleRound?: () => void
   /** 用户在本轮内主动展开详情（思考全文/上下文/工具详情）时告知上层保留该轮。 */
@@ -644,17 +632,9 @@ function ProcessSegmentItem({
     ? inputContext.length > 0
     : inputContext !== undefined && inputContext !== null && inputContext !== ''
 
-  const roundHeader =
-    roundNumber !== undefined && roundStatus ? (
-      <RoundHeader
-        roundNumber={roundNumber}
-        roundStatus={roundStatus}
-        actionLabel={actionLabel}
-        isCurrentRound={isCurrentRound}
-        expanded={expanded}
-        onToggle={onToggleRound ?? (() => undefined)}
-      />
-    ) : null
+  const roundHeader = meta ? (
+    <RoundHeader meta={meta} expanded={expanded} onToggle={onToggleRound ?? (() => undefined)} />
+  ) : null
 
   // 收起的轮次只保留一行摘要（编号 + 状态 + 动作），点开后才铺开本轮详情。
   if (!expanded) {
@@ -675,7 +655,7 @@ function ProcessSegmentItem({
         <div className="flex items-center gap-1.5 min-w-0">
           <Cpu className="w-3 h-3 flex-shrink-0 text-muted-foreground/80" />
           <span className="truncate font-mono">{segment.model || 'LLM'}</span>
-          {segment.live && roundNumber === undefined && (
+          {segment.live && !meta && (
             <span className="inline-flex items-center gap-1 text-primary/80 flex-shrink-0 animate-pulse">
               <Sparkles className="w-3 h-3" />
               <span>生成中</span>
@@ -752,6 +732,7 @@ function ProcessSegmentItem({
               span={span}
               isInFlight={isInFlight}
               pendingApprovalToolIds={pendingApprovalToolIds}
+              messageStatus={messageStatus}
               onExpandDetails={onUserExpand}
             />
           ))}
@@ -884,11 +865,14 @@ function TraceSpanCard({
   span,
   isInFlight,
   pendingApprovalToolIds,
+  messageStatus,
   onExpandDetails,
 }: {
   span: AgentTraceSpan
   isInFlight: boolean
   pendingApprovalToolIds: string[]
+  /** 回答级终态：子智能体轨迹沿用与主智能体相同的轮次状态规则。 */
+  messageStatus?: AssistantMessageStatus
   /** 用户主动展开工具详情时通知所属轮次保留展开状态。 */
   onExpandDetails?: () => void
 }) {
@@ -1020,6 +1004,7 @@ function TraceSpanCard({
                   segments={childSegments}
                   isInFlight={isInFlight}
                   pendingApprovalToolIds={pendingApprovalToolIds}
+                  messageStatus={messageStatus}
                 />
               </div>
             </div>

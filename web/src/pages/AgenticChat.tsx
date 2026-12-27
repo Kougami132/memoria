@@ -36,6 +36,7 @@ import * as api from '@/api'
 import type {
   AgentTraceSpan,
   AgentTraceSummary,
+  AssistantMessageStatus,
   Message,
   Source,
   OperationRiskTier,
@@ -1144,6 +1145,8 @@ export function AgenticChat() {
         {/* Message Container */}
         <div
           ref={messagesContainerRef}
+          role="log"
+          aria-label="对话消息"
           onScroll={handleMessagesScroll}
           onScrollCapture={handleMessagesScroll}
           className="flex-1 overflow-y-auto p-4 space-y-6"
@@ -1376,7 +1379,7 @@ function AssistantProcessShell({
   summary?: AgentTraceSummary | null
   isInFlight: boolean
   approvals: HostApprovalPrompt[]
-  messageStatus?: string
+  messageStatus?: AssistantMessageStatus
   onRespondApproval?: (approvalId: string, decision: HostApprovalDecision, reason?: string) => void
   children: ReactNode
 }) {
@@ -1391,7 +1394,7 @@ function AssistantProcessShell({
 
   return (
     <>
-      {/* 统一「思考与执行过程」折叠总卡（在途展开、落定自动收起） */}
+      {/* 统一「思考与执行过程」折叠总卡（在途默认只展开当前轮，落定自动收起） */}
       {segments.length > 0 && (
         <ProcessTimeline
           segments={segments}
@@ -1598,7 +1601,7 @@ function ChatMessageItem({
               summary={trace?.summary}
               isInFlight={isInFlight}
               approvals={approvals}
-              messageStatus={msg.status}
+              messageStatus={msg.status as AssistantMessageStatus | undefined}
               onRespondApproval={onRespondApproval}
             >
               {/* 最终回复主气泡（失败渲染错误提示，绝不把中途文本当作最终回复） */}
