@@ -147,6 +147,15 @@ export const roundHeaders = (rootEl: ParentNode | null) =>
 export const roundHeaderOf = (segment: HTMLElement | null | undefined) =>
   (segment?.querySelector('[data-testid="process-round-header"]') as HTMLElement | null) ?? null;
 
+/** 分段之间的分隔线（并列分段数为 N 时有 N-1 条）。 */
+export const segmentDividers = (scope: ParentNode | null = processCard()) =>
+  [...(scope?.querySelectorAll('[data-testid="process-segment-divider"]') ?? [])] as HTMLElement[];
+
+/** 断言不存在「查看更早的 N 轮」分组入口：每轮标题都按时间顺序直接可见。 */
+export function expectNoEarlierGroup(scope: ParentNode | null = processCard()) {
+  expect(scope?.textContent ?? "").not.toContain("更早");
+}
+
 /** 顶层可见轮次自身的标题行。 */
 export const segmentHeaderTexts = () =>
   processSegments().map((segment) => roundHeaderOf(segment)?.textContent ?? "");
@@ -184,6 +193,13 @@ export async function openProcessCard() {
 export async function expandRound(segment: HTMLElement | null | undefined) {
   const header = roundHeaderOf(segment);
   if (header?.getAttribute("aria-expanded") === "false") await click(header);
+}
+
+/** 按用户路径逐轮点开所有收起的轮次标题（已结束回答重开时每轮默认收起）。 */
+export async function expandAllRounds(scope: ParentNode | null = container) {
+  for (const header of roundHeaders(scope)) {
+    if (header.getAttribute("aria-expanded") === "false") await click(header);
+  }
 }
 
 export function thinkingBlocks(scope: ParentNode = container) {
