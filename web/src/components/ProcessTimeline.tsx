@@ -1,5 +1,5 @@
 import { Badge } from '@/components/ui/badge'
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   Activity,
   BookOpen,
@@ -389,17 +389,7 @@ function ProcessSegmentItem({
       )}
 
       {/* 2. 模型思考：主色左竖线导轨 + 弱化灰字 */}
-      {segment.thinking && (
-        <div data-testid="process-thinking" className="border-l-2 border-primary/40 pl-3">
-          <div className="flex items-center gap-1 text-[11px] text-primary/80 mb-1">
-            <Sparkles className="w-3 h-3" />
-            <span>模型思考</span>
-          </div>
-          <div className="text-muted-foreground whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere]">
-            {segment.thinking}
-          </div>
-        </div>
-      )}
+      {segment.thinking && <ThinkingBlock thinking={segment.thinking} />}
 
       {/* 3. 中途过渡文本：无左竖线 + 高对比正文色 + 完整 GFM Markdown */}
       {segment.text && (
@@ -414,6 +404,117 @@ function ProcessSegmentItem({
           {segment.toolSpans.map((span, index) => (
             <TraceSpanCard key={span.id || index} span={span} isInFlight={isInFlight} />
           ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+const THINKING_LINE_HEIGHT = 1.625
+const PREVIEW_LINES = 3
+const FULL_MAX_LINES = 12
+
+/**
+ * 模型思考：默认只预览渲染后末尾 3 行（显式换行与窄屏自动折行都计入），
+ * 可原地展开约 12 行高的全文滚动区；全文在底部时跟随新增内容，上滚后保留阅读位置。
+ */
+function ThinkingBlock({ thinking }: { thinking: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const [overflowing, setOverflowing] = useState(
+    () => thinking.split(/\r?\n/).length > PREVIEW_LINES,
+  )
+  const previewRef = useRef<HTMLDivElement>(null)
+  const previewInnerRef = useRef<HTMLDivElement>(null)
+  const fullRef = useRef<HTMLDivElement>(null)
+  const followRef = useRef(true)
+
+  useEffect(() => {
+    const el = previewRef.current
+    if (!el) return
+    const measure = () => {
+      const explicitOverflow = thinking.split(/\r?\n/).length > PREVIEW_LINES
+      const inner = previewInnerRef.current
+      // 预览容器把内容底部对齐，溢出的上部不计入 scrollHeight，因此比较内容实际渲染高度。
+      const wrappedOverflow = Boolean(
+        inner && inner.getBoundingClientRect().height > el.getBoundingClientRect().height + 1,
+      )
+      setOverflowing(explicitOverflow || wrappedOverflow)
+    }
+    measure()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    observer?.observe(el)
+    window.addEventListener('resize', measure)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [thinking, expanded])
+
+  useLayoutEffect(() => {
+    if (!expanded || !followRef.current) return
+    const el = fullRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [expanded, thinking])
+
+  const toggle = () => {
+    setExpanded((prev) => {
+      if (!prev) followRef.current = true
+      return !prev
+    })
+  }
+
+  const handleFullScroll = () => {
+    const el = fullRef.current
+    if (!el) return
+    followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 4
+  }
+
+  return (
+    <div data-testid="process-thinking" className="border-l-2 border-primary/40 pl-3">
+      <div className="flex items-center justify-between gap-2 text-[11px] text-primary/80 mb-1">
+        <span className="flex items-center gap-1">
+          <Sparkles className="w-3 h-3" />
+          <span>模型思考</span>
+        </span>
+        {(overflowing || expanded) && (
+          <button
+            type="button"
+            data-testid="process-thinking-toggle"
+            aria-expanded={expanded}
+            onClick={toggle}
+            className="text-primary/80 hover:text-primary underline-offset-2 hover:underline"
+          >
+            {expanded ? '收起全文' : '查看全文'}
+          </button>
+        )}
+      </div>
+      {expanded ? (
+        <div
+          ref={fullRef}
+          data-testid="process-thinking-full"
+          onScroll={handleFullScroll}
+          className="text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere] overflow-y-auto"
+          style={{
+            lineHeight: THINKING_LINE_HEIGHT,
+            maxHeight: `calc(${FULL_MAX_LINES} * ${THINKING_LINE_HEIGHT}em)`,
+          }}
+        >
+          {thinking}
+        </div>
+      ) : (
+        <div
+          ref={previewRef}
+          data-testid="process-thinking-preview"
+          className="text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere] overflow-hidden flex flex-col justify-end"
+          style={{
+            lineHeight: THINKING_LINE_HEIGHT,
+            maxHeight: `calc(${PREVIEW_LINES} * ${THINKING_LINE_HEIGHT}em)`,
+          }}
+        >
+          {/* 底部对齐：超出预览高度时裁掉顶部旧行，只露出末尾预览行 */}
+          <div ref={previewInnerRef} className="flex-shrink-0">
+            {thinking}
+          </div>
         </div>
       )}
     </div>
