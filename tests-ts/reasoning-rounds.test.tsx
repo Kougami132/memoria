@@ -208,6 +208,12 @@ async function openProcessCard() {
   }
 }
 
+/** 按用户路径展开某轮详情：只有当前轮默认展开，其余轮次需点开自己的标题行。 */
+async function expandRound(segment: HTMLElement | null | undefined) {
+  const header = roundHeader(segment);
+  if (header?.getAttribute("aria-expanded") === "false") await click(header);
+}
+
 async function startNewConversation(prompt: string) {
   mount("/agentic-chat");
   expect(
@@ -598,6 +604,8 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     expect(roundHeader(parentSegments[0])!.textContent).toContain("委派子智能体深入处理");
     expect(roundHeader(parentSegments[1])!.textContent).toContain("已完成");
 
+    // 第 1 轮默认只留一行摘要，点开后才能进入委派出的子智能体轨迹
+    await expandRound(parentSegments[0]);
     const delegateTool = [...parentSegments[0].querySelectorAll('[data-testid="process-tool"]')].find(
       (el) => el.textContent?.includes("委派子智能体深入处理"),
     ) as HTMLElement;
@@ -608,6 +616,8 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     expect(roundHeader(childSegments[0])!.textContent).toContain("第 1 轮");
     expect(roundHeader(childSegments[0])!.textContent).toContain("检索知识库内容");
     expect(roundHeader(childSegments[1])!.textContent).toContain("第 2 轮");
+    // 子级同样只默认展开当前轮，第 1 轮点开后可见中途说明
+    await expandRound(childSegments[0]);
     expect(childSegments[0].textContent).toContain("子智能体中途说明：正在检索知识库。");
     expect(childSegments[1].textContent).toContain(CHILD_FINAL);
     // 展开子智能体后父级仍是两轮
@@ -659,6 +669,10 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     ]);
     for (const segment of segments) {
       expect(roundHeader(segment)!.textContent).toContain("已完成");
+    }
+    // 第 1 轮默认只留一行摘要，按用户路径点开后再核对完整信息
+    await expandRound(segments[0]);
+    for (const segment of segments) {
       expect(segment.textContent).toContain("faux-reasoner");
     }
     expect(segments[0].textContent).toContain(INTERMEDIATE_TEXT);
