@@ -1,26 +1,24 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { act } from "react";
-import * as api from "@/api";
 import {
   answerBubbles,
   cleanupHarness,
   click,
-  container,
+  clickByVisibleText,
+  controlAgentStream,
   flush,
   messageLog,
   mockSessions,
   mockScrollBox,
-  mountBrowser,
   processCard,
   processCards,
   processSegments,
   roundHeaderOf,
-  submitMainForm,
+  startNewConversation,
   thinkingBlockIn,
   thinkingFullIn,
   thinkingToggleIn,
-  typeInto,
   waitFor,
 } from "./helpers/agentic-chat-harness.tsx";
 
@@ -118,61 +116,18 @@ function completedMessage(thought: string) {
   };
 }
 
-interface Queue {
-  push(event: any): void;
-}
-
-/** 可控流：把 `streamAgentChat` 换成由用例逐事件推进的等价异步流。 */
-function controlStream(): Queue {
-  const queue: any[] = [];
-  let waiter: (() => void) | null = null;
-  vi.spyOn(api, "streamAgentChat").mockImplementation(async function* () {
-    while (true) {
-      if (queue.length === 0) {
-        await new Promise<void>((resolve) => {
-          waiter = resolve;
-        });
-        continue;
-      }
-      const next = queue.shift();
-      if (next.type === "__end__") return;
-      yield next;
-    }
-  });
-  return {
-    push(event: any) {
-      queue.push(event);
-      const wake = waiter;
-      waiter = null;
-      wake?.();
-    },
-  };
-}
-
-async function submitFirstQuestion(prompt: string) {
-  mountBrowser("/agentic-chat");
-  expect(
-    await waitFor(
-      () =>
-        container
-          .querySelector('[data-testid="model-selector-trigger"]')
-          ?.getAttribute("data-value") === "faux::faux-reasoner",
-      10000,
-    ),
-  ).toBe(true);
-  await typeInto(container.querySelector("textarea")!, prompt);
-  await submitMainForm();
-}
-
 /** 新会话首次提交：地址切到会话地址，首个流式增量到达并渲染出第 1 轮思考。 */
-async function firstAnswerStreaming(stream: Queue, thought: string) {
+async function firstAnswerStreaming(
+  push: ReturnType<typeof controlAgentStream>,
+  thought: string,
+) {
   expect(window.location.pathname).toBe("/agentic-chat");
   await act(async () => {
-    stream.push({ type: "init", session_id: "s1", user_message_id: "user_live" });
+    push({ type: "init", session_id: "s1", user_message_id: "user_live" });
   });
   expect(await waitFor(() => window.location.pathname === "/agentic-chat/s1", 4000)).toBe(true);
   await act(async () => {
-    stream.push({ type: "trace_span", phase: "start", span: liveGenSpan(thought) });
+    push({ type: "trace_span", phase: "start", span: liveGenSpan(thought) });
   });
   expect(
     await waitFor(() => Boolean(thinkingToggleIn(thinkingBlockIn(processSegments()[0]))), 6000),
@@ -185,7 +140,7 @@ afterEach(async () => {
 
 describe("工单 04 补验：真实 BrowserRouter 下首次回答自动切换地址", () => {
   it("切换地址后同一回答内手动展开全文、上翻阅读位置、手动收起在流式增量、轮询刷新与同会话导航后都保留", async () => {
-    const stream = controlStream();
+    const push = controlAgentStream();
     let polls = 0;
     let streamedThought = ROUND_THOUGHT_LINES.join("\n");
     mockSessions(async () => {
@@ -193,8 +148,8 @@ describe("工单 04 补验：真实 BrowserRouter 下首次回答自动切换地
       return [userMessage, polledInFlight(streamedThought)];
     });
 
-    await submitFirstQuestion("检查主机状态");
-    await firstAnswerStreaming(stream, streamedThought);
+    await startNewConversation("检查主机状态", { router: "browser" });
+    await firstAnswerStreaming(push, streamedThought);
 
     // 用户在第 1 轮（当前轮）打开思考全文并向上翻阅到中段
     const round1 = processSegments()[0];
@@ -209,7 +164,7 @@ describe("工单 04 补验：真实 BrowserRouter 下首次回答自动切换地
     // 流式继续追加：仍是同一全文节点、同一阅读位置，未被切回预览
     streamedThought = `${streamedThought}\n${APPENDED_LINE}`;
     await act(async () => {
-      stream.push({ type: "trace_span", phase: "start", span: liveGenSpan(streamedThought) });
+      push({ type: "trace_span", phase: "start", span: liveGenSpan(streamedThought) });
     });
     expect(await waitFor(() => Boolean(full.textContent?.includes(APPENDED_LINE)), 4000)).toBe(true);
     expect(thinkingFullIn(thinkingBlockIn(processSegments()[0]))).toBe(full);
@@ -228,11 +183,7 @@ describe("工单 04 补验：真实 BrowserRouter 下首次回答自动切换地
     expect(full.textContent).toContain(APPENDED_LINE);
 
     // 点击侧边栏里当前会话（同地址的又一次路由提交）：展开态与阅读位置保持
-    const sidebarItem = container.querySelector('[role="log"]')
-      ? [...container.querySelectorAll("span")].find((el) => el.textContent === "推理轮次")
-      : null;
-    expect(sidebarItem).toBeTruthy();
-    await click(sidebarItem!.parentElement as HTMLElement);
+    await clickByVisibleText("推理轮次");
     await flush(30);
     expect(window.location.pathname).toBe("/agentic-chat/s1");
     expect(processCards()).toHaveLength(1);
@@ -245,7 +196,7 @@ describe("工单 04 补验：真实 BrowserRouter 下首次回答自动切换地
     expect(processSegments()[0].textContent).not.toContain(MARKER_LINE);
     const pollsBeforeCollapse = polls;
     await act(async () => {
-      stream.push({
+      push({
         type: "trace_span",
         phase: "start",
         span: liveGenSpan(`${streamedThought}\n第1轮思考第12行：核对内存占用。`),
@@ -266,7 +217,7 @@ describe("工单 04 补验：真实 BrowserRouter 下首次回答自动切换地
   }, 30000);
 
   it("自动切换地址与后续流式、轮询期间只有一张总卡与一个回答气泡，回答完成时总卡自动收起", async () => {
-    const stream = controlStream();
+    const push = controlAgentStream();
     let completed = false;
     let polls = 0;
     mockSessions(async () => {
@@ -277,8 +228,8 @@ describe("工单 04 补验：真实 BrowserRouter 下首次回答自动切换地
         : [userMessage, polledInFlight(thought)];
     });
 
-    await submitFirstQuestion("检查主机状态");
-    await firstAnswerStreaming(stream, ROUND_THOUGHT_LINES.join("\n"));
+    await startNewConversation("检查主机状态", { router: "browser" });
+    await firstAnswerStreaming(push, ROUND_THOUGHT_LINES.join("\n"));
 
     // 切换地址完成后的在飞阶段：一张总卡、无最终回复气泡、无重复气泡
     expect(processCards()).toHaveLength(1);
@@ -296,7 +247,7 @@ describe("工单 04 补验：真实 BrowserRouter 下首次回答自动切换地
     // 回答完成：地址不跳、总卡自动收起为摘要、最终回复只出现一次
     completed = true;
     await act(async () => {
-      stream.push({ type: "done", session_id: "s1" });
+      push({ type: "done", session_id: "s1" });
     });
     expect(
       await waitFor(() => {
