@@ -4,7 +4,8 @@ import { expect, vi } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
+import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as api from "@/api";
 import { AgenticChat } from "../../web/src/pages/AgenticChat.tsx";
@@ -34,23 +35,36 @@ export function trackHarnessResources(resources: {
   if (resources.releases) activeReleases = resources.releases;
 }
 
-export function mount(path: string) {
+function chatRoutes() {
+  return (
+    <Routes>
+      <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
+      <Route path="/agentic-chat" element={<AgenticChat />} />
+    </Routes>
+  );
+}
+
+function renderApp(router: ReactNode) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root!.render(
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>
-          <Routes>
-            <Route path="/agentic-chat/:sessionId" element={<AgenticChat />} />
-            <Route path="/agentic-chat" element={<AgenticChat />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    root!.render(<QueryClientProvider client={client}>{router}</QueryClientProvider>);
   });
+}
+
+export function mount(path: string) {
+  renderApp(<MemoryRouter initialEntries={[path]}>{chatRoutes()}</MemoryRouter>);
+}
+
+/**
+ * 真实 `BrowserRouter` 挂载：地址切换走真实 history + react-router v7 的 `startTransition`，
+ * 与线上「新会话首次提交后自动切地址」的地址与路由提交时序一致。
+ */
+export function mountBrowser(path: string) {
+  window.history.replaceState({}, "", path);
+  renderApp(<BrowserRouter>{chatRoutes()}</BrowserRouter>);
 }
 
 export function unmount() {
@@ -154,6 +168,18 @@ export const buttonByText = (text: string) =>
   ([...container.querySelectorAll("button")].find((b) => b.textContent?.includes(text)) ??
     null) as HTMLElement | null;
 
+/**
+ * 按可见文案点击最内层文本节点：用于整行可点但没有按钮语义的列表项
+ * （点击事件会冒泡到行级处理器），不依赖标签名或父级层级。
+ */
+export async function clickByVisibleText(text: string, scope: ParentNode = container) {
+  const target = ([...scope.querySelectorAll("*")].find(
+    (el) => el.childElementCount === 0 && el.textContent?.trim() === text,
+  ) ?? null) as HTMLElement | null;
+  expect(target).toBeTruthy();
+  await click(target);
+}
+
 export const approvalCard = () =>
   container.querySelector('[data-testid="approval-card"]') as HTMLElement | null;
 
@@ -232,9 +258,39 @@ export function mockSessions(messages: any[] | (() => Promise<any[]>), title = "
   vi.spyOn(api, "getAgentMessages").mockImplementation(() => resolver() as any);
 }
 
-/** 新建会话并提交第一条提问（模型与渠道固定为 faux::faux-reasoner）。 */
-export async function startNewConversation(prompt: string) {
-  mount("/agentic-chat");
+/**
+ * 可控流：把 `streamAgentChat` 换成由用例逐事件推进的等价异步流，
+ * 返回的 `push` 送入一个事件并唤醒等待中的生成器（mock 由 `cleanupHarness` 统一还原）。
+ */
+export function controlAgentStream() {
+  const queue: api.AgentStreamEvent[] = [];
+  let waiter: (() => void) | null = null;
+  vi.spyOn(api, "streamAgentChat").mockImplementation(async function* () {
+    while (true) {
+      if (queue.length === 0) {
+        await new Promise<void>((resolve) => {
+          waiter = resolve;
+        });
+        continue;
+      }
+      yield queue.shift()!;
+    }
+  });
+  return (event: api.AgentStreamEvent) => {
+    queue.push(event);
+    const wake = waiter;
+    waiter = null;
+    wake?.();
+  };
+}
+
+/** 新建会话并提交第一条提问（模型与渠道固定为 faux::faux-reasoner）；可指定真实 `BrowserRouter` 挂载。 */
+export async function startNewConversation(
+  prompt: string,
+  options: { router?: "memory" | "browser" } = {},
+) {
+  if (options.router === "browser") mountBrowser("/agentic-chat");
+  else mount("/agentic-chat");
   expect(
     await waitFor(
       () =>

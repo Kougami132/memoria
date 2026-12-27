@@ -11,12 +11,12 @@ import {
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
 import { createApp } from "../src/server/app.ts";
-import * as api from "@/api";
 import {
   answerBubbles,
   cleanupHarness,
   click,
   container,
+  controlAgentStream,
   earlierRows,
   earlierToggle,
   flush,
@@ -396,29 +396,9 @@ describe("工单 04：跨轮保留阅读位置", () => {
   }, 30000);
 
   it("第 2 轮全文滚到中段时持续追加并推进至第 5 轮：原句留在阅读位置，回底恢复跟随，隐藏数量正确", async () => {
-    const queue: any[] = [];
-    let waiter: (() => void) | null = null;
-    const push = (ev: any) => {
-      queue.push(ev);
-      const w = waiter;
-      waiter = null;
-      w?.();
-    };
+    const push = controlAgentStream();
 
     mockSessions([]);
-    vi.spyOn(api, "streamAgentChat").mockImplementation(async function* () {
-      while (true) {
-        if (queue.length === 0) {
-          await new Promise<void>((r) => {
-            waiter = r;
-          });
-          continue;
-        }
-        const next = queue.shift();
-        if (next.type === "__end__") return;
-        yield next;
-      }
-    });
     Element.prototype.scrollIntoView = vi.fn();
 
     mount("/agentic-chat/s1");
@@ -539,29 +519,9 @@ describe("工单 04：跨轮保留阅读位置", () => {
   }, 30000);
 
   it("上翻思考全文时新输出不把消息区拉到底，回到全文底部后恢复跟随", async () => {
-    const queue: any[] = [];
-    let waiter: (() => void) | null = null;
-    const push = (ev: any) => {
-      queue.push(ev);
-      const w = waiter;
-      waiter = null;
-      w?.();
-    };
+    const push = controlAgentStream();
 
     mockSessions([]);
-    vi.spyOn(api, "streamAgentChat").mockImplementation(async function* () {
-      while (true) {
-        if (queue.length === 0) {
-          await new Promise<void>((r) => {
-            waiter = r;
-          });
-          continue;
-        }
-        const next = queue.shift();
-        if (next.type === "__end__") return;
-        yield next;
-      }
-    });
     const scrollSpy = vi.fn();
     Element.prototype.scrollIntoView = scrollSpy;
 
