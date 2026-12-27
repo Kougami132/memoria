@@ -823,3 +823,258 @@ describe("工单 01：推理轮次的编号与执行状态", () => {
     expect(container.textContent).toContain("旧记录直答回复");
   });
 });
+
+// 复核修复：第 1 轮的 `delegate_subagent` 已经明确成功结束（有结束时间与结论）时，
+// 子级轨迹是既成事实，不再继承父级后续的在途/失败/中断状态；未完成或自身出错的委派仍沿用现有证据。
+describe("子智能体：已成功结束的委派不继承父级后续状态", () => {
+  const CHILD_FINAL = "子智能体结论：默认超时为 30 秒。";
+  const PARENT_FINAL = "父智能体最终回复：Redis 哨兵默认故障转移超时为 30 秒。";
+  const PARENT_ROUND2_THOUGHT = `父智能体第2轮思考：${"核对 Redis 哨兵故障转移超时的配置来源与默认值。".repeat(12)}`;
+
+  const delegateRound = () =>
+    fauxAssistantMessage(
+      [
+        fauxThinking("父级第1轮思考：先委派子智能体检索配置。"),
+        fauxToolCall(
+          "delegate_subagent",
+          { task: "检索 Redis 哨兵故障转移超时时间" },
+          { id: "call_sub" },
+        ),
+      ],
+      { stopReason: "toolUse" },
+    );
+
+  const childSearchRound = () =>
+    fauxAssistantMessage(
+      [
+        fauxThinking("子智能体第1轮思考：查知识库。"),
+        fauxToolCall("kb_search", { query: "Redis 哨兵 超时" }, { id: "sub_call_kb" }),
+      ],
+      { stopReason: "toolUse" },
+    );
+
+  const childFinalRound = () =>
+    fauxAssistantMessage([fauxThinking("子智能体第2轮思考：给结论。"), fauxText(CHILD_FINAL)]);
+
+  /** 打开过程总卡、展开父级第 1 轮与委派工具卡，返回子智能体轨迹的分段。 */
+  const openDelegatedChild = async () => {
+    if (!processCard()!.querySelector('[data-testid="process-card-body"]')) await openProcessCard();
+    await expandRound(processSegments()[0]);
+    const delegateTool = [
+      ...processSegments()[0].querySelectorAll('[data-testid="process-tool"]'),
+    ].find((el) => el.textContent?.includes("委派子智能体深入处理")) as HTMLElement;
+    await click(delegateTool.querySelector('[data-testid="process-tool-header"]') as HTMLElement);
+    return () =>
+      [...delegateTool.querySelectorAll('[data-testid="process-segment"]')] as HTMLElement[];
+  };
+
+  const childHeaderTexts = (segments: HTMLElement[]) =>
+    segments.map((segment) => roundHeader(segment)?.textContent ?? "");
+
+  it("父级第 2 轮仍在生成：已结束委派的子级各轮保持已完成，不被标成当前轮或进行中", async () => {
+    const h = await setup({ tokensPerSecond: 12 });
+    const kb = h.db.createKB({ name: "架构文档库", description: "系统架构" });
+    await h.runtime.pipeline.ingest({
+      kbId: kb.id,
+      filename: "redis-ha.md",
+      contentBuffer: Buffer.from("Redis 哨兵模式故障转移超时时间默认为 30 秒。"),
+      source: "upload",
+    });
+    h.faux.setResponses([
+      delegateRound(),
+      childSearchRound(),
+      childFinalRound(),
+      fauxAssistantMessage([fauxThinking(PARENT_ROUND2_THOUGHT), fauxText(PARENT_FINAL)]),
+    ]);
+
+    await startNewConversation("@架构文档库 Redis 哨兵故障转移超时是多久？");
+
+    // 父级第 2 轮正在流式生成：当前轮在父级
+    expect(
+      await waitFor(() => {
+        const segments = processSegments();
+        if (segments.length !== 2) return false;
+        return Boolean(roundHeader(segments[1])?.textContent?.includes("生成中"));
+      }, 20000),
+    ).toBe(true);
+    expect(roundHeader(processSegments()[1])!.getAttribute("aria-current")).toBe("step");
+
+    const childSegments = await openDelegatedChild();
+    expect(childSegments()).toHaveLength(2);
+    for (const header of childHeaderTexts(childSegments())) {
+      expect(header).toContain("已完成");
+      expect(header).not.toContain("生成中");
+      expect(header).not.toContain("工具执行中");
+      expect(header).not.toContain("中断");
+      expect(header).not.toContain("出错");
+    }
+    // 父级在途不是子级末轮成为「当前轮」的理由
+    expect(roundHeader(childSegments()[1])!.getAttribute("aria-current")).toBeNull();
+
+    expect(
+      await waitFor(() => {
+        const bubbles = answerBubbles();
+        return bubbles.length === 1 && Boolean(bubbles[0].textContent?.includes(PARENT_FINAL));
+      }, 30000),
+    ).toBe(true);
+  }, 45000);
+
+  it("父级最终失败：已完成子级的末轮保持已完成，子级自身报错轮与父级末轮仍按现有证据显示", async () => {
+    const h = await setup();
+    h.faux.setResponses([
+      delegateRound(),
+      // 子级第 1 轮调用被策略拦截的命令：子级自身证据里就有出错轮
+      fauxAssistantMessage(
+        [
+          fauxThinking("子智能体第1轮思考：清理磁盘。"),
+          fauxToolCall("host_exec", { host_id: h.host.id, command: "rm -rf /" }, { id: "sub_call_1" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      childFinalRound(),
+      // 父级第 2 轮模型调用失败（非重试类错误，避免等待退避）
+      fauxAssistantMessage([], {
+        stopReason: "error",
+        errorMessage: "insufficient_quota: 上游模型额度不足",
+      }),
+    ]);
+
+    await startNewConversation("@istore 检查主机状态");
+
+    expect(
+      await waitFor(
+        () =>
+          Boolean(
+            container
+              .querySelector('[data-testid="assistant-error"]')
+              ?.textContent?.includes("上游模型额度不足"),
+          ),
+        20000,
+      ),
+    ).toBe(true);
+
+    const childSegments = await openDelegatedChild();
+    expect(processSegments()).toHaveLength(1);
+    expect(roundHeader(processSegments()[0])!.textContent).toContain("出错");
+    expect(childSegments()).toHaveLength(2);
+    // 子级自身证据（被拦截的工具）仍标为出错
+    expect(roundHeader(childSegments()[0])!.textContent).toContain("出错");
+    // 子级已完成收尾轮保持已完成，不被父级的失败改成出错
+    const childLast = roundHeader(childSegments()[1])!.textContent ?? "";
+    expect(childLast).toContain("第 2 轮");
+    expect(childLast).toContain("已完成");
+    expect(childLast).not.toContain("出错");
+  }, 40000);
+
+  it("父级最终中断：已完成子级的末轮保持已完成，父级自己的末轮仍标为中断", async () => {
+    const h = await setup({ gates: 1 });
+    const kb = h.db.createKB({ name: "架构文档库", description: "系统架构" });
+    await h.runtime.pipeline.ingest({
+      kbId: kb.id,
+      filename: "redis-ha.md",
+      contentBuffer: Buffer.from("Redis 哨兵模式故障转移超时时间默认为 30 秒。"),
+      source: "upload",
+    });
+    h.faux.setResponses([
+      delegateRound(),
+      childSearchRound(),
+      childFinalRound(),
+      fauxAssistantMessage(
+        [
+          fauxThinking("父智能体第2轮思考：再确认主机状态。"),
+          fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "call_r2" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxThinking("父智能体收尾思考"), fauxText(PARENT_FINAL)]),
+    ]);
+
+    await startNewConversation("@istore @架构文档库 检查 Redis 哨兵默认超时与主机状态");
+    expect(await waitFor(() => h.gates[0].started, 15000)).toBe(true);
+    const sessionId = h.db.listConversations()[0].id;
+    unmount();
+
+    // 会话被中止（非页面回滚路径，落盘为 interrupted）
+    const abortPromise = h.app.request(`/api/conversations/${sessionId}/abort`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    h.gates[0].release();
+    expect((await abortPromise).status).toBe(200);
+    const waitMessages = async () =>
+      (await (await h.app.request(`/api/conversations/${sessionId}/messages`)).json()) as any[];
+    let interrupted = false;
+    const start = Date.now();
+    while (Date.now() - start < 8000) {
+      const msgs = await waitMessages();
+      const last = msgs.filter((m) => m.role === "assistant").pop();
+      if (last?.status === "interrupted") {
+        interrupted = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(interrupted).toBe(true);
+
+    mount(`/agentic-chat/${sessionId}`);
+    expect(await waitFor(() => Boolean(processCard()), 12000)).toBe(true);
+    const childSegments = await openDelegatedChild();
+    expect(processSegments()).toHaveLength(2);
+    expect(roundHeader(processSegments()[0])!.textContent).toContain("已完成");
+    expect(roundHeader(processSegments()[1])!.textContent).toContain("中断");
+    expect(childSegments()).toHaveLength(2);
+    for (const header of childHeaderTexts(childSegments())) {
+      expect(header).toContain("已完成");
+      expect(header).not.toContain("中断");
+    }
+  }, 40000);
+
+  it("委派自身未完成（工具 span 报错）：子级仍沿用父级终态，不一刀切屏蔽父级状态", async () => {
+    const h = await setup();
+    const kb = h.db.createKB({ name: "架构文档库", description: "系统架构" });
+    await h.runtime.pipeline.ingest({
+      kbId: kb.id,
+      filename: "redis-ha.md",
+      contentBuffer: Buffer.from("Redis 哨兵模式故障转移超时时间默认为 30 秒。"),
+      source: "upload",
+    });
+    h.faux.setResponses([
+      delegateRound(),
+      childSearchRound(),
+      // 子级模型调用失败 → 委派未完成（工具 span 带 error），子级轨迹仍已落盘
+      fauxAssistantMessage([], {
+        stopReason: "error",
+        errorMessage: "insufficient_quota: 上游模型额度不足",
+      }),
+      // 父级第 2 轮同样失败 → 回答终态 failed
+      fauxAssistantMessage([], {
+        stopReason: "error",
+        errorMessage: "insufficient_quota: 上游模型额度不足",
+      }),
+    ]);
+
+    await startNewConversation("@架构文档库 检查 Redis 哨兵默认超时");
+
+    expect(
+      await waitFor(
+        () =>
+          Boolean(
+            container
+              .querySelector('[data-testid="assistant-error"]')
+              ?.textContent?.includes("上游模型额度不足"),
+          ),
+        20000,
+      ),
+    ).toBe(true);
+
+    const childSegments = await openDelegatedChild();
+    expect(processSegments()).toHaveLength(1);
+    expect(roundHeader(processSegments()[0])!.textContent).toContain("出错");
+    expect(childSegments().length).toBeGreaterThan(0);
+    // 委派未成功结束：子级末轮仍按父级终态显示为出错（现有证据规则）
+    const childLast = roundHeader(childSegments()[childSegments().length - 1])!.textContent ?? "";
+    expect(childLast).toContain("出错");
+    expect(childLast).not.toContain("已完成");
+  }, 40000);
+});

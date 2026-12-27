@@ -871,7 +871,7 @@ function TraceSpanCard({
   span: AgentTraceSpan
   isInFlight: boolean
   pendingApprovalToolIds: string[]
-  /** 回答级终态：子智能体轨迹沿用与主智能体相同的轮次状态规则。 */
+  /** 回答级终态：未成功结束的委派子级沿用与主智能体相同的轮次状态规则。 */
   messageStatus?: AssistantMessageStatus
   /** 用户主动展开工具详情时通知所属轮次保留展开状态。 */
   onExpandDetails?: () => void
@@ -890,8 +890,16 @@ function TraceSpanCard({
   const childSpans: AgentTraceSpan[] = Array.isArray((rawData as any)?.details?.spans)
     ? (rawData as any).details.spans
     : []
+  // 委派已明确成功结束（有结束时间且无错误）时子级轨迹是既成事实：不再继承父级后续的
+  // 在途/失败/中断状态，只按子级自身证据展示；未完成或出错的委派仍沿用父级状态。
+  const delegationSettled = Boolean(span.ended_at) && !span.error
+  const childIsInFlight = isInFlight && !delegationSettled
+  const childMessageStatus = delegationSettled ? undefined : messageStatus
   // 子智能体内部轨迹复用同一套按请求分段的统一过程视图（含收尾分段的结论文本）。
-  const childSegments = buildProcessSegments(childSpans, { includeAllText: true, isInFlight })
+  const childSegments = buildProcessSegments(childSpans, {
+    includeAllText: true,
+    isInFlight: childIsInFlight,
+  })
 
   const usage = span.usage || (rawData as any)?.usage || (rawData as any)?.details?.usage
   const formattedInput = rawInput !== undefined ? (typeof rawInput === 'object' ? JSON.stringify(rawInput, null, 2) : String(rawInput)) : ''
@@ -1002,9 +1010,9 @@ function TraceSpanCard({
               <div className="rounded-md border border-border/60 bg-background/40 overflow-hidden">
                 <ProcessSegments
                   segments={childSegments}
-                  isInFlight={isInFlight}
+                  isInFlight={childIsInFlight}
                   pendingApprovalToolIds={pendingApprovalToolIds}
-                  messageStatus={messageStatus}
+                  messageStatus={childMessageStatus}
                 />
               </div>
             </div>
