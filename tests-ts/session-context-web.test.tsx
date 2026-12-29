@@ -233,8 +233,8 @@ it("刷新后恢复的在途回答落定时更新占用，切走后列表保留�
   expect(container.querySelector('[aria-label="调研 上下文占用"]')?.getAttribute("aria-valuenow")).toBe("50");
 });
 
-it("显式切换模型只改变当前会话的读数，其他会话仍使用全局默认模型", async () => {
-  const second = { ...secondary, modelId: "wide", contextUsage: { ...usage, usedTokens: 64_000 } };
+it("列表和输入区均按下次发送的模型计算，显式切换只影响对应会话", async () => {
+  const second = { ...secondary, contextUsage: { ...secondary.contextUsage, usedTokens: 64_000 } };
   openChat((url, init) => {
     if (url === "/api/models/available") return Response.json(models);
     if (url === "/api/conversations") return Response.json([primary, second]);
@@ -245,7 +245,9 @@ it("显式切换模型只改变当前会话的读数，其他会话仍使用全�
   await click(container.querySelector('[title="选择会话模型"]'));
   await clickByVisibleText("small", document.body);
   expect(buttonByText("200%")).toBeTruthy();
+  expect(container.querySelector('[aria-label="诊断 上下文占用"]')?.getAttribute("aria-valuenow")).toBe("50");
   await clickByVisibleText("诊断");
+  expect(container.querySelector('[aria-label="调研 上下文占用"]')?.getAttribute("aria-valuetext")).toContain("200%");
   expect(buttonByText("50%")).toBeTruthy();
   expect(container.querySelector('[title="选择会话模型"]')!.textContent).toContain("wide");
   await clickByVisibleText("调研");

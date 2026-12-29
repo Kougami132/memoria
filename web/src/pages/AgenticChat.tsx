@@ -216,8 +216,9 @@ export function AgenticChat() {
   // 显式选择只适用于当前页面的对应会话。切换会话不应带走模型和窗口。
   const [modelChoices, setModelChoices] = useState<Record<string, api.AvailableModelOption>>({})
   const chosenModel = modelChoices[activeSessionId ?? '']
-  const modelProvider = chosenModel?.provider ?? (settings?.default_provider || 'default')
-  const modelId = chosenModel?.modelId ?? (settings?.llm_model || '')
+  const defaultModel = { provider: settings?.default_provider || 'default', modelId: settings?.llm_model || '' }
+  const modelFor = (id: string) => modelChoices[id] ?? defaultModel
+  const { provider: modelProvider, modelId } = modelFor(activeSessionId ?? '')
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const lastDefaultModelRef = useRef<string | null>(null)
   const [thinkingLevel, setThinkingLevel] = useState<api.ThinkingLevel>('medium')
@@ -969,9 +970,12 @@ export function AgenticChat() {
     }
     modelGroups.push(...byProvider.entries())
   }
-  const currentModelOption = availableModels.find(
-    (m) => m.provider === modelProvider && m.modelId === modelId,
-  )
+  const options = new Map(availableModels.map((m) => [encodeModelKey(m.provider, m.modelId), m]))
+  const optionFor = (id: string) => {
+    const model = modelFor(id)
+    return options.get(encodeModelKey(model.provider, model.modelId))
+  }
+  const currentModelOption = optionFor(activeSessionId ?? '')
   const currentModelSupportsReasoning = currentModelOption
     ? currentModelOption.reasoning !== false
     : true
@@ -1027,7 +1031,7 @@ export function AgenticChat() {
           ) : (
             sessions.map((sess) => {
               const isActive = sess.id === activeSessionId
-              const choice = modelChoices[sess.id]
+              const choice = optionFor(sess.id)
               const usage = isActive ? contextUsage : choice?.contextWindow && sess.contextUsage
                 ? { ...sess.contextUsage, contextWindow: choice.contextWindow }
                 : sess.contextUsage
