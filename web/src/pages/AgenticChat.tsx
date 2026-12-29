@@ -109,6 +109,7 @@ interface StreamingAssistantState {
 /** 一路流式运行只属于它自己的会话：切走时不能继续渲染在别人的会话里。 */
 interface ActiveStream {
   sessionId: string
+  controller: AbortController
   state: StreamingAssistantState
 }
 
@@ -216,8 +217,9 @@ export function AgenticChat() {
   // 显式选择只适用于当前页面的对应会话。切换会话不应带走模型和窗口。
   const [modelChoices, setModelChoices] = useState<Record<string, api.AvailableModelOption>>({})
   const chosenModel = modelChoices[activeSessionId ?? '']
-  const modelProvider = chosenModel?.provider ?? (settings?.default_provider || 'default')
-  const modelId = chosenModel?.modelId ?? (settings?.llm_model || '')
+  const defaultModel = { provider: settings?.default_provider || 'default', modelId: settings?.llm_model || '' }
+  const modelFor = (id: string) => modelChoices[id] ?? defaultModel
+  const { provider: modelProvider, modelId } = modelFor(activeSessionId ?? '')
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const lastDefaultModelRef = useRef<string | null>(null)
   const [thinkingLevel, setThinkingLevel] = useState<api.ThinkingLevel>('medium')
@@ -427,13 +429,14 @@ export function AgenticChat() {
     stickToBottomRef.current = atBottom
   }
 
-  useEffect(() => {
-    if (!stickToBottomRef.current) return
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, activeStream])
-
   // 只有当前会话自己的运行才算「本页正在响应」。
   const streamState = activeStream && activeStream.sessionId === (activeSessionId ?? '') ? activeStream.state : null
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return
+    // 平滑滚动的中间帧也会触发 scroll，被误认为用户上滚。压缩分隔记录可晚于最后一条消息。
+    messagesEndRef.current?.scrollIntoView({ behavior: 'instant' })
+  }, [messages, streamState, sessionDetail?.contextUsage?.status, sessionDetail?.contextUsage?.compactionCount])
 
   // Prevent accidental navigation/refresh during streaming or pending approval
   useEffect(() => {
@@ -491,10 +494,11 @@ export function AgenticChat() {
     activated?: { kbIds: string[]; hostIds: string[] },
   ) => {
     currentSendingTextRef.current = text
-    if (userMsgId) currentTempUserMsgIdRef.current = userMsgId
+    currentTempUserMsgIdRef.current = userMsgId ?? null
     currentUserMsgIdRef.current = null
     const abortController = new AbortController()
     abortControllerRef.current = abortController
+    const ownsStream = () => abortControllerRef.current === abortController
 
     // 先归到目标会话（新会话尚未分配 id 时用空串），init 拿到真实 id 后再改归属。
     let streamOwner = targetSessionId || activeSessionId || ''
@@ -502,13 +506,14 @@ export function AgenticChat() {
     stickToBottomRef.current = true
     setActiveStream({
       sessionId: streamOwner,
+      controller: abortController,
       state: { thought: '', thoughtExpanded: true, traces: [], answer: '', isStreaming: true, pendingApprovals: [] },
     })
     const updateStream = (updater: (prev: StreamingAssistantState) => StreamingAssistantState | null) => {
       setActiveStream((prev) => {
-        if (!prev) return null
+        if (prev?.controller !== abortController) return prev
         const next = updater(prev.state)
-        return next ? { sessionId: prev.sessionId, state: next } : null
+        return next ? { ...prev, state: next } : null
       })
     }
 
@@ -525,6 +530,10 @@ export function AgenticChat() {
         activateHostIds: activated && activated.hostIds.length > 0 ? activated.hostIds : undefined,
       })) {
         if (event.type === 'init') {
+          if (!ownsStream()) {
+            currentSessionId = event.session_id || currentSessionId
+            continue
+          }
           if (event.user_message_id) {
             currentUserMsgIdRef.current = event.user_message_id
           }
@@ -541,7 +550,7 @@ export function AgenticChat() {
             }
             // 归属必须和路由同步改，否则跳转后自己的气泡会立刻消失。
             streamOwner = event.session_id
-            setActiveStream((prev) => (prev ? { ...prev, sessionId: event.session_id! } : null))
+            setActiveStream((prev) => prev?.controller === abortController ? { ...prev, sessionId: event.session_id! } : prev)
             navigate(`/agentic-chat/${encodeURIComponent(event.session_id)}`, { replace: true })
             refetchSessions()
           }
@@ -619,30 +628,32 @@ export function AgenticChat() {
           }))
         } else if (event.type === 'done') {
           const finalId = event.session_id || currentSessionId
-          if (event.session_id && event.session_id !== streamOwner) {
+          if (ownsStream() && event.session_id && event.session_id !== streamOwner) {
             streamOwner = event.session_id
             navigate(`/agentic-chat/${encodeURIComponent(event.session_id)}`, { replace: true })
           }
           if (finalId) {
             refreshSession(finalId)
+            if (!ownsStream()) break
             const updatedMsgs = await api.getAgentMessages(finalId)
             // 用户可能已经切到别的会话，不要把 A 的消息灌进 B 的列表。
-            if (viewedSessionIdRef.current === finalId) setMessages(sanitizePolledMessages(updatedMsgs))
+            if (ownsStream() && viewedSessionIdRef.current === finalId) setMessages(sanitizePolledMessages(updatedMsgs))
           }
-          setActiveStream(null)
+          updateStream(() => null)
           break
         } else if (event.type === 'error') {
           // 后端已把失败条目落盘时直接切到落定消息视图并卸载 activeStream；
           // 未落盘失败条目（如连接中断）才保留 activeStream 错误态展示。
-          const finalId = currentSessionId || currentSessionIdRef.current || activeSessionId || undefined
+          const finalId = currentSessionId || activeSessionId || undefined
           let settledFailed = false
           if (finalId) {
             refreshSession(finalId)
+            if (!ownsStream()) break
             try {
               const updatedMsgs = await api.getAgentMessages(finalId)
               const last = updatedMsgs[updatedMsgs.length - 1]
               if (last?.role === 'assistant' && last.status === 'failed') {
-                if (viewedSessionIdRef.current === finalId) {
+                if (ownsStream() && viewedSessionIdRef.current === finalId) {
                   setMessages(sanitizePolledMessages(updatedMsgs))
                 }
                 settledFailed = true
@@ -652,7 +663,7 @@ export function AgenticChat() {
             }
           }
           if (settledFailed) {
-            setActiveStream(null)
+            updateStream(() => null)
           } else {
             updateStream((prev) => ({ ...prev, isStreaming: false, compacting: false, error: event.detail || '处理失败' }))
           }
@@ -661,16 +672,18 @@ export function AgenticChat() {
       }
    } catch (err: any) {
      if (err.name === 'AbortError') {
-       setActiveStream(null)
+       updateStream(() => null)
        return
      }
      if (currentSessionId) refreshSession(currentSessionId)
      updateStream((prev) => ({ ...prev, isStreaming: false, compacting: false, error: err.message || '请求发生错误' }))
    } finally {
-     abortControllerRef.current = null
-     currentSendingTextRef.current = ''
-     currentTempUserMsgIdRef.current = null
-     currentUserMsgIdRef.current = null
+     if (ownsStream()) {
+       abortControllerRef.current = null
+       currentSendingTextRef.current = ''
+       currentTempUserMsgIdRef.current = null
+       currentUserMsgIdRef.current = null
+     }
    }
  }
 
@@ -969,9 +982,12 @@ export function AgenticChat() {
     }
     modelGroups.push(...byProvider.entries())
   }
-  const currentModelOption = availableModels.find(
-    (m) => m.provider === modelProvider && m.modelId === modelId,
-  )
+  const options = new Map(availableModels.map((m) => [encodeModelKey(m.provider, m.modelId), m]))
+  const optionFor = (id: string) => {
+    const model = modelFor(id)
+    return options.get(encodeModelKey(model.provider, model.modelId))
+  }
+  const currentModelOption = optionFor(activeSessionId ?? '')
   const currentModelSupportsReasoning = currentModelOption
     ? currentModelOption.reasoning !== false
     : true
@@ -1027,7 +1043,7 @@ export function AgenticChat() {
           ) : (
             sessions.map((sess) => {
               const isActive = sess.id === activeSessionId
-              const choice = modelChoices[sess.id]
+              const choice = optionFor(sess.id)
               const usage = isActive ? contextUsage : choice?.contextWindow && sess.contextUsage
                 ? { ...sess.contextUsage, contextWindow: choice.contextWindow }
                 : sess.contextUsage

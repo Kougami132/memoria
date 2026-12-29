@@ -111,7 +111,7 @@ export function ContextDetails({ usage, model }: { usage: ContextUsage; model: s
       {open && (
         <div
           id={id} role="dialog" aria-label="上下文占用" tabIndex={-1}
-          className="absolute bottom-full -right-10 z-40 mb-2 w-80 max-h-[60vh] overflow-y-auto rounded-xl border bg-popover p-4 text-popover-foreground shadow-lg"
+          className="fixed bottom-16 right-4 lg:absolute lg:bottom-full lg:-right-10 z-40 mb-2 w-80 max-w-[calc(100vw-2rem)] max-h-[60vh] overflow-y-auto rounded-xl border bg-popover p-4 text-popover-foreground shadow-lg"
         >
           <div className="flex items-center gap-2">
             <h3 className="font-semibold text-sm">上下文占用</h3>

@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ContextUsage } from "../shared/context-usage.ts";
 import {
-  buttonByText, cleanupHarness, click, clickByVisibleText, container, messageLog, mount, submitMainForm,
+  buttonByText, cleanupHarness, click, clickByVisibleText, container, flush, messageLog, mount, submitMainForm,
   typeInto, waitFor,
 } from "./helpers/agentic-chat-harness.tsx";
 
@@ -130,15 +130,50 @@ it("压缩提示随事件出现，生成结束后可继续发送，并自动刷�
   await typeInto(container.querySelector("textarea")!, "新问题");
   expect(container.querySelector<HTMLButtonElement>('[title="发送消息"]')!.disabled).toBe(false);
   expect(busy()).toBe(true);
+  let visibleAtBottom = "";
+  Element.prototype.scrollIntoView = function () {
+    if (messageLog()?.contains(this)) visibleAtBottom = messageLog()!.textContent!;
+  };
   const record = { entryId: 10, createdAt: "2026-07-14T03:00:00Z", beforeTokens: 98_000, afterTokens: 12_800 };
   current = { ...primary, contextUsage: {
     ...usage, usedTokens: 12_800, compactionCount: 1, lastCompactedAt: record.createdAt, history: [record],
   } };
   expect(await waitFor(() => Boolean(buttonByText("10%")), 4000)).toBe(true);
   expect(busy()).toBe(false);
-  expect(messageLog()!.textContent).toContain("98,000 → 12,800");
+  expect(visibleAtBottom).toContain("98,000 → 12,800");
   expect(container.querySelector('[role="dialog"]')).toBeNull();
   expect(container.querySelector("textarea")!.value).toBe("新问题");
+});
+
+it("并发发送时，先前会话的压缩和结束事件不改变当前会话的状态和停止操作", async () => {
+  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+  let currentSignal: AbortSignal | undefined;
+  openChat((url, init) => {
+    for (const session of [primary, secondary]) {
+      const path = `/api/conversations/${session.id}`;
+      if (url === `${path}/submit`) return Response.json({ conversation: session, submissionId: 5 });
+      if (url === `${path}/events`) {
+        if (session === secondary) currentSignal = init?.signal ?? undefined;
+        return new Response(new ReadableStream({ start(controller) { streams.set(session.id, controller); } }));
+      }
+    }
+  });
+  expect(await waitFor(() => Boolean(buttonByText("25%")))).toBe(true);
+  await typeInto(container.querySelector("textarea")!, "第一项");
+  await submitMainForm();
+  await clickByVisibleText("诊断");
+  await typeInto(container.querySelector("textarea")!, "第二项");
+  await submitMainForm();
+  const send = async (type: string) => {
+    streams.get("s1")!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type })}\n\n`));
+    await flush();
+  };
+  await send("compaction_start");
+  expect(messageLog()!.textContent).not.toContain("正在压缩上下文");
+  await send("run_end");
+  await click(container.querySelector('[title="停止生成"]'));
+  expect(currentSignal?.aborted).toBe(true);
+  expect(container.querySelector("textarea")!.value).toBe("第二项");
 });
 
 it("后台失败仅在占用详情提示，不打断聊天或产生压缩成功记录", async () => {
@@ -233,8 +268,8 @@ it("刷新后恢复的在途回答落定时更新占用，切走后列表保留�
   expect(container.querySelector('[aria-label="调研 上下文占用"]')?.getAttribute("aria-valuenow")).toBe("50");
 });
 
-it("显式切换模型只改变当前会话的读数，其他会话仍使用全局默认模型", async () => {
-  const second = { ...secondary, modelId: "wide", contextUsage: { ...usage, usedTokens: 64_000 } };
+it("列表和输入区均按下次发送的模型计算，显式切换只影响对应会话", async () => {
+  const second = { ...secondary, contextUsage: { ...secondary.contextUsage, usedTokens: 64_000 } };
   openChat((url, init) => {
     if (url === "/api/models/available") return Response.json(models);
     if (url === "/api/conversations") return Response.json([primary, second]);
@@ -245,7 +280,9 @@ it("显式切换模型只改变当前会话的读数，其他会话仍使用全�
   await click(container.querySelector('[title="选择会话模型"]'));
   await clickByVisibleText("small", document.body);
   expect(buttonByText("200%")).toBeTruthy();
+  expect(container.querySelector('[aria-label="诊断 上下文占用"]')?.getAttribute("aria-valuenow")).toBe("50");
   await clickByVisibleText("诊断");
+  expect(container.querySelector('[aria-label="调研 上下文占用"]')?.getAttribute("aria-valuetext")).toContain("200%");
   expect(buttonByText("50%")).toBeTruthy();
   expect(container.querySelector('[title="选择会话模型"]')!.textContent).toContain("wide");
   await clickByVisibleText("调研");

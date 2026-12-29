@@ -718,15 +718,16 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         });
       };
 
-      // 1. Immediately send initial snapshot + conversation metadata
-      await stream.writeSSE({
+      // 1. 首帧和事件积压后的替换快照共用同一个客户端协议。
+      const writeSnapshot = async (snapshot: SnapshotEvent) => stream.writeSSE({
         event: "snapshot",
         data: JSON.stringify({
           type: "snapshot",
           conversation: await runtime.withContextUsage(summary, false),
-          snapshot: clientSnapshot(snap),
+          snapshot: clientSnapshot(snapshot),
         }),
       });
+      await writeSnapshot(snap);
 
       // 2. 初始快照阶段合并已在途的 pending 审批（含子会话冒泡到本根会话的审批）。
       const pending = hostManager.approvalManager.listPendingApprovals(summary.id);
@@ -778,11 +779,10 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
             running = Boolean(ev.run || ev.generation || ev.tools.length);
             compactions.clear();
             for (const item of ev.compactions) compactions.add(item.taskId);
+            await writeSnapshot(ev);
+            continue;
           }
-          await stream.writeSSE({
-            event: ev.type,
-            data: JSON.stringify(ev.type === "snapshot" ? clientSnapshot(ev) : ev),
-          });
+          await stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) });
         }
         // 后台压缩可晚于 run_end。最后一个任务结束后再关闭，重连亦同。
         if (!running && !compactions.size) closeStream();

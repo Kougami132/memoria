@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { fauxAssistantMessage, fauxProvider, type FauxProviderHandle } from "@earendil-works/pi-ai/providers/faux";
+import {
+  fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type FauxResponseFactory,
+} from "@earendil-works/pi-ai/providers/faux";
 import {
   AssistantEntry, CompactionEntry, UserEntry, type Conversation, type EntryDraft, type EntryId,
 } from "@earendil-works/pi-durable";
@@ -153,6 +155,21 @@ async function longConversation(tokens: number) {
   return { path: `conversations/${summary.id}`, conversation };
 }
 
+it("首条输入已溢出且没有可压缩历史时，提示切换模型并隐藏上游原文", async () => {
+  const { summary } = await runtime.createConversation(model);
+  const path = `conversations/${summary.id}`;
+  faux.setResponses([
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: "context_length_exceeded: private-input" }),
+  ]);
+  const result = await request(`${path}/submit`, "POST", { ...model, wait: true, content: "继续" });
+  expect(result.status).toBe("unanswered");
+  const { contextUsage } = await request(path);
+  expect(contextUsage).toMatchObject({
+    status: "blocked", error: expect.stringMatching(/超出.*窗口.*切换/), history: [],
+  });
+  expect(contextUsage.error).not.toContain("private-input");
+});
+
 it("模型溢出后压缩与生成都失败才阻塞，重试成功后解除，失败不计入历史", async () => {
   const { path } = await longConversation(50_000);
   faux.setResponses([
@@ -175,18 +192,28 @@ it("模型溢出后压缩与生成都失败才阻塞，重试成功后解除，�
   expect(second.conversation.contextUsage.error).toBeUndefined();
 });
 
-it("普通回复结束后仍显示正在压缩，后台失败不阻塞聊天，也不泄露上游错误", async () => {
-  const { path } = await longConversation(96_000);
+function delaySummary(
+  summary: ReturnType<typeof fauxAssistantMessage>,
+  replies = [fauxAssistantMessage("普通回复")],
+) {
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });
-  const reply = async ({ messages }: { messages: readonly unknown[] }) => {
-    if (JSON.stringify(messages).includes("<conversation>")) {
-      await pending;
-      return fauxAssistantMessage("", { stopReason: "error", errorMessage: "secret-key" });
-    }
-    return fauxAssistantMessage("普通回复");
+  const reply: FauxResponseFactory = async ({ messages }) => {
+    if (messages.some((msg) => msg.role === "user" && msg.content === "继续")) return replies.shift()!;
+    await pending;
+    return summary;
   };
-  faux.setResponses([reply, reply, fauxAssistantMessage("下一轮")]);
+  faux.setResponses(Array.from({ length: replies.length + 1 }, () => reply));
+  return release;
+}
+
+it("工具调用后才结束的后台压缩失败仍可查，继续聊天不受阻且重置后清除", async () => {
+  const { path, conversation } = await longConversation(96_000);
+  const release = delaySummary(
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: "secret-key" }),
+    [fauxAssistantMessage(fauxToolCall("kb_search", { query: "资料" }), { stopReason: "toolUse" }), fauxAssistantMessage("普通回复")],
+  );
+  faux.appendResponses([fauxAssistantMessage("下一轮")]);
   const submit = () => request(`${path}/submit`, "POST", { ...model, wait: true, content: "继续" });
   try {
     const first = await submit();
@@ -201,19 +228,14 @@ it("普通回复结束后仍显示正在压缩，后台失败不阻塞聊天，�
   expect(JSON.stringify(detail)).not.toContain("secret-key");
   const second = await submit();
   expect(second.status).toBe("done");
-  expect(second.conversation.contextUsage.status).toBe("idle");
+  expect(second.conversation.contextUsage.status).toBe("background_failed");
+  await conversation.reset(undefined, ctx);
+  expect((await request(path)).contextUsage.status).toBe("idle");
 });
 
 it("普通回复已结束时重连事件流仍能收到后台压缩结束，快照和增量均不下发摘要正文", async () => {
   const { path } = await longConversation(96_000);
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => { release = resolve; });
-  const reply = async ({ messages }: { messages: readonly unknown[] }) => {
-    if (!JSON.stringify(messages).includes("<conversation>")) return fauxAssistantMessage("普通回复");
-    await pending;
-    return fauxAssistantMessage("PRIVATE_SUMMARY");
-  };
-  faux.setResponses([reply, reply]);
+  const release = delaySummary(fauxAssistantMessage("PRIVATE_SUMMARY"));
   const events = `/api/${path}/events`;
   let snapshot: string;
   let deltas: string;
@@ -237,4 +259,26 @@ it("普通回复已结束时重连事件流仍能收到后台压缩结束，快�
   const refreshed = await request(path);
   expect(refreshed.contextUsage).toMatchObject({ status: "idle", compactionCount: 1 });
   expect((await (await app.request(events)).text()).includes("PRIVATE_SUMMARY")).toBe(false);
+});
+
+it("慢客户端积压后收到的替换快照与首帧使用相同结构，保留在途压缩", async () => {
+  const { path, conversation } = await longConversation(96_000);
+  const release = delaySummary(fauxAssistantMessage("PRIVATE_SUMMARY"));
+  let response: Response;
+  try {
+    await request(`${path}/submit`, "POST", { ...model, wait: true, content: "继续" });
+    response = await app.request(`/api/${path}/events`);
+    // 暂缓读取，让事件堆积到引擎用快照代替增量。
+    for (let i = 0; i < 120; i++) await writeUser(conversation, `排队消息 ${i}`);
+  } finally {
+    release();
+  }
+  const text = await response.text();
+  const snapshots = text.split("\n").filter((line) => line.startsWith("data: "))
+    .map((line) => JSON.parse(line.slice(6))).filter((event) => event.type === "snapshot");
+  expect(snapshots.length).toBeGreaterThan(1);
+  for (const event of snapshots) {
+    expect(event.snapshot?.compactions).toHaveLength(1);
+  }
+  expect(text).not.toContain("PRIVATE_SUMMARY");
 });
