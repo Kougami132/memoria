@@ -18,6 +18,7 @@ import type {
   ModelProviderConfig,
   ThinkingLevel,
 } from '../../shared/types.ts'
+import type { ContextUsage } from '../../shared/context-usage.ts'
 
 export type {
   ThinkingLevel,
@@ -152,6 +153,7 @@ export interface ConversationScope {
 
 export interface Session {
   id: string
+  contextUsage?: ContextUsage
   durableId?: number
   title: string
   channel?: 'web' | 'qq'
@@ -435,6 +437,8 @@ export interface AgentStreamEvent {
     | 'answer_delta'
     | 'approval_required'
     | 'retry_status'
+    | 'compaction_start'
+    | 'compaction_end'
     | 'sources'
     | 'tool_start'
     | 'tool_end'
@@ -904,6 +908,9 @@ export async function* streamAgentChat(
           const ev = JSON.parse(dataStr)
           if (ev.type === 'snapshot') {
             const snap = ev.snapshot
+            if (snap?.compactions?.length || ev.conversation?.contextUsage?.status === 'compacting') {
+              yield { type: 'compaction_start' }
+            }
             const entries: any[] = Array.isArray(snap?.entries) ? snap.entries : []
             contextMessages.length = 0
             seenEntryIds.clear()
@@ -1373,6 +1380,8 @@ export async function* streamAgentChat(
                 error: errText,
               },
             }
+          } else if (ev.type === 'compaction_start' || ev.type === 'compaction_end') {
+            yield { type: ev.type }
           } else if (ev.type === 'auto_retry_start') {
             yield {
               type: 'retry_status',
