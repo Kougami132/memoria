@@ -130,13 +130,17 @@ it("压缩提示随事件出现，生成结束后可继续发送，并自动刷�
   await typeInto(container.querySelector("textarea")!, "新问题");
   expect(container.querySelector<HTMLButtonElement>('[title="发送消息"]')!.disabled).toBe(false);
   expect(busy()).toBe(true);
+  let visibleAtBottom = "";
+  Element.prototype.scrollIntoView = function () {
+    if (messageLog()?.contains(this)) visibleAtBottom = messageLog()!.textContent!;
+  };
   const record = { entryId: 10, createdAt: "2026-07-14T03:00:00Z", beforeTokens: 98_000, afterTokens: 12_800 };
   current = { ...primary, contextUsage: {
     ...usage, usedTokens: 12_800, compactionCount: 1, lastCompactedAt: record.createdAt, history: [record],
   } };
   expect(await waitFor(() => Boolean(buttonByText("10%")), 4000)).toBe(true);
   expect(busy()).toBe(false);
-  expect(messageLog()!.textContent).toContain("98,000 → 12,800");
+  expect(visibleAtBottom).toContain("98,000 → 12,800");
   expect(container.querySelector('[role="dialog"]')).toBeNull();
   expect(container.querySelector("textarea")!.value).toBe("新问题");
 });

@@ -428,13 +428,14 @@ export function AgenticChat() {
     stickToBottomRef.current = atBottom
   }
 
-  useEffect(() => {
-    if (!stickToBottomRef.current) return
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, activeStream])
-
   // 只有当前会话自己的运行才算「本页正在响应」。
   const streamState = activeStream && activeStream.sessionId === (activeSessionId ?? '') ? activeStream.state : null
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return
+    // 平滑滚动的中间帧也会触发 scroll，被误认为用户上滚。压缩分隔记录可晚于最后一条消息。
+    messagesEndRef.current?.scrollIntoView({ behavior: 'instant' })
+  }, [messages, streamState, sessionDetail?.contextUsage?.status, sessionDetail?.contextUsage?.compactionCount])
 
   // Prevent accidental navigation/refresh during streaming or pending approval
   useEffect(() => {
