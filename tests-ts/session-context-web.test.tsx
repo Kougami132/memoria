@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ContextUsage } from "../shared/context-usage.ts";
 import {
-  buttonByText, cleanupHarness, click, clickByVisibleText, container, messageLog, mount, submitMainForm,
+  buttonByText, cleanupHarness, click, clickByVisibleText, container, flush, messageLog, mount, submitMainForm,
   typeInto, waitFor,
 } from "./helpers/agentic-chat-harness.tsx";
 
@@ -143,6 +143,37 @@ it("压缩提示随事件出现，生成结束后可继续发送，并自动刷�
   expect(visibleAtBottom).toContain("98,000 → 12,800");
   expect(container.querySelector('[role="dialog"]')).toBeNull();
   expect(container.querySelector("textarea")!.value).toBe("新问题");
+});
+
+it("并发发送时，先前会话的压缩和结束事件不改变当前会话的状态和停止操作", async () => {
+  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+  let currentSignal: AbortSignal | undefined;
+  openChat((url, init) => {
+    for (const session of [primary, secondary]) {
+      const path = `/api/conversations/${session.id}`;
+      if (url === `${path}/submit`) return Response.json({ conversation: session, submissionId: 5 });
+      if (url === `${path}/events`) {
+        if (session === secondary) currentSignal = init?.signal ?? undefined;
+        return new Response(new ReadableStream({ start(controller) { streams.set(session.id, controller); } }));
+      }
+    }
+  });
+  expect(await waitFor(() => Boolean(buttonByText("25%")))).toBe(true);
+  await typeInto(container.querySelector("textarea")!, "第一项");
+  await submitMainForm();
+  await clickByVisibleText("诊断");
+  await typeInto(container.querySelector("textarea")!, "第二项");
+  await submitMainForm();
+  const send = async (type: string) => {
+    streams.get("s1")!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type })}\n\n`));
+    await flush();
+  };
+  await send("compaction_start");
+  expect(messageLog()!.textContent).not.toContain("正在压缩上下文");
+  await send("run_end");
+  await click(container.querySelector('[title="停止生成"]'));
+  expect(currentSignal?.aborted).toBe(true);
+  expect(container.querySelector("textarea")!.value).toBe("第二项");
 });
 
 it("后台失败仅在占用详情提示，不打断聊天或产生压缩成功记录", async () => {
