@@ -1,6 +1,6 @@
 import { Button } from '@/components/ui/button'
 import { useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useParams } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import {
@@ -51,6 +51,8 @@ import {
 import { PROFILE_LABEL as HOST_PROFILE_LABEL, resolveHostProfile, riskTierMeta } from '@/lib/host-security'
 import { formatContextWindow } from '@/lib/model-spec'
 import { MarkdownContent } from '@/components/MarkdownContent'
+import { CompactionDivider, CompactionRecovery, ContextDetails, ContextRing } from '@/components/SessionContext'
+import type { CompactionRecord } from '../../../shared/context-usage.ts'
 import {
   ProcessTimeline,
   buildMessageSegments,
@@ -100,6 +102,7 @@ interface StreamingAssistantState {
   /** 同一轮可能并发触发多个 host_exec 审批，必须按队列保存，不能只留最后一个。 */
   pendingApprovals: HostApprovalPrompt[]
   retryStatus?: string
+  compacting?: boolean
   error?: string
 }
 
@@ -107,6 +110,21 @@ interface StreamingAssistantState {
 interface ActiveStream {
   sessionId: string
   state: StreamingAssistantState
+}
+
+// 条目 ID 跨会话分配，未必连续。临时消息和在途回答总在已有记录之后。
+function withCompactions(messages: Message[], history: CompactionRecord[] = []) {
+  if (!history.length) return messages
+  const rows: (Message | CompactionRecord)[] = []
+  let next = 0
+  for (const msg of messages) {
+    const entryId = msg.entry_id ?? Number(msg.id.replace(/^msg_/, ''))
+    while (next < history.length && (!entryId || history[next].entryId < entryId)) {
+      rows.push(history[next++])
+    }
+    rows.push(msg)
+  }
+  return rows.concat(history.slice(next))
 }
 
 export function AgenticChat() {
@@ -144,10 +162,36 @@ export function AgenticChat() {
   }, [activeSessionId])
   const isStoppingRef = useRef(false)
 
+  const queryClient = useQueryClient()
   const { data: sessions = [], refetch: refetchSessions } = useQuery({
     queryKey: ['agent-sessions'],
     queryFn: api.listAgentSessions,
+    refetchInterval: ({ state }) => state.data?.some((s) => s.id !== activeSessionId && s.contextUsage?.status === 'compacting')
+      ? 3000 : false,
   })
+
+  const { data: sessionDetail } = useQuery({
+    queryKey: ['agent-session', activeSessionId],
+    queryFn: () => api.getAgentSession(activeSessionId!),
+    enabled: !!activeSessionId,
+    retry: false,
+    // run_end 只结束回答。若后台压缩仍在运行，继续读取详情，发送框无需等待。
+    refetchInterval: ({ state }) => state.data?.contextUsage?.status === 'compacting' ? 1500 : false,
+  })
+
+  const refreshSession = (id: string) => {
+    void queryClient.invalidateQueries({ queryKey: ['agent-session', id] })
+    void refetchSessions()
+  }
+
+  // 详情可能比列表更晚拿到后台任务的最终结果。切走后该会话的圆环也要保留新读数。
+  useEffect(() => {
+    if (!sessionDetail?.contextUsage) return
+    const usage = { ...sessionDetail.contextUsage, history: undefined }
+    queryClient.setQueryData<api.Session[]>(['agent-sessions'], (prev) =>
+      prev?.map((row) => row.id === sessionDetail.id ? { ...row, contextUsage: usage } : row),
+    )
+  }, [sessionDetail, queryClient])
 
   const { data: availableModels = [] } = useQuery({
     queryKey: ['available-models'],
@@ -169,8 +213,12 @@ export function AgenticChat() {
     queryFn: api.getSettings,
   })
 
-  const [modelProvider, setModelProvider] = useState<string>('default')
-  const [modelId, setModelId] = useState<string>('')
+  // 显式选择只适用于当前页面的对应会话。切换会话不应带走模型和窗口。
+  const [modelChoices, setModelChoices] = useState<Record<string, api.AvailableModelOption>>({})
+  const chosenModel = modelChoices[activeSessionId ?? '']
+  const modelProvider = chosenModel?.provider ?? (settings?.default_provider || 'default')
+  const modelId = chosenModel?.modelId ?? (settings?.llm_model || '')
+  const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const lastDefaultModelRef = useRef<string | null>(null)
   const [thinkingLevel, setThinkingLevel] = useState<api.ThinkingLevel>('medium')
   // 会话已激活的知识库/主机不再由前端勾选维护：仅按 `@` 增量激活，联网搜索为唯一可切换偏好。
@@ -215,8 +263,7 @@ export function AgenticChat() {
     const next = encodeModelKey(settings.default_provider || 'default', settings.llm_model)
     if (lastDefaultModelRef.current === next) return
     lastDefaultModelRef.current = next
-    setModelProvider(settings.default_provider || 'default')
-    setModelId(settings.llm_model)
+    setModelChoices({})
     if (settings.default_thinking_level) {
       setThinkingLevel(settings.default_thinking_level)
     }
@@ -335,6 +382,8 @@ export function AgenticChat() {
       try {
         const rawMsgs = await api.getAgentMessages(activeSessionId)
         if (!isMounted) return
+        // 刷新或切回后没有本地事件流，跟随原有消息轮询一起更新占用。
+        if (pollTimer) void queryClient.invalidateQueries({ queryKey: ['agent-session', activeSessionId] })
         const msgs = sanitizePolledMessages(rawMsgs)
         setMessages((prev) => {
           if (
@@ -347,10 +396,10 @@ export function AgenticChat() {
           return msgs
         })
 
-      const lastMsg = msgs[msgs.length - 1]
+        const lastMsg = msgs[msgs.length - 1]
         if (lastMsg && lastMsg.role === 'assistant' && (lastMsg.status === 'streaming' || lastMsg.status === 'pending_approval' || (lastMsg.status === 'approved' && !lastMsg.content))) {
-        pollTimer = setTimeout(fetchAndCheckStatus, 1500)
-      }
+          pollTimer = setTimeout(fetchAndCheckStatus, 1500)
+        }
       } catch (err) {
         console.error('Failed to fetch agent messages:', err)
       }
@@ -362,7 +411,7 @@ export function AgenticChat() {
       isMounted = false
       if (pollTimer) clearTimeout(pollTimer)
     }
-  }, [activeSessionId])
+  }, [activeSessionId, queryClient])
 
   const handleMessagesScroll = (event?: UIEvent<HTMLDivElement>) => {
     const el = messagesContainerRef.current
@@ -482,12 +531,24 @@ export function AgenticChat() {
           if (event.session_id && event.session_id !== streamOwner) {
             currentSessionId = event.session_id
             currentSessionIdRef.current = event.session_id
+            if (isNewConversation && chosenModel) {
+              const id = event.session_id
+              setModelChoices((prev) => {
+                const next = { ...prev, [id]: chosenModel }
+                delete next['']
+                return next
+              })
+            }
             // 归属必须和路由同步改，否则跳转后自己的气泡会立刻消失。
             streamOwner = event.session_id
             setActiveStream((prev) => (prev ? { ...prev, sessionId: event.session_id! } : null))
             navigate(`/agentic-chat/${encodeURIComponent(event.session_id)}`, { replace: true })
             refetchSessions()
           }
+        } else if (event.type === 'compaction_start' || event.type === 'compaction_end') {
+          const compacting = event.type === 'compaction_start'
+          updateStream((prev) => ({ ...prev, compacting }))
+          if (!compacting && currentSessionId) refreshSession(currentSessionId)
         } else if (event.type === 'thought_delta') {
           updateStream((prev) => ({
             ...prev,
@@ -561,9 +622,9 @@ export function AgenticChat() {
           if (event.session_id && event.session_id !== streamOwner) {
             streamOwner = event.session_id
             navigate(`/agentic-chat/${encodeURIComponent(event.session_id)}`, { replace: true })
-            refetchSessions()
           }
           if (finalId) {
+            refreshSession(finalId)
             const updatedMsgs = await api.getAgentMessages(finalId)
             // 用户可能已经切到别的会话，不要把 A 的消息灌进 B 的列表。
             if (viewedSessionIdRef.current === finalId) setMessages(sanitizePolledMessages(updatedMsgs))
@@ -576,6 +637,7 @@ export function AgenticChat() {
           const finalId = currentSessionId || currentSessionIdRef.current || activeSessionId || undefined
           let settledFailed = false
           if (finalId) {
+            refreshSession(finalId)
             try {
               const updatedMsgs = await api.getAgentMessages(finalId)
               const last = updatedMsgs[updatedMsgs.length - 1]
@@ -592,7 +654,7 @@ export function AgenticChat() {
           if (settledFailed) {
             setActiveStream(null)
           } else {
-            updateStream((prev) => ({ ...prev, isStreaming: false, error: event.detail || '处理失败' }))
+            updateStream((prev) => ({ ...prev, isStreaming: false, compacting: false, error: event.detail || '处理失败' }))
           }
           break
         }
@@ -602,7 +664,8 @@ export function AgenticChat() {
        setActiveStream(null)
        return
      }
-     updateStream((prev) => ({ ...prev, isStreaming: false, error: err.message || '请求发生错误' }))
+     if (currentSessionId) refreshSession(currentSessionId)
+     updateStream((prev) => ({ ...prev, isStreaming: false, compacting: false, error: err.message || '请求发生错误' }))
    } finally {
      abortControllerRef.current = null
      currentSendingTextRef.current = ''
@@ -672,6 +735,7 @@ export function AgenticChat() {
     if (sessId) {
       try {
         await api.abortAgentSession(sessId, { rollback: true, message_id: userMsgId || undefined })
+        refreshSession(sessId)
       } catch (err) {
         console.error('Abort agent session error:', err)
       }
@@ -915,6 +979,29 @@ export function AgenticChat() {
   const currentModelLabel = currentModelOption
     ? `${currentModelOption.providerName}: ${currentModelOption.name}`
     : `${modelProvider}: ${modelId || settings?.llm_model || '默认模型'}`
+  const savedUsage = sessionDetail?.contextUsage ?? sessions.find((session) => session.id === activeSessionId)?.contextUsage
+  // 以将要发送的模型为准。切换模型时不用等待 PATCH，也不修改服务端返回的历史读数。
+  const contextUsage: api.Session['contextUsage'] = savedUsage && {
+    ...savedUsage,
+    contextWindow: currentModelOption?.contextWindow || savedUsage.contextWindow,
+    status: streamState?.compacting ? 'compacting' : savedUsage.status,
+  }
+  const visibleMessages = streamState
+    ? messages.filter((m) => m.status !== 'streaming' && m.status !== 'pending_approval')
+    : messages
+  const rows = withCompactions(visibleMessages, contextUsage?.history)
+  const blocked = contextUsage?.status === 'blocked' && !isResponding
+  const retryMessage = blocked && messages.findLast((msg) => msg.role === 'user' && msg.session_id === activeSessionId)
+  // 压缩失败时保留原始提问和执行过程。普通的「重新生成」会先截断消息，不能用于这里。
+  const recovery = blocked && (
+    <CompactionRecovery
+      error={contextUsage.error}
+      onRetry={retryMessage ? () => void executeAgentStream(retryMessage.content, activeSessionId!) : undefined}
+      onSwitch={() => setModelMenuOpen(true)}
+    />
+  )
+  const lastMessage = visibleMessages.at(-1)
+  const failedMessage = lastMessage?.role === 'assistant' && lastMessage.status === 'failed' ? lastMessage : null
 
   return (
     <div className="flex h-full bg-background">
@@ -940,6 +1027,10 @@ export function AgenticChat() {
           ) : (
             sessions.map((sess) => {
               const isActive = sess.id === activeSessionId
+              const choice = modelChoices[sess.id]
+              const usage = isActive ? contextUsage : choice?.contextWindow && sess.contextUsage
+                ? { ...sess.contextUsage, contextWindow: choice.contextWindow }
+                : sess.contextUsage
               return (
                 <div
                   key={sess.id}
@@ -968,7 +1059,10 @@ export function AgenticChat() {
                     />
                   ) : (
                     <>
-                      <span className="truncate pr-8">{sess.title || '新会话'}</span>
+                      <span className="flex min-w-0 items-center gap-2 pr-8">
+                        {usage && <ContextRing usage={usage} title={sess.title || '新会话'} />}
+                        <span className="truncate">{sess.title || '新会话'}</span>
+                      </span>
                       <div className="hidden group-hover:flex items-center gap-1 absolute right-2 bg-inherit pl-1">
                         <button
                           onClick={(e) => {
@@ -1013,14 +1107,16 @@ export function AgenticChat() {
 
               {/* Model Selector（主题化分组选择器：按渠道分组 + 上下文窗口容量标注） */}
               <Select
+                open={modelMenuOpen}
+                onOpenChange={setModelMenuOpen}
                 value={encodeModelKey(modelProvider, modelId)}
                 onValueChange={(val) => {
                   const decoded = decodeModelKey(val)
                   if (decoded) {
                     const [prov, mod] = decoded
-                    if (mod) {
-                      setModelProvider(prov)
-                      setModelId(mod)
+                    const selected = availableModels.find((m) => m.provider === prov && m.modelId === mod)
+                    if (selected) {
+                      setModelChoices((prev) => ({ ...prev, [activeSessionId ?? '']: selected }))
                       void persistConversationConfig({ modelProvider: prov, modelId: mod })
                     }
                   }
@@ -1151,7 +1247,7 @@ export function AgenticChat() {
           onScrollCapture={handleMessagesScroll}
           className="flex-1 overflow-y-auto p-4 space-y-6"
         >
-          {messages.length === 0 && !streamState ? (
+          {rows.length === 0 && !streamState && !blocked && contextUsage?.status !== 'compacting' ? (
             <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-4">
               <div className="w-12 h-12 rounded-2xl bg-primary/10 flex items-center justify-center text-primary mb-2">
                 <BrainCircuit className="w-6 h-6" />
@@ -1163,10 +1259,13 @@ export function AgenticChat() {
             </div>
           ) : (
             <>
-              {(streamState ? messages.filter((m) => m.status !== 'streaming' && m.status !== 'pending_approval') : messages).map((msg) => (
+              {rows.map((msg) => 'entryId' in msg ? (
+                <CompactionDivider key={`compact-${msg.entryId}`} record={msg} />
+              ) : (
                 <ChatMessageItem
                   key={msg.id}
                   msg={msg}
+                  recovery={msg === failedMessage && recovery}
                   isResponding={isResponding}
                   isEditing={editingMessageId === msg.id}
                   editingContent={editingContent}
@@ -1190,7 +1289,14 @@ export function AgenticChat() {
               ))}
 
               {/* Streaming message */}
-              {streamState && <StreamingMessageItem state={streamState} onRespondApproval={handleRespondApproval} />}
+              {streamState && !blocked && <StreamingMessageItem state={streamState} onRespondApproval={handleRespondApproval} />}
+              {!failedMessage && recovery}
+              {contextUsage?.status === 'compacting' && (
+                <div role="status" className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
+                  <Sparkles className="size-3.5 motion-safe:animate-pulse" />
+                  正在压缩上下文…
+                </div>
+              )}
             </>
           )}
           <div ref={messagesEndRef} />
@@ -1232,6 +1338,7 @@ export function AgenticChat() {
                   {webSearch ? '已开启联网搜索 · ' : ''}输入 @ 可指定知识库或受控主机
                 </div>
                 <div className="flex items-center gap-2">
+                  {contextUsage && <ContextDetails key={activeSessionId} usage={contextUsage} model={currentModelLabel} />}
                   {isResponding ? (
                     <>
                       {input.trim() && (
@@ -1423,6 +1530,7 @@ function AssistantProcessShell({
 
 function ChatMessageItem({
   msg,
+  recovery,
   isResponding,
   isEditing,
   editingContent,
@@ -1438,6 +1546,7 @@ function ChatMessageItem({
   mentionTargets,
 }: {
   msg: Message
+  recovery?: ReactNode
   isResponding: boolean
   isEditing: boolean
   editingContent: string
@@ -1605,7 +1714,7 @@ function ChatMessageItem({
               onRespondApproval={onRespondApproval}
             >
               {/* 最终回复主气泡（失败渲染错误提示，绝不把中途文本当作最终回复） */}
-              {msg.status === 'failed' ? (
+              {recovery || (msg.status === 'failed' ? (
                 <div
                   data-testid="assistant-error"
                   className="flex items-start gap-2 text-xs text-destructive bg-destructive/10 border border-destructive/20 px-3 py-2 rounded-lg"
@@ -1625,7 +1734,7 @@ function ChatMessageItem({
                 >
                   <MarkdownContent text={msg.content} />
                 </div>
-              ) : null}
+              ) : null)}
 
              {msg.status === 'approved' && !msg.content && msg.metadata?.approval_id && (
                 <div className="text-xs text-muted-foreground flex items-center gap-1.5 px-1">
