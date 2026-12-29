@@ -1,4 +1,5 @@
 import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import {
   CompactionEntry,
@@ -40,6 +41,7 @@ interface Marker {
 interface Reading {
   tail?: EntryId;
   head?: EntryId;
+  overflow?: boolean;
   tokens: number;
   markers: Marker[];
 }
@@ -91,7 +93,9 @@ export class ContextUsageReader {
     if (tail === undefined) return { tokens: 0, markers: [] };
     const view = await conv.context(ctx, { at: tail });
     const markers = await this.markers(conv.id, view.head, cached?.markers ?? []);
-    const reading = { tail, head: view.head?.id, tokens: usedTokens(view), markers };
+    const last = view.entries.at(-1)?.model?.at(-1);
+    const overflow = last?.role === "assistant" && isContextOverflow(last);
+    const reading = { tail, head: view.head?.id, overflow, tokens: usedTokens(view), markers };
     this.cache.set(conv.id, reading);
     return reading;
   }
@@ -101,6 +105,10 @@ export class ContextUsageReader {
       { conversationId, kind, order: "descending" }, 1, undefined, ctx,
     )).items[0];
     if (!reading.tail) return { status: "idle" };
+    // 没有可切分历史或压缩后再次溢出时，引擎不会再创建压缩任务。等待生成最终失败后才提示恢复。
+    if (reading.overflow && failed((await latest(GenerationTask.definition.name))?.state.outcome)) {
+      return { status: "blocked", error: "上下文超出模型窗口，无法通过自动压缩继续生成。请缩短输入或切换到窗口更大的模型。" };
+    }
     const task = await latest(CompactionTask.definition.name);
     if (!task || task.id < (reading.head ?? 0)) return { status: "idle" };
     if (task.state.status !== "terminal") return { status: "compacting" };

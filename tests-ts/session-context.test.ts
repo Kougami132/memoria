@@ -153,6 +153,21 @@ async function longConversation(tokens: number) {
   return { path: `conversations/${summary.id}`, conversation };
 }
 
+it("首条输入已溢出且没有可压缩历史时，提示切换模型并隐藏上游原文", async () => {
+  const { summary } = await runtime.createConversation(model);
+  const path = `conversations/${summary.id}`;
+  faux.setResponses([
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: "context_length_exceeded: private-input" }),
+  ]);
+  const result = await request(`${path}/submit`, "POST", { ...model, wait: true, content: "继续" });
+  expect(result.status).toBe("unanswered");
+  const { contextUsage } = await request(path);
+  expect(contextUsage).toMatchObject({
+    status: "blocked", error: expect.stringMatching(/超出.*窗口.*切换/), history: [],
+  });
+  expect(contextUsage.error).not.toContain("private-input");
+});
+
 it("模型溢出后压缩与生成都失败才阻塞，重试成功后解除，失败不计入历史", async () => {
   const { path } = await longConversation(50_000);
   faux.setResponses([
