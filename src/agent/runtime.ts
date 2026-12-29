@@ -3,15 +3,18 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Provider } from "@earendil-works/pi-ai/models";
 import { randomUUID } from "node:crypto";
 import {
+  CompactionEntry,
   configure,
   createRegistry,
   Harness,
   LiveDoc,
+  ResetEntry,
   UsageDoc,
   watchEvents,
   type AgentEventStream,
   type Conversation,
   type ConversationId,
+  type Cursor,
   type EntryId,
   type EntryRecord,
   type SubmissionId,
@@ -41,6 +44,9 @@ import {
   type MemoriaExtensionsBundle,
 } from "./extensions.ts";
 import { ModelsRegistryManager } from "./models-registry.ts";
+import { inferChatModelSpec } from "./model-specs.ts";
+import { ContextUsageReader } from "./context-usage.ts";
+import type { ContextUsage } from "../../shared/context-usage.ts";
 
 export interface FormattedMessage {
   id: string;
@@ -173,6 +179,7 @@ export class MemoriaAgentRuntime {
   readonly registry: Registry;
   readonly extensionsBundle: MemoriaExtensionsBundle;
   readonly harness: Harness;
+  private readonly contextUsage: ContextUsageReader;
 
   private constructor(
     db: AppDatabase,
@@ -183,6 +190,7 @@ export class MemoriaAgentRuntime {
     registry: Registry,
     extensionsBundle: MemoriaExtensionsBundle,
     harness: Harness,
+    contextUsage: ContextUsageReader,
   ) {
     this.db = db;
     this.pipeline = pipeline;
@@ -192,6 +200,7 @@ export class MemoriaAgentRuntime {
     this.registry = registry;
     this.extensionsBundle = extensionsBundle;
     this.harness = harness;
+    this.contextUsage = contextUsage;
     this.qqBot = new QQBotService(db, this);
   }
 
@@ -258,6 +267,7 @@ export class MemoriaAgentRuntime {
       registry,
       extensionsBundle,
       harness,
+      new ContextUsageReader(storage),
     );
   }
 
@@ -678,6 +688,19 @@ export class MemoriaAgentRuntime {
     return Number.isNaN(entryId) ? undefined : entryId;
   }
 
+  async withContextUsage(
+    summary: ConversationSummary,
+    includeHistory = true,
+  ): Promise<ConversationSummary & { contextUsage: ContextUsage }> {
+    const model = this.modelsManager.models.getModel(summary.modelProvider, summary.modelId);
+    const contextWindow = model?.contextWindow ?? inferChatModelSpec(summary.modelId).contextWindow;
+    const conv = await this.harness.conversation(summary.durableId as ConversationId, BACKGROUND_CONTEXT);
+    return {
+      ...summary,
+      contextUsage: await this.contextUsage.read(conv, contextWindow, includeHistory),
+    };
+  }
+
   async getConversationMessages(
     id: string,
     context: Context = BACKGROUND_CONTEXT,
@@ -687,13 +710,25 @@ export class MemoriaAgentRuntime {
     const conv = await this.harness.conversation(existing.durableId as ConversationId, context);
     if (!conv) return undefined;
 
-    const ctxView = await conv.context(context);
+    // 上下文只含摘要和近期原文。聊天回看需要完整记录，逆序取到最近一次重置为止。
+    const entries: EntryRecord[] = [];
+    let cursor: Cursor | undefined;
+    do {
+      const page = await conv.entries({ order: "descending" }, 256, cursor, context);
+      const reset = page.items.findIndex((entry) => ResetEntry.is(entry));
+      if (reset >= 0) {
+        entries.push(...page.items.slice(0, reset));
+        break;
+      }
+      entries.push(...page.items);
+      cursor = page.next;
+    } while (cursor);
     const live = await this.harness.snapshot(LiveDoc, conv.id, context);
     const usage = await this.harness.snapshot(UsageDoc, conv.id, context);
     // 审批冒泡：根会话（含其派生的子会话）在途 pending 审批全部并入消息元数据。
     const pendingApprovals = this.hostManager.approvalManager.listPendingApprovals(existing.id);
 
-    return this.formatTranscriptToMessages(existing.id, ctxView.entries, live, usage, pendingApprovals);
+    return this.formatTranscriptToMessages(existing.id, entries.reverse(), live, usage, pendingApprovals);
   }
 
   formatTranscriptToMessages(
@@ -711,7 +746,7 @@ export class MemoriaAgentRuntime {
     // 本回合已落盘请求中「最新一条非空 text」：在途轮询/刷新时的主气泡回显，
     // 绝不用于落定消息的顶层 content（落定严格取最后一次无工具调用请求的 text）。
     let latestTurnText = "";
-    const contextMessages: Array<Record<string, unknown>> = [];
+    const contextMessages = new Map<EntryId, Record<string, unknown>>();
 
     const toolCallSpanMap = new Map<string, NonNullable<FormattedMessage["trace"]>["spans"][number]>();
 
@@ -788,14 +823,20 @@ export class MemoriaAgentRuntime {
     };
 
     for (const entry of entries) {
-      if (entry.kind === "pi.system") {
+      if (CompactionEntry.is(entry) && entry.head !== undefined) {
+        // 保留旧 span 的输入快照，只从后续请求的输入中移除已压缩的原文。
+        for (const id of contextMessages.keys()) {
+          if (id >= entry.head) break;
+          contextMessages.delete(id);
+        }
+      } else if (entry.kind === "pi.system") {
         const sysMsg = entry.model?.[0] as any;
         if (sysMsg) {
           const sections = sysMsg.sections ? Object.values(sysMsg.sections).filter(Boolean).join("\n\n") : "";
           const sysContent = typeof sysMsg.content === "string" ? sysMsg.content : "";
           const combined = [sysContent, sections].filter(Boolean).join("\n\n");
           if (combined) {
-            contextMessages.push({ role: "system", content: combined });
+            contextMessages.set(entry.id, { role: "system", content: combined });
           }
         }
       } else if (entry.kind === "pi.user") {
@@ -822,7 +863,7 @@ export class MemoriaAgentRuntime {
                   .map((b: any) => b.text)
                   .join("\n")
               : "";
-        contextMessages.push({ role: "user", content: text });
+        contextMessages.set(entry.id, { role: "user", content: text });
         messages.push({
           id: `msg_${entry.id}`,
           entry_id: Number(entry.id),
@@ -886,12 +927,12 @@ export class MemoriaAgentRuntime {
           reasoning: genThinking || null,
           usage: genUsage,
           data: {
-            input: [...contextMessages],
+            input: [...contextMessages.values()],
             output: buildGenerationSpanOutput(genThinking, genText, toolCalls, genUsage),
           },
         });
 
-        contextMessages.push({
+        contextMessages.set(entry.id, {
           role: "assistant",
           ...(genText ? { content: genText } : {}),
           ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
@@ -931,7 +972,7 @@ export class MemoriaAgentRuntime {
               .map((b: any) => b.text)
               .join("\n")
           : "";
-        contextMessages.push({
+        contextMessages.set(entry.id, {
           role: "tool",
           tool_call_id: toolMsg.toolCallId,
           name: toolMsg.toolName,
@@ -1015,7 +1056,7 @@ export class MemoriaAgentRuntime {
           reasoning: liveThought || null,
           usage: liveUsage,
           data: {
-            input: [...contextMessages],
+            input: [...contextMessages.values()],
             output: buildGenerationSpanOutput(liveThought, liveText, liveToolCalls, liveUsage),
           },
         });
