@@ -259,3 +259,25 @@ it("普通回复已结束时重连事件流仍能收到后台压缩结束，快�
   expect(refreshed.contextUsage).toMatchObject({ status: "idle", compactionCount: 1 });
   expect((await (await app.request(events)).text()).includes("PRIVATE_SUMMARY")).toBe(false);
 });
+
+it("慢客户端积压后收到的替换快照与首帧使用相同结构，保留在途压缩", async () => {
+  const { path, conversation } = await longConversation(96_000);
+  const release = delaySummary(fauxAssistantMessage("PRIVATE_SUMMARY"));
+  let response: Response;
+  try {
+    await request(`${path}/submit`, "POST", { ...model, wait: true, content: "继续" });
+    response = await app.request(`/api/${path}/events`);
+    // 暂缓读取，让事件堆积到引擎用快照代替增量。
+    for (let i = 0; i < 120; i++) await writeUser(conversation, `排队消息 ${i}`);
+  } finally {
+    release();
+  }
+  const text = await response.text();
+  const snapshots = text.split("\n").filter((line) => line.startsWith("data: "))
+    .map((line) => JSON.parse(line.slice(6))).filter((event) => event.type === "snapshot");
+  expect(snapshots.length).toBeGreaterThan(1);
+  for (const event of snapshots) {
+    expect(event.snapshot?.compactions).toHaveLength(1);
+  }
+  expect(text).not.toContain("PRIVATE_SUMMARY");
+});
