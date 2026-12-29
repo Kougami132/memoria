@@ -35,6 +35,7 @@ import type { HostApprovalDecision } from "../host/guard.ts";
 import { QQBotService } from "../qqbot/service.ts";
 import { HybridRagPipeline } from "../rag/hybrid-retriever.ts";
 import { VaultManager } from "../vault/syncer.ts";
+import { withAutomaticCompaction } from "./compaction.ts";
 import { MemoriaScopeDoc } from "./documents.ts";
 import {
   createMemoriaExtensions,
@@ -227,7 +228,7 @@ export class MemoriaAgentRuntime {
       storage,
       {
         models: modelsManager.models,
-        registry,
+        registry: withAutomaticCompaction(registry),
         settings: {
           extensions: [
             extensionsBundle.base,

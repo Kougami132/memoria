@@ -846,17 +846,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
   app.post("/api/agent-sessions/:id/truncate", truncateHandler);
   app.post("/api/sessions/:id/truncate", truncateHandler);
 
-  app.post("/api/conversations/:id/compact", async (c) => {
-    const id = c.req.param("id");
-    const existing = db.getConversation(id);
-    if (!existing) return c.json({ detail: "Conversation not found" }, 404);
-    const body = await c.req.json().catch(() => ({}));
-    const conv = await runtime.harness.conversation(existing.durableId as any, BACKGROUND_CONTEXT);
-    if (!conv) return c.json({ detail: "Conversation not found" }, 404);
-    const taskId = await conv.compact(body.instructions, BACKGROUND_CONTEXT);
-    return c.json({ taskId: Number(taskId) });
-  });
-
   app.post("/api/conversations/:id/reset", async (c) => {
     const id = c.req.param("id");
     const existing = db.getConversation(id);
