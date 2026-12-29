@@ -1,4 +1,5 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { CompactionEntry, CompactionTask, type SnapshotEvent, type TaskId } from "@earendil-works/pi-durable";
 import { closeSync, createReadStream, existsSync, openSync, readSync, statSync } from "node:fs";
 import { Readable } from "node:stream";
 import { Hono } from "hono";
@@ -33,6 +34,16 @@ import {
 import { browseLocalPath, normalizeWebdavPath, WebDAVVaultConnector } from "../vault/syncer.ts";
 
 const LOG_TAIL_BUFFER_BYTES = 512 * 1024;
+
+/** 摘要是模型输入，不能作为普通用户消息或原始错误下发。 */
+function clientSnapshot(snapshot: SnapshotEvent) {
+  return {
+    ...snapshot,
+    entries: snapshot.entries.filter((entry) => !CompactionEntry.is(entry)),
+    compactions: snapshot.compactions.map(({ retry: _retry, ...status }) => status),
+  };
+}
+
 // 组件名可能自带连字符（如 memoria.vault-syncer），因此分隔符前后必须带空白，
 // 否则 `-` 会把组件名截断。
 const LOG_LINE_RE =
@@ -554,8 +565,8 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
   // ------------------------------------------------------------------
   // Unified Conversations API (/api/conversations & /api/agent-sessions)
   // ------------------------------------------------------------------
-  const listConversationsHandler = (c: any) => {
-    const list = db.listConversations();
+  const listConversationsHandler = async (c: any) => {
+    const list = await Promise.all(db.listConversations().map((item) => runtime.withContextUsage(item, false)));
     return c.json(list);
   };
   app.get("/api/conversations", listConversationsHandler);
@@ -571,14 +582,14 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
       thinkingLevel: body.thinkingLevel,
       scope: body.scope,
     });
-    return c.json(summary, 201);
+    return c.json(await runtime.withContextUsage(summary), 201);
   });
 
-  const getConversationHandler = (c: any) => {
+  const getConversationHandler = async (c: any) => {
     const id = c.req.param("id");
     const conv = db.getConversation(id);
     if (!conv) return c.json({ detail: "Conversation not found" }, 404);
-    return c.json(conv);
+    return c.json(await runtime.withContextUsage(conv));
   };
   app.get("/api/conversations/:id", getConversationHandler);
   app.get("/api/agent-sessions/:id", getConversationHandler);
@@ -594,7 +605,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
       scope: body.scope as Partial<ConversationScope> | undefined,
     });
     if (!updated) return c.json({ detail: "Conversation not found" }, 404);
-    return c.json(updated);
+    return c.json(await runtime.withContextUsage(updated));
   };
   app.patch("/api/conversations/:id", patchConversationHandler);
   app.patch("/api/agent-sessions/:id", patchConversationHandler);
@@ -646,7 +657,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
       const settled = await submission.wait(BACKGROUND_CONTEXT);
       const messages = await runtime.getConversationMessages(summary.id);
       return c.json({
-        conversation: summary,
+        conversation: await runtime.withContextUsage(summary),
         submissionId: Number(submission.id),
         status: settled.status,
         messages: messages ?? [],
@@ -654,7 +665,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     }
 
     return c.json({
-      conversation: summary,
+      conversation: await runtime.withContextUsage(summary),
       submissionId: Number(submission.id),
       status: "admitted",
     });
@@ -712,8 +723,8 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         event: "snapshot",
         data: JSON.stringify({
           type: "snapshot",
-          conversation: db.getConversation(summary.id),
-          snapshot: eventStream.snapshot,
+          conversation: await runtime.withContextUsage(summary, false),
+          snapshot: clientSnapshot(snap),
         }),
       });
 
@@ -725,12 +736,9 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         await writeApprovalEvent(record);
       }
 
-      if (
-        !snap.run &&
-        !snap.generation &&
-        (!snap.tools || snap.tools.length === 0) &&
-        pending.length === 0
-      ) {
+      let running = Boolean(snap.run || snap.generation || snap.tools.length || pending.length);
+      const compactions = new Set<TaskId>(snap.compactions.map((status) => status.taskId));
+      if (!running && !compactions.size) {
         await eventStream.stop();
         return;
       }
@@ -754,17 +762,30 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
 
       eventStream.start(async (events) => {
         if (closed) return;
-        for (const ev of events) {
+        for (const [index, ev] of events.entries()) {
           if (closed) break;
+          // 原生摘要与普通消息一样产生连续的 message_start / message_end。
+          const next = events[index + 1];
+          if (ev.type === "message_start" && next?.type === "message_end" && CompactionEntry.is(next.entry)) continue;
+          if ((ev.type === "message_end" || ev.type === "entry_appended") && CompactionEntry.is(ev.entry)) continue;
+          if (ev.type === "task_failed" && ev.kind === CompactionTask.definition.name) continue;
+
+          if (ev.type === "compaction_start") compactions.add(ev.taskId);
+          if (ev.type === "compaction_end") compactions.delete(ev.taskId);
+          if (ev.type === "run_end" || ev.type === "task_failed") running = false;
+          if (ev.type === "run_start") running = true;
+          if (ev.type === "snapshot") {
+            running = Boolean(ev.run || ev.generation || ev.tools.length);
+            compactions.clear();
+            for (const item of ev.compactions) compactions.add(item.taskId);
+          }
           await stream.writeSSE({
             event: ev.type,
-            data: JSON.stringify(ev),
+            data: JSON.stringify(ev.type === "snapshot" ? clientSnapshot(ev) : ev),
           });
-          if (ev.type === "run_end" || ev.type === "task_failed") {
-            closeStream();
-            break;
-          }
         }
+        // 后台压缩可晚于 run_end。最后一个任务结束后再关闭，重连亦同。
+        if (!running && !compactions.size) closeStream();
       });
 
       try {
@@ -824,17 +845,6 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
   app.post("/api/conversations/:id/truncate", truncateHandler);
   app.post("/api/agent-sessions/:id/truncate", truncateHandler);
   app.post("/api/sessions/:id/truncate", truncateHandler);
-
-  app.post("/api/conversations/:id/compact", async (c) => {
-    const id = c.req.param("id");
-    const existing = db.getConversation(id);
-    if (!existing) return c.json({ detail: "Conversation not found" }, 404);
-    const body = await c.req.json().catch(() => ({}));
-    const conv = await runtime.harness.conversation(existing.durableId as any, BACKGROUND_CONTEXT);
-    if (!conv) return c.json({ detail: "Conversation not found" }, 404);
-    const taskId = await conv.compact(body.instructions, BACKGROUND_CONTEXT);
-    return c.json({ taskId: Number(taskId) });
-  });
 
   app.post("/api/conversations/:id/reset", async (c) => {
     const id = c.req.param("id");
