@@ -117,11 +117,12 @@ export class ContextUsageReader {
     // 仅映射引擎原因，供应商错误及任务参数可能含原文或密钥。
     const unavailable = reason(task.state.outcome.error?.detail) === "no_model";
     const failure = unavailable ? "模型不可用，无法压缩上下文" : "压缩摘要生成失败";
-    const generation = await latest(GenerationTask.definition.name);
-    if (task.background && (!generation || generation.id < task.id)) {
+    // 工具调用可在摘要完成前启动下一次生成。新的生成不清除后台失败，直到摘要生效或会话重置。
+    if (task.background) {
       return { status: "background_failed", error: `${failure}，仍可继续对话。` };
     }
     // 阈值压缩失败后引擎仍可能直接生成成功，只有所属生成确实终止才显示阻塞。
+    const generation = await latest(GenerationTask.definition.name);
     if (task.owner !== undefined && generation?.id === task.owner && failed(generation.state.outcome)) {
       const overflow = reason(task.input) === "overflow" ? "上下文超出模型窗口，" : "";
       return { status: "blocked", error: `${overflow}${failure}，本次生成已停止。` };
