@@ -196,14 +196,15 @@ function delaySummary(
   summary: ReturnType<typeof fauxAssistantMessage>,
   replies = [fauxAssistantMessage("普通回复")],
 ) {
-  const pending = Promise.withResolvers<void>();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
   const reply: FauxResponseFactory = async ({ messages }) => {
     if (messages.some((msg) => msg.role === "user" && msg.content === "继续")) return replies.shift()!;
-    await pending.promise;
+    await pending;
     return summary;
   };
   faux.setResponses(Array.from({ length: replies.length + 1 }, () => reply));
-  return pending.resolve;
+  return release;
 }
 
 it("工具调用后才结束的后台压缩失败仍可查，继续聊天不受阻且重置后清除", async () => {
