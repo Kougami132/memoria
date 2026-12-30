@@ -529,11 +529,18 @@ export class ToolResultService {
     return revoked;
   }
 
-  /** 删除某个条目及之后的待补交替换（回退历史时同步清理）。 */
-  clearPendingReplacementsFrom(conversationId: string, minEntryId: number): void {
+  /**
+   * 清理指向已删除条目的待补交替换（回退历史时同步清理）。
+   * 按条目是否仍存在判定：按助手消息回退会连带删除更早的助手与工具结果条目。
+   */
+  prunePendingReplacements(conversationId: string): void {
     this.db.raw
-      .prepare("DELETE FROM tool_result_replacements WHERE conversation_id = ? AND entry_id >= ?")
-      .run(conversationId, minEntryId);
+      .prepare(
+        `DELETE FROM tool_result_replacements
+          WHERE conversation_id = ?
+            AND entry_id NOT IN (SELECT id FROM entries WHERE conversation_id = ?)`,
+      )
+      .run(conversationId, conversationId);
   }
 
   /** 回收无有效引用的文件，清理崩溃或写入中断遗留的孤立文件；只限本功能拥有的文件。 */
