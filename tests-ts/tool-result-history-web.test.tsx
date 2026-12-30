@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   fauxAssistantMessage,
@@ -15,6 +16,7 @@ import {
   answerBubbles,
   cleanupHarness,
   click,
+  clickByVisibleText,
   container,
   expandAllRounds,
   mount,
@@ -170,6 +172,76 @@ it("整轮卸载后实时与刷新后的执行轨迹都展示预览而不是原�
   expect(refreshedText).toContain("[工具结果已卸载]");
   expect(refreshedText).not.toContain(RAW_MARK);
   expect(refreshedText).toContain("已完成");
+});
+
+it("会话切换与压缩后的历史展示仍与模型输入一致", async () => {
+  const h = await setup();
+  const conversation = await h.runtime.createConversation({
+    title: "排查会话",
+    modelProvider: "faux",
+    modelId: "faux-reasoner",
+    scope: { kbIds: [h.kb.id], hostIds: [h.host.id] },
+  });
+  const other = await h.runtime.createConversation({
+    title: "另一会话",
+    modelProvider: "faux",
+    modelId: "faux-reasoner",
+    scope: { kbIds: [h.kb.id] },
+  });
+  h.faux.setResponses([
+    fauxAssistantMessage(
+      [
+        fauxToolCall("kb_read", { doc_id: h.big, max_chars: 95_000 }),
+        fauxToolCall("kb_read", { doc_id: h.mid, max_chars: 70_000 }),
+        fauxToolCall("kb_read", { doc_id: h.small, max_chars: 60_000 }),
+      ],
+      { stopReason: "toolUse" },
+    ),
+    fauxAssistantMessage(FINAL_ANSWER),
+    fauxAssistantMessage("另一段回答"),
+    fauxAssistantMessage("压缩摘要"),
+  ]);
+  await openConversationAndSubmit(conversation.summary.id, "排查日志");
+  expect(
+    await waitFor(() => Boolean(answerBubbles()[0]?.textContent?.includes(FINAL_ANSWER)), 20000),
+  ).toBe(true);
+
+  // 另一会话已有一段已完成对话，供会话切换使用。
+  const otherRun = await other.conversation.submit({ type: "input", content: "另一个问题" }, BACKGROUND_CONTEXT);
+  await otherRun.wait(BACKGROUND_CONTEXT);
+
+  // 会话切换：先切到另一会话，再切回来，轨迹仍展示预览而不是原始输出。
+  await clickByVisibleText("另一会话");
+  expect(
+    await waitFor(() => Boolean(answerBubbles()[0]?.textContent?.includes("另一段回答")), 20000),
+  ).toBe(true);
+  expect(container.textContent ?? "").not.toContain(RAW_MARK);
+  await clickByVisibleText("排查会话");
+  expect(
+    await waitFor(() => Boolean(answerBubbles()[0]?.textContent?.includes(FINAL_ANSWER)), 20000),
+  ).toBe(true);
+  await openAllToolDetails();
+  const switched = toolCards();
+  expect(switched).toHaveLength(3);
+  const switchedText = switched.map((card) => card.textContent ?? "").join("\n");
+  expect(switchedText).toContain("[工具结果已卸载]");
+  expect(switchedText).not.toContain(RAW_MARK);
+  expect(switchedText).toContain("已完成");
+
+  // 压缩后重新打开页面：轨迹仍按有效内容展示，原始输出不出现在模型输入里。
+  const compactTask = await conversation.conversation.compact(undefined, BACKGROUND_CONTEXT);
+  await h.runtime.harness.waitForTask(compactTask, BACKGROUND_CONTEXT);
+  mount(`/agentic-chat/${conversation.summary.id}`);
+  expect(
+    await waitFor(() => Boolean(answerBubbles()[0]?.textContent?.includes(FINAL_ANSWER)), 20000),
+  ).toBe(true);
+  await openAllToolDetails();
+  const compactedText = toolCards()
+    .map((card) => card.textContent ?? "")
+    .join("\n");
+  expect(compactedText).not.toContain(RAW_MARK);
+  expect(compactedText).toContain("[工具结果已卸载]");
+  expect(container.textContent ?? "").not.toContain(RAW_MARK);
 });
 
 it("失败的工具结果显示失败状态并保留卸载预览", async () => {

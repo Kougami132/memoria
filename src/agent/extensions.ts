@@ -130,13 +130,21 @@ export function resolveToolAgentMeta(toolName: string): {
   return { agent_id: "main", agent_name: "Agent", agent_role: "orchestrator" };
 }
 
-function collectSubagentTrace(entries: readonly any[], parentCallId: string) {
+function collectSubagentTrace(
+  entries: readonly any[],
+  parentCallId: string,
+  pendingReplacements: ReadonlyArray<{ entryId: number; text: string }> = [],
+) {
   const sources: any[] = [];
   const spans: any[] = [];
   const toolSpanMap = new Map<string, any>();
   const contextMessages: Array<Record<string, unknown>> = [];
   // 子会话同样按生效的上下文替换重建模型输入；替换从被替换条目生效（模型在下一次请求里就收到它）。
+  // 尚未补交的待恢复替换与已落盘的替换记录一样生效：模型当时收到的就是预览。
   const effectiveByEntry = new Map<number, string>();
+  for (const pending of pendingReplacements) {
+    effectiveByEntry.set(Number(pending.entryId), pending.text);
+  }
   for (const entry of entries) {
     if (!Array.isArray(entry.edits)) continue;
     for (const edit of entry.edits) {
@@ -1163,7 +1171,11 @@ export function createMemoriaExtensions(
             async (tx) => (await tx.scanEntries({ conversationId: childId, order: "ascending" }, 200)).items,
             context,
           );
-          const childTrace = collectSubagentTrace(childEntries, api.callId);
+          const childTrace = collectSubagentTrace(
+            childEntries,
+            api.callId,
+            toolResults.listPendingReplacements(String(childId)),
+          );
           const detailsPayload = {
             conversationId: Number(childId),
             task: args.task,
