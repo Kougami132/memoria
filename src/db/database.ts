@@ -415,7 +415,7 @@ export class AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_tool_result_refs_call ON tool_result_refs(conversation_id, call_id);
     `);
 
-    // 待补交的工具结果替换：上下文替换记录提交失败（含进程重启）时，保留实际发给模型的预览与说明。
+    // 待补交的工具结果替换：上下文替换记录提交失败（含进程重启）时，保留实际发给模型的预览、说明与执行状态。
     this.raw.exec(`
       CREATE TABLE IF NOT EXISTS tool_result_replacements (
         conversation_id TEXT NOT NULL,
@@ -424,10 +424,21 @@ export class AppDatabase {
         tool_name TEXT,
         text TEXT NOT NULL,
         details_json TEXT,
+        is_error INTEGER NOT NULL DEFAULT 0,
+        action TEXT NOT NULL DEFAULT 'shorten',
         created_at TEXT NOT NULL,
         PRIMARY KEY (conversation_id, entry_id)
       );
     `);
+    // 已存在旧表时补上执行状态与卸载动作，避免替换后的失败结果变成成功。
+    if (this.hasTable("tool_result_replacements")) {
+      if (!this.hasColumn("tool_result_replacements", "is_error")) {
+        this.raw.exec("ALTER TABLE tool_result_replacements ADD COLUMN is_error INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!this.hasColumn("tool_result_replacements", "action")) {
+        this.raw.exec("ALTER TABLE tool_result_replacements ADD COLUMN action TEXT NOT NULL DEFAULT 'shorten'");
+      }
+    }
 
     if (this.hasTable("runtime_settings")) {
       this.raw.exec(`

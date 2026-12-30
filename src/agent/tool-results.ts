@@ -26,6 +26,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { AppDatabase } from "../db/database.ts";
+import { contentText } from "../../shared/content-text.ts";
 import { usedTokens } from "./context-usage.ts";
 import { reserveTokensFor } from "./compaction.ts";
 
@@ -40,6 +41,10 @@ export const PREVIEW_HEAD_CHARS = 1_000;
 export const PREVIEW_TAIL_CHARS = 500;
 /** 受限回读工具名：始终豁免卸载。 */
 export const READ_TOOL_RESULT_NAME = "read_tool_result";
+/** 回读工具豁免卸载：读取本身不再生成结果文件。 */
+export function isReadResultTool(toolName: string): boolean {
+  return toolName === READ_TOOL_RESULT_NAME;
+}
 /** 内置主机工具：8,000 字符门槛。 */
 export const HOST_TOOL_NAMES = new Set(["host_exec", "host_read_log"]);
 
@@ -61,12 +66,17 @@ const OWNED_RESULT_FILE = /^res_[0-9a-f]{32}\.(txt|tmp)$/;
 const PAUSE_NOTICE =
   "[工具结果超出当前上下文容量] 剩余空间不足以安全容纳必要的结果说明，请重试或切换到窗口更大的模型。";
 
+/** 卸载动作：整轮卸载、缩短预览与暂停。 */
+export type OffloadAction = "offload" | "shorten" | "pause";
+/** 生成引用的路径：单条、整轮与请求前复核。 */
+export type ResultMode = "single" | "round" | "recovery";
+
 export const OffloadEntry = defineEntry<{
   items: Array<{
     entryId: number;
     callId: string;
     toolName: string;
-    action: "offload" | "shorten" | "pause";
+    action: OffloadAction;
     path?: string;
     chars?: number;
   }>;
@@ -129,11 +139,7 @@ export function estimateToolMessageTokens(
 }
 
 export function joinContentText(content: ToolExecutionResult["content"] | undefined): string {
-  if (!content) return "";
-  return content
-    .filter((block): block is { type: "text"; text: string } => block?.type === "text")
-    .map((block) => block.text)
-    .join("");
+  return contentText(content);
 }
 
 /** 生成首尾预览 + 脚注；`path` 存在时附带回读示例，否则说明全文未能保存。 */
@@ -245,10 +251,22 @@ export interface ResultRef {
   entryId: number | null;
   callId: string | null;
   toolName: string | null;
-  mode: string;
+  mode: ResultMode;
   chars: number;
   createdAt: string;
   revokedAt: string | null;
+}
+
+/** 已替换但尚未落盘的上下文替换（提交失败或进程重启后仍可恢复实际发出的内容）。 */
+export interface PendingReplacement {
+  entryId: number;
+  callId: string | null;
+  toolName: string | null;
+  text: string;
+  details?: unknown;
+  /** 原工具结果的执行状态，不得因替换而变成成功。 */
+  isError?: boolean;
+  action?: OffloadAction;
 }
 
 export type WriteOutcome =
@@ -262,10 +280,11 @@ export type WriteOutcome =
 export class ToolResultService {
   readonly db: AppDatabase;
   readonly resultDir: string;
-  /** 测试注入的故障开关：写入失败、引用登记失败、整轮钩子失败、替换提交失败与绑定失败。 */
+  /** 测试注入的故障开关：写入失败、引用登记失败、单条保护失败、整轮钩子失败、替换提交失败与绑定失败。 */
   simulate: {
     failWrite?: boolean;
     failRegister?: boolean;
+    failOffload?: boolean;
     failAfterTools?: boolean;
     skipEdit?: boolean;
     failBind?: boolean;
@@ -277,16 +296,13 @@ export class ToolResultService {
   private gcScheduled = false;
 
   /** 保存待补交的替换（持久化，重启后仍可恢复实际发给模型的预览）。 */
-  savePendingReplacements(
-    conversationId: string,
-    items: Array<{ entryId: number; callId?: string | null; toolName?: string | null; text: string; details?: unknown }>,
-  ): void {
+  savePendingReplacements(conversationId: string, items: readonly PendingReplacement[]): void {
     if (items.length === 0) return;
     const now = new Date().toISOString();
     const statement = this.db.raw.prepare(
       `INSERT OR REPLACE INTO tool_result_replacements
-        (conversation_id, entry_id, call_id, tool_name, text, details_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        (conversation_id, entry_id, call_id, tool_name, text, details_json, is_error, action, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const item of items) {
       statement.run(
@@ -296,21 +312,17 @@ export class ToolResultService {
         item.toolName ?? null,
         item.text,
         item.details === undefined ? null : JSON.stringify(item.details),
+        item.isError === true ? 1 : 0,
+        item.action ?? "shorten",
         now,
       );
     }
   }
 
-  listPendingReplacements(conversationId: string): Array<{
-    entryId: number;
-    callId: string | null;
-    toolName: string | null;
-    text: string;
-    details?: unknown;
-  }> {
+  listPendingReplacements(conversationId: string): PendingReplacement[] {
     const rows = this.db.raw
       .prepare(
-        "SELECT entry_id, call_id, tool_name, text, details_json FROM tool_result_replacements WHERE conversation_id = ? ORDER BY entry_id ASC",
+        "SELECT entry_id, call_id, tool_name, text, details_json, is_error, action FROM tool_result_replacements WHERE conversation_id = ? ORDER BY entry_id ASC",
       )
       .all(conversationId) as any[];
     return rows.map((row) => ({
@@ -319,6 +331,8 @@ export class ToolResultService {
       toolName: row.tool_name ?? null,
       text: String(row.text),
       details: row.details_json ? JSON.parse(String(row.details_json)) : undefined,
+      isError: Number(row.is_error) === 1,
+      action: (row.action ?? "shorten") as OffloadAction,
     }));
   }
 
@@ -372,7 +386,7 @@ export class ToolResultService {
       entryId: row.entry_id === null || row.entry_id === undefined ? null : Number(row.entry_id),
       callId: row.call_id ?? null,
       toolName: row.tool_name ?? null,
-      mode: String(row.mode),
+      mode: String(row.mode) as ResultMode,
       chars: Number(row.chars ?? 0),
       createdAt: String(row.created_at),
       revokedAt: row.revoked_at ?? null,
@@ -421,7 +435,7 @@ export class ToolResultService {
     callId?: string | null;
     entryId?: number | null;
     toolName?: string | null;
-    mode: string;
+    mode: ResultMode;
     content: string;
   }): WriteOutcome {
     // 已撤销的访问权不能被迟到的写入恢复。
@@ -632,14 +646,6 @@ export class ToolResultService {
     return env;
   }
 
-  /** 当前会话有效引用的文件路径集合，用于测试与清理断言。 */
-  activeFiles(conversationId: string): string[] {
-    return this.listRefs(conversationId)
-      .filter((ref) => ref.revokedAt === null)
-      .map((ref) => ref.path)
-      .filter((path) => existsSync(path));
-  }
-
   fileSize(path: string): number {
     try {
       return statSync(path).size;
@@ -706,11 +712,6 @@ export async function resolveBudget(
   return computeBudget(model as any, used);
 }
 
-/** 主会话（所属主会话）的持久化会话 ID，用于管理清理范围。 */
-export function rootConversationIdOf(api: any, context: any, rootId: string | undefined): string {
-  return String(rootId ?? api.conversationId);
-}
-
 // ─────────────────────────── 单条卸载 ───────────────────────────
 
 export interface SingleOffloadParams {
@@ -728,7 +729,8 @@ export interface SingleOffloadParams {
  */
 export async function offloadSingleResult(params: SingleOffloadParams): Promise<ToolExecutionResult> {
   const { service, toolName, result, api, context } = params;
-  if (toolName === READ_TOOL_RESULT_NAME) return result;
+  if (service.simulate.failOffload) throw new Error("simulated offload failure");
+  if (isReadResultTool(toolName)) return result;
   const text = joinContentText(result.content);
   if (!text) return result;
   const isError = result.isError === true;
@@ -758,10 +760,16 @@ export async function offloadSingleResult(params: SingleOffloadParams): Promise<
     mode: "single",
     content: savedContent,
   });
-  let preview = outcome.ok
-    ? buildPreview(text, { path: outcome.ref.path, note: capNote })
-    : buildPreview(text, { note: capNote ? `${capNote} 写入或登记引用失败，无法回读。` : "写入或登记引用失败，无法回读。" });
-  preview = fitPreview(preview, budget.singleTokens, toolName, isError, api.callId);
+  const preview = outcome.ok
+    ? fitPreview(buildPreview(text, { path: outcome.ref.path, note: capNote }), budget.singleTokens, toolName, isError, api.callId)
+    : safeFailurePreview({
+        text,
+        budget,
+        toolName,
+        isError,
+        callId: api.callId,
+        note: capNote ? `${capNote} 写入或登记引用失败，无法回读。` : undefined,
+      });
   return { ...result, content: [{ type: "text", text: preview }] };
 }
 
@@ -773,6 +781,25 @@ function hostCapNote(toolName: string, result: ToolExecutionResult): string | un
     return "注：SSH 输出采集已达上限，仅保存已采集的脱敏内容，未采集部分无法恢复。";
   }
   return undefined;
+}
+
+/**
+ * 写入或登记引用失败时的安全预览：只给受单条 Token 预算约束的预览，省略无效路径与回读指令。
+ * 预算不可用时退到最小必要提示（只保留失败脚注），绝不返回原文。
+ */
+export function safeFailurePreview(params: {
+  text: string;
+  budget?: ResultBudget;
+  toolName: string;
+  isError: boolean;
+  callId: string;
+  note?: string;
+}): string {
+  const preview = buildPreview(params.text, {
+    note: params.note ?? "写入或登记引用失败，无法回读。",
+  });
+  if (!params.budget) return shortenPreview(preview, 0);
+  return fitPreview(preview, params.budget.singleTokens, params.toolName, params.isError, params.callId);
 }
 
 function fitPreview(
@@ -826,13 +853,7 @@ export interface EnforceOutcome {
 }
 
 function messageText(message: ToolResultMessage): string {
-  const content = message.content as any;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((block: any) => block?.type === "text")
-    .map((block: any) => block.text)
-    .join("");
+  return contentText(message.content);
 }
 
 function withText(message: ToolResultMessage, text: string): ToolResultMessage {
@@ -846,7 +867,7 @@ function itemTokens(item: ResultItem): number {
 /** 可继续缩短的条目：已卸载预览、失败提示与回读页。 */
 function shrinkable(item: ResultItem): boolean {
   const text = messageText(item.message);
-  if (item.toolName === READ_TOOL_RESULT_NAME) return true;
+  if (isReadResultTool(item.toolName)) return true;
   return isOffloadPreview(text);
 }
 
@@ -870,7 +891,7 @@ export function enforceResultBudget(
       const limit = charLimitForTool(entry.item.toolName);
       const tooLong = text.length > limit || itemTokens(entry.item) > options.budget.singleTokens;
       if (!tooLong) continue;
-      if (entry.item.toolName === READ_TOOL_RESULT_NAME) {
+      if (isReadResultTool(entry.item.toolName)) {
         shortenItem(service, entry, options, options.budget.singleTokens);
         continue;
       }
@@ -887,7 +908,7 @@ export function enforceResultBudget(
     const candidates = results
       .map((entry, index) => ({ entry, index }))
       .filter(({ entry }) => {
-        if (entry.item.toolName === READ_TOOL_RESULT_NAME) return false;
+        if (isReadResultTool(entry.item.toolName)) return false;
         return !isOffloadPreview(messageText(entry.item.message));
       })
       .sort((a, b) => {
@@ -963,7 +984,7 @@ function shortenItem(
       : undefined;
   let next = text;
   let nextDetails: ReadPageDetails | undefined;
-  if (item.toolName === READ_TOOL_RESULT_NAME) {
+  if (isReadResultTool(item.toolName)) {
     // 整轮缩短（未传 maxTokens）每次只缩一步，由调用方重算合计后再决定；否则缩到满足单条上限。
     const passes = maxTokens === undefined ? 1 : 60;
     for (let i = 0; i < passes; i++) {
@@ -1440,7 +1461,7 @@ export function evaluateRoundPause(
   const minimal = items.map((item) => {
     const text = messageText(item.message);
     const current = itemTokens(item);
-    if (item.toolName === READ_TOOL_RESULT_NAME) {
+    if (isReadResultTool(item.toolName)) {
       const details = (item.message as any).details;
       if (details && typeof details.start_line === "number") {
         const minimalPage = shortenReadPage(details, text, 0.0001).text;
@@ -1472,7 +1493,8 @@ export function evaluateRoundPause(
 
 // ─────────────────────────── 钩子入口 ───────────────────────────
 
-function ownerIdFrom(service: ToolResultService, conversationId: string, ownerId: string | undefined): string {
+/** 所属主会话（管理清理范围），缺省为当前会话。 */
+function ownerIdFrom(conversationId: string, ownerId: string | undefined): string {
   return String(ownerId ?? conversationId);
 }
 
@@ -1511,7 +1533,7 @@ export async function handleAfterTools(
   const outcome = enforceResultBudget(service, items, {
     mode: "round",
     conversationId,
-    ownerConversationId: ownerIdFrom(service, conversationId, params.ownerConversationId),
+    ownerConversationId: ownerIdFrom(conversationId, params.ownerConversationId),
     budget,
     single: false,
     round: true,
@@ -1533,6 +1555,8 @@ export async function handleAfterTools(
       toolName: entry.item.toolName,
       text: messageText(entry.item.message),
       details: (entry.item.message as any).details,
+      isError: entry.item.message.isError === true,
+      action: entry.action ?? "shorten",
     })),
   );
   if (service.simulate.skipEdit) return;
@@ -1561,22 +1585,42 @@ export async function handleAfterTools(
   }
 }
 
-/** 按已持久化的待补交预览重建上下文替换用的工具结果消息。 */
-function pendingReplacementMessage(record: {
-  callId: string | null;
-  toolName: string | null;
-  text: string;
-  details?: unknown;
-}): ToolResultMessage {
+/** 按已持久化的待补交预览重建上下文替换用的工具结果消息（保留原执行状态）。 */
+export function pendingReplacementMessage(
+  record: Pick<PendingReplacement, "callId" | "toolName" | "text" | "details" | "isError">,
+): ToolResultMessage {
   return {
     role: "toolResult",
     toolCallId: record.callId ?? "",
     toolName: record.toolName ?? "",
     content: [{ type: "text", text: record.text }],
-    isError: false,
+    isError: record.isError === true,
     timestamp: 0,
     ...(record.details === undefined ? {} : { details: record.details }),
   } as ToolResultMessage;
+}
+
+/** 每个条目生效的上下文替换：待补交记录先生效，已落盘的替换记录覆盖之。 */
+export function effectiveReplacements(
+  entries: readonly any[],
+  pendingReplacements: readonly PendingReplacement[] = [],
+): Map<number, { text: string; details?: unknown }> {
+  const effective = new Map<number, { text: string; details?: unknown }>();
+  for (const pending of pendingReplacements) {
+    effective.set(Number(pending.entryId), { text: pending.text, details: pending.details });
+  }
+  for (const entry of entries) {
+    const edits = (entry as any)?.edits;
+    if (!Array.isArray(edits)) continue;
+    for (const edit of edits) {
+      if (!edit || edit.target === undefined) continue;
+      effective.set(Number(edit.target), {
+        text: edit.action === "omit" ? "" : contentText(edit.messages?.[0]?.content),
+        details: (edit.messages?.[0] as any)?.details,
+      });
+    }
+  }
+  return effective;
 }
 
 /**
@@ -1606,7 +1650,7 @@ export async function retryPendingReplacements(
             entryId: record.entryId,
             callId: record.callId ?? "",
             toolName: record.toolName ?? "",
-            action: "shorten" as const,
+            action: record.action ?? "shorten",
             chars: record.text.length,
           })),
         },
@@ -1686,6 +1730,8 @@ export async function verifyBeforeRequest(
 
   const items: ResultItem[] = [];
   const forced = new Set<string>();
+  // 沿用待补交记录里已记下的卸载动作，复核不改文字时也不失真。
+  const pendingActions = new Map<string, OffloadAction>();
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     if (message?.role !== "toolResult") continue;
@@ -1698,7 +1744,7 @@ export async function verifyBeforeRequest(
       (entryId !== undefined ? refsByEntry.get(entryId) : undefined) ?? refsByCall.get(callId);
     const text = messageText(message);
     const staleRaw =
-      ref !== undefined && !isOffloadPreview(text) && message.toolName !== READ_TOOL_RESULT_NAME;
+      ref !== undefined && !isOffloadPreview(text) && !isReadResultTool(message.toolName);
     if (!trailing && !pending && !staleRaw) continue;
     // 单条已卸载的引用也要在后续请求前补齐原结果条目绑定（钩子或绑定失败后重启仍可恢复）。
     if (entryId !== undefined) safeBind(service, conversationId, callId, entryId);
@@ -1706,6 +1752,7 @@ export async function verifyBeforeRequest(
     if (pending) {
       item = { ...item, message: withDetailsText(message, pending.text, pending.details) };
       forced.add(callId);
+      pendingActions.set(callId, pending.action ?? "shorten");
     } else if (staleRaw && ref) {
       item = { ...item, message: withText(message, buildPreview(text, { path: ref.path })) };
       forced.add(callId);
@@ -1724,7 +1771,7 @@ export async function verifyBeforeRequest(
   const outcome = enforceResultBudget(service, items, {
     mode: "recovery",
     conversationId,
-    ownerConversationId: ownerIdFrom(service, conversationId, params.ownerConversationId),
+    ownerConversationId: ownerIdFrom(conversationId, params.ownerConversationId),
     budget,
     single: true,
     round: true,
@@ -1733,25 +1780,21 @@ export async function verifyBeforeRequest(
   if (changed.length === 0) return undefined;
 
   const edits: ContextEdit[] = [];
-  const pendingToSave: Array<{
-    entryId: number;
-    callId: string;
-    toolName: string;
-    text: string;
-    details?: unknown;
-  }> = [];
+  const pendingToSave: PendingReplacement[] = [];
   for (const entry of changed) {
     const entryId = entry.item.entryId ?? entryIdByCall.get(entry.item.callId);
     if (entryId === undefined) continue;
     safeBind(service, conversationId, entry.item.callId, entryId);
     const text = messageText(entry.item.message);
-    // 先持久化本次实际发出的内容：提交失败或重启后仍能恢复同一预览。
+    // 先持久化本次实际发出的内容：提交失败或重启后仍能恢复同一预览与执行状态。
     pendingToSave.push({
       entryId,
       callId: entry.item.callId,
       toolName: entry.item.toolName,
       text,
       details: (entry.item.message as any).details,
+      isError: entry.item.message.isError === true,
+      action: entry.action ?? pendingActions.get(entry.item.callId) ?? "shorten",
     });
     edits.push({ target: entryId as EntryId, action: "replace", messages: [entry.item.message] });
   }
@@ -1762,7 +1805,7 @@ export async function verifyBeforeRequest(
         entryId: entryIdByCall.get(entry.item.callId) ?? 0,
         callId: entry.item.callId,
         toolName: entry.item.toolName,
-        action: entry.action ?? "shorten",
+        action: entry.action ?? pendingActions.get(entry.item.callId) ?? "shorten",
         ...(entry.path ? { path: entry.path } : {}),
         chars: messageText(entry.item.message).length,
       })),

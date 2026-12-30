@@ -66,9 +66,11 @@ pi-durable 默认最多保留 2,000 行或 50 KiB，先触及者生效。50 KiB 
 
 ### 只读结果文件
 
-复用 `@earendil-works/pi-durable/tools` 的 `createReadTool()`，以 `read_tool_result(path, offset, limit)` 注册到主、子会话共有的基础扩展。只向该工具提供受限的读取环境。模型只能读取本会话获授权的结果文件，不开放服务器任意路径、写入、编辑或命令执行权限。
+复用 `@earendil-works/pi-durable/tools` 的 `createReadTool()`，以 `read_tool_result(path, offset, limit, char_offset)` 注册到主、子会话共有的基础扩展。只向该工具提供受限的读取环境。模型只能读取本会话获授权的结果文件，不开放服务器任意路径、写入、编辑或命令执行权限。
 
-参考 [Hermes 的文件读取接口](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/reference/tools-reference.md#file-toolset)，按行分页，`offset` 从 1 开始，负数偏移先换算成正向行号，`limit` 指定行数，返回 `next_offset`。原生 `read` 自身的 50 KiB、2,000 行分页限制独立于外层 `outputLimits`。超长单行用 pi 的 `BinaryReader.scanLines` 和 `read` 在行内续读，保持 UTF-8 字符完整，并返回能定位到下一片段的续读信息。回读工具在单条和整轮处理时都只缩短页面，不生成新的结果文件。
+参考 [Hermes 的文件读取接口](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/reference/tools-reference.md#file-toolset)，按行分页，`offset` 从 1 开始，负数偏移先换算成正向行号，`limit` 指定行数，返回 `next_offset` 与行内续读位置 `next_char_offset`。原生 `read` 自身的 50 KiB、2,000 行分页限制独立于外层 `outputLimits`。超长单行用 pi 的 `BinaryReader.scanLines` 和 `read` 在行内续读，保持 UTF-8 字符完整，并返回能定位到下一片段的续读信息。回读工具在单条和整轮处理时都只缩短页面，不生成新的结果文件。
+
+> **接口差异声明**（按 `spec.md` 为准）：本 ADR 初稿只写了 `read_tool_result(path, offset, limit)` 与 `next_offset`；规格要求超长单行能按返回位置逐段读完，实现因此补了 `char_offset` 入参与 `next_char_offset` 返回值，`next_offset` 语义不变。本 ADR 已收录于 [CONTEXT.md](../../docs/CONTEXT.md) 的 ADR 索引。
 
 ## 文件归属与清理
 

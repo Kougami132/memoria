@@ -20,6 +20,7 @@ import {
   type HostChannelKey,
   type SessionDynamicGrant,
 } from "../../shared/types.ts";
+import { contentText } from "../../shared/content-text.ts";
 import type { AppDatabase } from "../db/database.ts";
 import type { HostManager } from "../host/executor.ts";
 import { analyzeHostOperation } from "../host/guard.ts";
@@ -28,11 +29,15 @@ import { MemoriaScopeDoc, type MemoriaScopeDocState } from "./documents.ts";
 import { executeWebSearch, fetchWebPage } from "./web-search.ts";
 import {
   createReadResultTool,
+  effectiveReplacements,
   handleAfterTools,
   offloadSingleResult,
   resolveBudget,
   safeBeforeRequestFallback,
+  safeFailurePreview,
   verifyBeforeRequest,
+  type PendingReplacement,
+  type ResultBudget,
   type ToolResultService,
 } from "./tool-results.ts";
 
@@ -133,7 +138,7 @@ export function resolveToolAgentMeta(toolName: string): {
 function collectSubagentTrace(
   entries: readonly any[],
   parentCallId: string,
-  pendingReplacements: ReadonlyArray<{ entryId: number; text: string }> = [],
+  pendingReplacements: readonly PendingReplacement[] = [],
 ) {
   const sources: any[] = [];
   const spans: any[] = [];
@@ -141,24 +146,7 @@ function collectSubagentTrace(
   const contextMessages: Array<Record<string, unknown>> = [];
   // 子会话同样按生效的上下文替换重建模型输入；替换从被替换条目生效（模型在下一次请求里就收到它）。
   // 尚未补交的待恢复替换与已落盘的替换记录一样生效：模型当时收到的就是预览。
-  const effectiveByEntry = new Map<number, string>();
-  for (const pending of pendingReplacements) {
-    effectiveByEntry.set(Number(pending.entryId), pending.text);
-  }
-  for (const entry of entries) {
-    if (!Array.isArray(entry.edits)) continue;
-    for (const edit of entry.edits) {
-      if (!edit || edit.target === undefined) continue;
-      const replacement =
-        edit.action === "omit"
-          ? ""
-          : (edit.messages?.[0]?.content ?? [])
-              .filter((b: any) => b?.type === "text")
-              .map((b: any) => b.text)
-              .join("");
-      effectiveByEntry.set(Number(edit.target), replacement);
-    }
-  }
+  const effectiveByEntry = effectiveReplacements(entries, pendingReplacements);
   const cloneContext = () => contextMessages.map((message) => ({ ...message }));
   let promptTokens = 0;
   let completionTokens = 0;
@@ -177,16 +165,7 @@ function collectSubagentTrace(
       }
     } else if (entry.kind === "pi.user") {
       const userMsg = entry.model?.[0];
-      const text =
-        typeof userMsg?.content === "string"
-          ? userMsg.content
-          : Array.isArray(userMsg?.content)
-            ? userMsg.content
-                .filter((b: any) => b.type === "text")
-                .map((b: any) => b.text)
-                .join("\n")
-            : "";
-      contextMessages.push({ role: "user", content: text });
+      contextMessages.push({ role: "user", content: contentText(userMsg?.content, "\n") });
     } else if (entry.kind === "pi.assistant") {
       const asst = entry.model?.[0];
       if (!asst || asst.stopReason === "error") continue;
@@ -276,15 +255,8 @@ function collectSubagentTrace(
     } else if (entry.kind === "pi.tool-result") {
       const toolMsg = entry.model?.[0];
       if (!toolMsg) continue;
-      const outText = Array.isArray(toolMsg.content)
-        ? toolMsg.content
-            .filter((b: any) => b.type === "text")
-            .map((b: any) => b.text)
-            .join("\n")
-        : "";
-      const effectiveText = effectiveByEntry.has(Number(entry.id))
-        ? effectiveByEntry.get(Number(entry.id))!
-        : outText;
+      const outText = contentText(toolMsg.content, "\n");
+      const effectiveText = effectiveByEntry.get(Number(entry.id))?.text ?? outText;
       contextMessages.push({
         role: "tool",
         tool_call_id: toolMsg.toolCallId,
@@ -1287,18 +1259,33 @@ export function createMemoriaExtensions(
             });
           } catch {
             // 保护失败时只给受预算约束的安全预览，保留原调用标识与执行状态。
-            const text = result.content
-              ?.filter((block: any) => block?.type === "text")
-              .map((block: any) => block.text)
-              .join("");
+            const text = contentText(result.content);
             if (!text) return result;
-            const preview = text.slice(0, 2_000);
+            let budget: ResultBudget | undefined;
+            try {
+              const agent = await api.agent(context);
+              budget = await resolveBudget(toolResults, {
+                conversationId: api.conversationId,
+                context,
+                model: agent?.model,
+                models: api.models,
+                callId: api.callId,
+              });
+            } catch {
+              budget = undefined;
+            }
             return {
               ...result,
               content: [
                 {
                   type: "text" as const,
-                  text: `${preview}\n\n[工具结果未能保存] 全文未能保存供回读，以上仅为安全预览。`,
+                  text: safeFailurePreview({
+                    text,
+                    budget,
+                    toolName: target.name,
+                    isError: result.isError === true,
+                    callId: api.callId,
+                  }),
                 },
               ],
             };

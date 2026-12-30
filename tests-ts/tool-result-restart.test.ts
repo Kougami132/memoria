@@ -336,3 +336,46 @@ it("替换提交失败且尚未补交时，压缩摘要也拿不到超限原文�
     await reopened.runtime.close();
   }
 });
+
+// 代码审查回归（工单 03）：自动压缩的补交回调必须随各自运行时独立，同进程多运行时不互相覆盖。
+it("同进程多个运行时各自使用自己的补交服务：A 的待补交替换仍由 A 补交", async () => {
+  const first = await open();
+  const second = await open();
+  try {
+    const calls = await threeDocs(first.runtime, first.kbId);
+    const { conversation, summary } = await first.runtime.createConversation({
+      modelProvider: "faux",
+      modelId: "huge",
+      scope: { kbIds: [first.kbId] },
+    });
+    const durableId = String(summary.durableId);
+    first.runtime.toolResults.simulate.failCommit = true;
+    const round = await runRounds(conversation, first.faux, [calls]);
+    first.runtime.toolResults.simulate.failCommit = false;
+    expect(round.status).toBe("done");
+    expect(first.runtime.toolResults.listPendingReplacements(durableId)).toHaveLength(1);
+
+    // 第二个运行时（后创建）不得接管第一个运行时的补交钩子。
+    const captured: string[] = [];
+    first.faux.setResponses([
+      ({ messages }) => {
+        captured.push(JSON.stringify(messages));
+        return fauxAssistantMessage("压缩摘要");
+      },
+    ]);
+    const task = await conversation.compact(undefined, ctx);
+    await first.runtime.harness.waitForTask(task, ctx);
+
+    expect(captured.length).toBeGreaterThan(0);
+    const transcript = captured.join("");
+    expect(transcript).toContain("工具结果已卸载");
+    expect(transcript).not.toContain("B".repeat(1_500));
+    // 补交成功后待恢复记录清空；第一个运行时的引用与文件保持唯一一份。
+    expect(first.runtime.toolResults.listPendingReplacements(durableId)).toHaveLength(0);
+    expect(first.runtime.toolResults.listRefs(durableId)).toHaveLength(1);
+    expect(second.runtime.toolResults.listPendingReplacements(durableId)).toHaveLength(0);
+  } finally {
+    await first.runtime.close();
+    await second.runtime.close();
+  }
+});

@@ -91,9 +91,10 @@ export function redactHostOutput(text: string | null | undefined): string {
     "$1=[REDACTED]",
   );
 
-  // URI 内嵌密码：`scheme://user:password@host`（限定 scheme 长度，避免长串字母数字上的回溯）
+  // URI 内嵌密码：`scheme://user:password@host`。任意长度的 scheme 都要脱敏；
+  // 只从 scheme 起点开始匹配，避免长串字母数字/Base64 输出上的回溯。
   out = out.replace(
-    /([A-Za-z][A-Za-z0-9+.-]{0,30}:\/\/[^:/@\s]+:)([^@\s/]+)(@)/g,
+    /(?<![A-Za-z0-9+.-])([A-Za-z0-9+.-]+:\/\/[^:/@\s]+:)([^@\s/]+)(@)/g,
     "$1[REDACTED]$3",
   );
 
@@ -104,7 +105,7 @@ export function redactHostOutput(text: string | null | undefined): string {
 }
 
 /**
- * 采集在敏感字段中途结束时，结束标记缺失使整块规则失效。
+ * 输出在敏感字段中途结束（采集触顶、错误信息截断等）时，结束标记缺失使整块规则失效。
  * 此处遮蔽或省略未完整采集的敏感片段，绝不依赖结束标记。
  * 截断提示只是工具输出文字，不能当作可信边界：按提示分段处理每一段。
  */
@@ -826,18 +827,19 @@ export class HostManager {
 
   /**
    * 主机输出统一脱敏出口：先跑既有输出凭据脱敏规则（URI 内嵌密码等），
-   * 再按 `hosts` 表登记记录做主机连接标识脱敏。
+   * 再按 `hosts` 表登记记录做主机连接标识脱敏，最后遮蔽没有结束标记的敏感片段。
+   * 未闭合的私钥块与密钥字段不依赖采集触顶：错误信息或正常输出都可能在中途结束。
    */
-  redactOutput(text: string | null | undefined, truncated = false): string {
+  redactOutput(text: string | null | undefined): string {
     const redacted = redactHostEndpoints(redactHostOutput(text), this.collectEndpointTargets());
-    return truncated ? redactIncompleteSecrets(redacted) : redacted;
+    return redactIncompleteSecrets(redacted);
   }
 
   /** 标准输出与错误输出各自脱敏后再合并：一个流的截断提示不能充当另一个流的可信边界。 */
-  private combineStreams(res: HostExecutionOutput, truncated: boolean): string {
+  private combineStreams(res: HostExecutionOutput): string {
     const parts = [res.stdout, res.stderr]
       .filter((part): part is string => Boolean(part))
-      .map((part) => this.redactOutput(part, truncated));
+      .map((part) => this.redactOutput(part));
     return parts.join("\n").trim();
   }
 
@@ -862,13 +864,13 @@ export class HostManager {
     if (this.customRunner) {
       const res = await this.customRunner(host, finalCmd);
       const truncated = res.truncated === true;
-      return { exitCode: res.exitCode, output: this.combineStreams(res, truncated), ...(truncated ? { truncated: true } : {}) };
+      return { exitCode: res.exitCode, output: this.combineStreams(res), ...(truncated ? { truncated: true } : {}) };
     }
 
     try {
       const res = await executeSshCommand(host, finalCmd, this.hostTimeoutMs(host));
       const truncated = res.truncated === true;
-      return { exitCode: res.exitCode, output: this.combineStreams(res, truncated), ...(truncated ? { truncated: true } : {}) };
+      return { exitCode: res.exitCode, output: this.combineStreams(res), ...(truncated ? { truncated: true } : {}) };
     } catch (err: any) {
       return { exitCode: 255, output: this.redactOutput(err?.message || String(err)) };
     }

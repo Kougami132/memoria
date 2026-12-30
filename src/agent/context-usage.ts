@@ -15,6 +15,7 @@ import {
   type TaskOutcome,
 } from "@earendil-works/pi-durable";
 import type { CompactionRecord, ContextUsage } from "../../shared/context-usage.ts";
+import { TOOL_RESULT_PAUSE_REASON } from "./compaction.ts";
 
 /** 对齐 pi-durable 1.1 的 estimateContext。摘要之前的请求没有携带新摘要，不能当作基准。 */
 export function usedTokens(view: ContextView): number {
@@ -109,7 +110,7 @@ export class ContextUsageReader {
     // 工具结果卸载后仍放不下必要提示时，生成任务以明确原因暂停。
     if (failed(generationTask?.state.outcome)) {
       const detail = generationTask?.state.outcome?.error?.detail as any;
-      if (reason(detail) === "tool_result_pause" && typeof detail?.message === "string") {
+      if (reason(detail) === TOOL_RESULT_PAUSE_REASON && typeof detail?.message === "string") {
         return { status: "blocked", error: detail.message };
       }
     }

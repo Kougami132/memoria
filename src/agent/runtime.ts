@@ -46,7 +46,13 @@ import {
 import { ModelsRegistryManager } from "./models-registry.ts";
 import { inferChatModelSpec } from "./model-specs.ts";
 import { ContextUsageReader } from "./context-usage.ts";
-import { ToolResultService, evaluateRoundPause, retryPendingReplacements } from "./tool-results.ts";
+import {
+  ToolResultService,
+  effectiveReplacements,
+  evaluateRoundPause,
+  retryPendingReplacements,
+  type PendingReplacement,
+} from "./tool-results.ts";
 import type { ContextUsage } from "../../shared/context-usage.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -122,19 +128,6 @@ interface GenerationSpanOutput {
   tool_calls?: ToolCallRequest[];
   content?: string;
   usage?: TokenUsage;
-}
-
-/** 提取一组模型消息的文本内容（用于上下文替换记录）。 */
-function textOfMessages(messages: readonly any[] | undefined): string {
-  const message = messages?.[0];
-  if (!message) return "";
-  const content = message.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((block: any) => block?.type === "text")
-    .map((block: any) => block.text)
-    .join("");
 }
 
 /** 将模型侧 usage 归一化为 span 用的 Token 统计（全零时返回 null）。 */
@@ -836,7 +829,7 @@ export class MemoriaAgentRuntime {
     live: any,
     _usage: any,
     pendingApprovals: HostApprovalRecord[] = [],
-    pendingReplacements: ReadonlyArray<{ entryId: number; text: string; details?: unknown }> = [],
+    pendingReplacements: readonly PendingReplacement[] = [],
   ): FormattedMessage[] {
     const messages: FormattedMessage[] = [];
     let currentTurnReasoning: string[] = [];
@@ -849,21 +842,7 @@ export class MemoriaAgentRuntime {
     const contextMessages = new Map<EntryId, Record<string, unknown>>();
     // 上下文替换（如整轮卸载的 ContextEdit 与尚未补交的待恢复替换）：
     // 替换从被替换条目生效（模型在下一次请求里就收到它），因此按目标条目回放，而不是等到记录条目才生效。
-    const effectiveByEntry = new Map<number, { text: string; details?: unknown }>();
-    for (const pending of pendingReplacements) {
-      effectiveByEntry.set(Number(pending.entryId), { text: pending.text, details: pending.details });
-    }
-    for (const entry of entries) {
-      const edits = (entry as any).edits;
-      if (!Array.isArray(edits)) continue;
-      for (const edit of edits) {
-        if (!edit || edit.target === undefined) continue;
-        effectiveByEntry.set(Number(edit.target), {
-          text: edit.action === "omit" ? "" : textOfMessages(edit.messages),
-          details: (edit.messages?.[0] as any)?.details,
-        });
-      }
-    }
+    const effectiveByEntry = effectiveReplacements(entries, pendingReplacements);
     const cloneContext = () => [...contextMessages.values()].map((message) => ({ ...message }));
 
     const toolCallSpanMap = new Map<string, NonNullable<FormattedMessage["trace"]>["spans"][number]>();
