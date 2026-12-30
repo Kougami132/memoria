@@ -726,10 +726,7 @@ export class MemoriaAgentRuntime {
         this.toolResults.revokeConversation(childId);
       }
       // 被删除轮次的待补交替换一并清理，保留未受影响轮次的待恢复内容。
-      this.toolResults.clearPendingReplacementsFrom(
-        String(existing.durableId),
-        inclusive ? entryId : entryId + 1,
-      );
+      this.toolResults.prunePendingReplacements(String(existing.durableId));
       this.toolResults.scheduleGarbageCollection();
     }
     return { session_id: existing.id, deleted_count: result.count };

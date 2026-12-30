@@ -39,6 +39,7 @@ async function open(options: {
     models: [
       { id: "huge", contextWindow: 256_000, maxTokens: 32_000 },
       { id: "wide", contextWindow: 128_000, maxTokens: 16_000 },
+      { id: "small", contextWindow: 8_000, maxTokens: 1_000 },
     ],
   });
   let output = options.output ?? `日志${"L".repeat(20_000)}尾部`;
@@ -81,8 +82,10 @@ async function newConversation(
   runtime: MemoriaAgentRuntime,
   hostId: string,
   modelId = "huge",
+  options: { id?: string; channel?: "web" | "qq" } = {},
 ): Promise<Conversation> {
   const { conversation } = await runtime.createConversation({
+    ...options,
     modelProvider: "faux",
     modelId,
     scope: { hostIds: [hostId] },
@@ -139,7 +142,10 @@ it("自动压缩与重启后仍可回读，QQ 切换新会话保留旧结果且�
   const setup = await open();
   const { runtime, faux, hostId } = setup;
   try {
-    const conversation = await newConversation(runtime, hostId);
+    const conversation = await newConversation(runtime, hostId, "huge", {
+      id: "qq_c2c_openid1",
+      channel: "qq",
+    });
     const request = await runCalls(conversation, faux, [
       { name: "host_exec", arguments: { host_id: hostId, command: "cat big.log" } },
     ]);
@@ -155,8 +161,11 @@ it("自动压缩与重启后仍可回读，QQ 切换新会话保留旧结果且�
     expect(afterCompact).toContain("L".repeat(100));
     expect(runtime.toolResults.listRefs(durableId)).toHaveLength(1);
 
-    // QQ 切换到新会话：旧结果保留，新会话读不到旧路径。
-    const other = await newConversation(runtime, hostId);
+    // QQ 切换到新会话（/new 轮转出 qq_c2c_<openid>::<shortId>）：旧结果保留，新会话读不到旧路径。
+    const other = await newConversation(runtime, hostId, "huge", {
+      id: "qq_c2c_openid1::abc12345",
+      channel: "qq",
+    });
     expect(existsSync(join(setup.resultDir, `${path}`))).toBe(true);
     expect(await tryRead(other, faux, path)).toContain("无法回读");
     expect(runtime.toolResults.listRefs(durableId)[0].revokedAt).toBeNull();
@@ -282,17 +291,22 @@ it("回退父会话时同步撤销子任务的结果引用，主会话也不能�
   }
 });
 
-it("已撤销的访问权不会被迟到的写入恢复，同一原调用重复处理不产生重复有效引用", async () => {
-  const { runtime, faux, hostId } = await open();
+it("已撤销的访问权不会被迟到的写入恢复，重启后同一原调用重复处理不产生重复有效引用", async () => {
+  const setup = await open();
+  let conversationId = "";
+  let durableId = "";
+  let callId = "";
+  let path = "";
   try {
+    const { runtime, faux, hostId } = setup;
     const conversation = await newConversation(runtime, hostId);
-    const durableId = durableIdOf(runtime, conversation);
+    conversationId = String(conversation.id);
+    durableId = durableIdOf(runtime, conversation);
     const request = await runCalls(conversation, faux, [
       { name: "host_exec", arguments: { host_id: hostId, command: "cat x.log" } },
     ]);
-    const path = /res_[a-z0-9]+\.txt/.exec(lastResultText(request))?.[0]!;
-    const ref = runtime.toolResults.listRefs(durableId)[0];
-    const callId = ref.callId!;
+    path = /res_[a-z0-9]+\.txt/.exec(lastResultText(request))?.[0]!;
+    callId = runtime.toolResults.listRefs(durableId)[0].callId!;
 
     // 同一原调用重复处理：复用已有文件，不产生重复有效引用。
     const again = runtime.toolResults.writeResult({
@@ -305,10 +319,28 @@ it("已撤销的访问权不会被迟到的写入恢复，同一原调用重复�
     });
     expect(again.ok).toBe(true);
     expect(runtime.toolResults.listRefs(durableId)).toHaveLength(1);
+  } finally {
+    await setup.runtime.close();
+  }
+
+  // 重启后对同一原调用重复处理：仍复用原引用，不产生重复有效引用。
+  const reopened = await open({ dir: setup.dir });
+  try {
+    const again = reopened.runtime.toolResults.writeResult({
+      conversationId: durableId,
+      ownerConversationId: durableId,
+      callId,
+      toolName: "host_exec",
+      mode: "round",
+      content: "重启后重复处理",
+    });
+    expect(again.ok).toBe(true);
+    expect(reopened.runtime.toolResults.listRefs(durableId)).toHaveLength(1);
+    expect(reopened.runtime.toolResults.listRefs(durableId)[0].callId).toBe(callId);
 
     // 撤销后再尝试迟到写入：拒绝，不恢复访问权。
-    await runtime.resetConversation(String(conversation.id), undefined, ctx);
-    const late = runtime.toolResults.writeResult({
+    await reopened.runtime.resetConversation(conversationId, undefined, ctx);
+    const late = reopened.runtime.toolResults.writeResult({
       conversationId: durableId,
       ownerConversationId: durableId,
       callId,
@@ -317,11 +349,32 @@ it("已撤销的访问权不会被迟到的写入恢复，同一原调用重复�
       content: "迟到写入",
     });
     expect(late).toMatchObject({ ok: false, reason: "revoked" });
-    expect(runtime.toolResults.listRefs(durableId)).toHaveLength(1);
-    expect(runtime.toolResults.listRefs(durableId)[0].revokedAt).not.toBeNull();
+    expect(reopened.runtime.toolResults.listRefs(durableId)).toHaveLength(1);
+    expect(reopened.runtime.toolResults.listRefs(durableId)[0].revokedAt).not.toBeNull();
     expect(path).toBeTruthy();
   } finally {
-    await runtime.close();
+    await reopened.runtime.close();
+  }
+
+  // 重启后已撤销的访问权仍保持撤销，迟到写入仍被拒绝。
+  const after = await open({ dir: setup.dir });
+  try {
+    const refs = after.runtime.toolResults.listRefs(durableId);
+    expect(refs).toHaveLength(1);
+    expect(refs[0].revokedAt).not.toBeNull();
+    expect(after.runtime.toolResults.authorize(durableId, refs[0].path)).toBeUndefined();
+    const late = after.runtime.toolResults.writeResult({
+      conversationId: durableId,
+      ownerConversationId: durableId,
+      callId,
+      toolName: "host_exec",
+      mode: "single",
+      content: "重启后的迟到写入",
+    });
+    expect(late).toMatchObject({ ok: false, reason: "revoked" });
+    expect(after.runtime.toolResults.listRefs(durableId)).toHaveLength(1);
+  } finally {
+    await after.runtime.close();
   }
 });
 
@@ -658,5 +711,190 @@ it("单条已卸载时整轮钩子或绑定失败的引用在追问与重启后�
     } finally {
       await again.runtime.close();
     }
+  }
+});
+
+// 复验回归（工单 05）：按助手消息回退时，被连带删除的更早条目对应的待恢复替换必须一并清理。
+it("按助手消息回退撤销该轮引用并清理其待恢复替换，保留更早轮次的结果", async () => {
+  const setup = await open();
+  const { runtime, faux, hostId } = setup;
+  try {
+    const kb = runtime.db.createKB({ name: "资料库" });
+    const docs = {
+      a: await runtime.pipeline.ingest({ kbId: kb.id, filename: "a.md", contentBuffer: Buffer.from(`甲${"A".repeat(60_000)}`) }),
+      b: await runtime.pipeline.ingest({ kbId: kb.id, filename: "b.md", contentBuffer: Buffer.from(`乙${"B".repeat(90_000)}`) }),
+      c: await runtime.pipeline.ingest({ kbId: kb.id, filename: "c.md", contentBuffer: Buffer.from(`丙${"C".repeat(80_000)}`) }),
+    };
+    const { conversation, summary } = await runtime.createConversation({
+      modelProvider: "faux",
+      modelId: "huge",
+      scope: { kbIds: [kb.id], hostIds: [hostId] },
+    });
+    const durableId = String(summary.durableId);
+
+    await runCalls(conversation, faux, [
+      { name: "host_exec", arguments: { host_id: hostId, command: "cat keep.log" } },
+    ]);
+    const keepRef = runtime.toolResults.listRefs(durableId)[0];
+    expect(keepRef).toBeTruthy();
+
+    // 第二轮整轮卸载，但替换记录提交失败：留下待补交的替换记录。
+    runtime.toolResults.simulate.failCommit = true;
+    await runCalls(
+      conversation,
+      faux,
+      [
+        { name: "kb_read", arguments: { doc_id: docs.a.doc_id, max_chars: 60_000 - 7 } },
+        { name: "kb_read", arguments: { doc_id: docs.b.doc_id, max_chars: 90_000 - 7 } },
+        { name: "kb_read", arguments: { doc_id: docs.c.doc_id, max_chars: 80_000 - 7 } },
+      ],
+      "第二轮",
+    );
+    runtime.toolResults.simulate.failCommit = false;
+    expect(runtime.toolResults.listPendingReplacements(durableId).length).toBeGreaterThan(0);
+    const round2Refs = runtime.toolResults.listRefs(durableId).filter((ref) => ref.id !== keepRef.id);
+    expect(round2Refs.length).toBeGreaterThan(0);
+
+    // 按助手消息回退（重新生成的底层操作）：该轮引用与待恢复替换一并失效。
+    const messages = (await runtime.getConversationMessages(String(conversation.id)))!;
+    const lastAssistant = messages.filter((message) => message.role === "assistant").at(-1)!;
+    await runtime.truncateConversation(String(conversation.id), lastAssistant.id, true);
+
+    const refsAfter = runtime.toolResults.listRefs(durableId);
+    for (const ref of round2Refs) {
+      expect(refsAfter.find((row) => row.id === ref.id)?.revokedAt, ref.id).not.toBeNull();
+    }
+    expect(refsAfter.find((row) => row.id === keepRef.id)?.revokedAt).toBeNull();
+    expect(runtime.toolResults.listPendingReplacements(durableId)).toHaveLength(0);
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("部分历史回退同样撤销受影响轮次的引用，保留更早历史的结果", async () => {
+  const { runtime, faux, hostId } = await open();
+  try {
+    const conversation = await newConversation(runtime, hostId);
+    const durableId = durableIdOf(runtime, conversation);
+    await runCalls(conversation, faux, [
+      { name: "host_exec", arguments: { host_id: hostId, command: "cat keep.log" } },
+    ]);
+    const keepRef = runtime.toolResults.listRefs(durableId)[0];
+    await runCalls(
+      conversation,
+      faux,
+      [{ name: "host_exec", arguments: { host_id: hostId, command: "cat drop.log" } }],
+      "第二轮",
+    );
+    const dropRef = runtime.toolResults.listRefs(durableId).find((ref) => ref.id !== keepRef.id)!;
+    expect(dropRef).toBeTruthy();
+
+    const messages = (await runtime.getConversationMessages(String(conversation.id)))!;
+    const secondUser = messages.filter((message) => message.role === "user").at(-1)!;
+    await runtime.truncateConversation(String(conversation.id), secondUser.id, false);
+
+    await expect.poll(() => existsSync(dropRef.path), { timeout: 3000 }).toBe(false);
+    const refsAfter = runtime.toolResults.listRefs(durableId);
+    expect(refsAfter.find((ref) => ref.id === dropRef.id)?.revokedAt).not.toBeNull();
+    expect(refsAfter.find((ref) => ref.id === keepRef.id)?.revokedAt).toBeNull();
+  } finally {
+    await runtime.close();
+  }
+});
+
+// 自动压缩（供应商溢出触发）后引用仍有效，重启后仍可回读。
+it("自动压缩后仍可回读，重启后引用保持有效", async () => {
+  const setup = await open();
+  let durableId = "";
+  let path = "";
+  try {
+    const { runtime, faux, hostId } = setup;
+    const { conversation, summary } = await runtime.createConversation({
+      modelProvider: "faux",
+      modelId: "small",
+      scope: { hostIds: [hostId] },
+    });
+    durableId = String(summary.durableId);
+    const request = await runCalls(conversation, faux, [
+      { name: "host_exec", arguments: { host_id: hostId, command: "cat big.log" } },
+    ]);
+    path = /res_[a-z0-9]+\.txt/.exec(lastResultText(request))?.[0]!;
+
+    faux.setResponses([
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "Your input exceeds the context window" }),
+      fauxAssistantMessage("溢出摘要"),
+      fauxAssistantMessage("恢复完成"),
+    ]);
+    const task = await conversation.submit({ type: "input", content: "继续排查" }, ctx);
+    expect((await task.wait(ctx)).status).toBe("done");
+    const view = await conversation.context(ctx);
+    expect(view.head?.data).toMatchObject({ reason: "overflow" });
+    expect(runtime.toolResults.listRefs(durableId)[0].revokedAt).toBeNull();
+    expect(runtime.toolResults.authorize(durableId, path)).toBeTruthy();
+    expect(await tryRead(conversation, faux, path)).toContain("L".repeat(100));
+  } finally {
+    await setup.runtime.close();
+  }
+
+  const reopened = await open({ dir: setup.dir });
+  try {
+    const conv = await reopened.runtime.harness.conversation(Number(durableId) as any, ctx);
+    expect(await tryRead(conv!, reopened.faux, path)).toContain("L".repeat(100));
+  } finally {
+    await reopened.runtime.close();
+  }
+});
+
+it("中止的轮次回退后立即撤销引用，迟到写入不复活且文件被回收", async () => {
+  const { runtime, faux, hostId } = await open();
+  try {
+    const conversation = await newConversation(runtime, hostId);
+    const durableId = durableIdOf(runtime, conversation);
+    let hold!: () => void;
+    const held = new Promise<void>((resolve) => {
+      hold = resolve;
+    });
+    let calls = 0;
+    const respond: FauxResponseFactory = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return fauxAssistantMessage(
+          fauxToolCall("host_exec", { host_id: hostId, command: "cat big.log" }),
+          { stopReason: "toolUse" },
+        );
+      }
+      await held;
+      return fauxAssistantMessage("已处理");
+    };
+    faux.setResponses(Array.from({ length: 6 }, () => respond));
+    const task = await conversation.submit({ type: "input", content: "排查" }, ctx);
+    await expect.poll(() => runtime.toolResults.listRefs(durableId).length, { timeout: 5000 }).toBe(1);
+    const ref = runtime.toolResults.listRefs(durableId)[0];
+
+    // 工具结果已卸载后中止本次生成。
+    const aborting = runtime.abortConversation(String(conversation.id));
+    hold();
+    await aborting;
+    expect((await task.wait(ctx)).status).toBe("unanswered");
+
+    // 回退到用户消息：引用立即撤销，迟到写入被拒绝，文件异步回收。
+    const messages = (await runtime.getConversationMessages(String(conversation.id)))!;
+    const user = messages.filter((message) => message.role === "user")[0]!;
+    await runtime.truncateConversation(String(conversation.id), user.id, true);
+    expect(runtime.toolResults.authorize(durableId, ref.path)).toBeUndefined();
+    const late = runtime.toolResults.writeResult({
+      conversationId: durableId,
+      ownerConversationId: durableId,
+      callId: ref.callId!,
+      toolName: "host_exec",
+      mode: "round",
+      content: "迟到写入",
+    });
+    expect(late).toMatchObject({ ok: false, reason: "revoked" });
+    expect(runtime.toolResults.listRefs(durableId)).toHaveLength(1);
+    expect(runtime.toolResults.listRefs(durableId)[0].revokedAt).not.toBeNull();
+    await expect.poll(() => existsSync(ref.path), { timeout: 3000 }).toBe(false);
+  } finally {
+    await runtime.close();
   }
 });
