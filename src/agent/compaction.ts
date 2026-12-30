@@ -111,6 +111,15 @@ const adaptiveCompaction: typeof CompactionTask = defineTask({
   phases: {
     ...compaction.phases,
     async select(task, runtime, context) {
+      // 提交失败的上下文替换在压缩前先补交：摘要选择与摘要模型都按实际发出的内容展开。
+      if (retryPending) {
+        try {
+          await retryPending(runtime, context);
+        } catch (error) {
+          if (context.abortSignal?.aborted) throw error;
+          runtime.report(error);
+        }
+      }
       const { model } = await runtime.agent(context);
       return compaction.phases.select(task, withPolicy(runtime, model), context);
     },
@@ -123,15 +132,26 @@ export interface PauseCheck {
     | undefined;
 }
 
+/** 压缩前补交待补交替换的钩子，由运行时注入。 */
+export interface PendingRetry {
+  (runtime: TaskRuntime<any, any, any, any>, context: any): Promise<boolean>;
+}
+
 let checkPause: PauseCheck | undefined;
+let retryPending: PendingRetry | undefined;
 
 const replacements = new Map<string, AnyTask>([
   [generation.name, adaptiveGeneration],
   [compaction.name, adaptiveCompaction],
 ]);
 
-export function withAutomaticCompaction(registry: RegistryReader, pause?: PauseCheck): RegistryReader {
+export function withAutomaticCompaction(
+  registry: RegistryReader,
+  pause?: PauseCheck,
+  pendingRetry?: PendingRetry,
+): RegistryReader {
   checkPause = pause;
+  retryPending = pendingRetry;
   return {
     subscribe: (listener) => registry.subscribe(listener),
     snapshot() {

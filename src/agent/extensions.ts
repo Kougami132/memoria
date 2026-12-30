@@ -1,6 +1,7 @@
 import { Type } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
+  CompactionTask,
   GenerationTask,
   configure,
   defineExtension,
@@ -1244,6 +1245,15 @@ export function createMemoriaExtensions(
           } catch {
             // 钩子异常时由发出请求前的复核补齐替换。
           }
+        },
+      }),
+      hook(CompactionTask, {
+        // 待补交的替换仍未落盘时，摘要模型会读到被替换前的原文：宁可不做摘要，也不把原文交给模型。
+        beforeCompact: async (compaction, api) => {
+          const pending = toolResults.listPendingReplacements(String(api.conversationId));
+          if (pending.length === 0) return undefined;
+          const summarized = new Set(compaction.entries.map((entry: any) => Number(entry.id)));
+          return pending.some((record) => summarized.has(record.entryId)) ? { decline: true } : undefined;
         },
       }),
     ],

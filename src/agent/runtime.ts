@@ -46,7 +46,7 @@ import {
 import { ModelsRegistryManager } from "./models-registry.ts";
 import { inferChatModelSpec } from "./model-specs.ts";
 import { ContextUsageReader } from "./context-usage.ts";
-import { ToolResultService, evaluateRoundPause } from "./tool-results.ts";
+import { ToolResultService, evaluateRoundPause, retryPendingReplacements } from "./tool-results.ts";
 import type { ContextUsage } from "../../shared/context-usage.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -261,7 +261,9 @@ export class MemoriaAgentRuntime {
       storage,
       {
         models: modelsManager.models,
-        registry: withAutomaticCompaction(registry, evaluateRoundPause),
+        registry: withAutomaticCompaction(registry, evaluateRoundPause, (runtime, context) =>
+          retryPendingReplacements(toolResults, runtime as any, context),
+        ),
         // 受限只读环境：模型只能读取当前会话获授权的结果文件。
         env: (target) => toolResults.restrictedEnv(String(target.conversationId)),
         settings: {

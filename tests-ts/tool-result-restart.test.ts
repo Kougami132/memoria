@@ -261,3 +261,78 @@ it("仅整轮 Token 预算超限时，整轮钩子/替换记录失败仍用预�
     }
   }
 });
+
+it("替换提交失败且尚未补交时，压缩摘要也拿不到超限原文：重启补交成功后再按预览摘要", async () => {
+  const setup = await open();
+  let durableId = "";
+  try {
+    const calls = await threeDocs(setup.runtime, setup.kbId);
+    const { conversation, summary } = await setup.runtime.createConversation({
+      modelProvider: "faux",
+      modelId: "huge",
+      scope: { kbIds: [setup.kbId] },
+    });
+    durableId = String(summary.durableId);
+    setup.runtime.toolResults.simulate.failCommit = true;
+    const first = await runRounds(conversation, setup.faux, [calls]);
+    expect(first.status).toBe("done");
+    const sent = toolResults(first.requests.at(-1)!).map((message) => messageText(message));
+    expect(sent).toHaveLength(3);
+    expect(sent[1].length).toBeLessThan(10_000);
+    expect(sent[1]).toContain("工具结果已卸载");
+
+    const compactionTranscript = async (
+      target: Setup,
+      conv: Conversation,
+    ): Promise<string> => {
+      const captured: string[] = [];
+      target.faux.setResponses([
+        ({ messages }) => {
+          captured.push(JSON.stringify(messages));
+          return fauxAssistantMessage("压缩摘要");
+        },
+      ]);
+      const task = await conv.compact(undefined, ctx);
+      await target.runtime.harness.waitForTask(task, ctx);
+      return captured.join("");
+    };
+
+    // 1) 提交仍失败时压缩：摘要模型收不到待替换条目的原文，待补交记录与引用都保持原样。
+    const blockedTranscript = await compactionTranscript(setup, conversation);
+    expect(blockedTranscript).not.toContain("B".repeat(1_500));
+    expect(setup.runtime.toolResults.listPendingReplacements(durableId)).toHaveLength(1);
+    expect(setup.runtime.toolResults.listRefs(durableId)).toHaveLength(1);
+  } finally {
+    await setup.runtime.close();
+  }
+
+  // 2) 重启后（故障已关闭）压缩：先补交待恢复的替换，摘要按实际发出的预览生成。
+  const reopened = await open({ dir: setup.dir });
+  try {
+    const conv = await reopened.runtime.harness.conversation(Number(durableId) as any, ctx);
+    const captured: string[] = [];
+    reopened.faux.setResponses([
+      ({ messages }) => {
+        captured.push(JSON.stringify(messages));
+        return fauxAssistantMessage("压缩摘要");
+      },
+    ]);
+    const task = await conv!.compact(undefined, ctx);
+    await reopened.runtime.harness.waitForTask(task, ctx);
+    const alignedTranscript = captured.join("");
+    expect(alignedTranscript).toContain("工具结果已卸载");
+    expect(alignedTranscript).toContain("read_tool_result(path=");
+    expect(alignedTranscript).not.toContain("B".repeat(1_500));
+    // 补交后待恢复记录清空，原引用与文件仍是唯一一份。
+    expect(reopened.runtime.toolResults.listPendingReplacements(durableId)).toHaveLength(0);
+    const refs = reopened.runtime.toolResults.listRefs(durableId);
+    expect(refs).toHaveLength(1);
+    expect(existsSync(refs[0].path)).toBe(true);
+    // 压缩后再追问，模型仍只收到预览。
+    const answer = await ask(conv!, reopened.faux, "继续排查");
+    const sent = toolResults(answer.request).map((message) => messageText(message));
+    expect(sent.join("")).not.toContain("B".repeat(1_500));
+  } finally {
+    await reopened.runtime.close();
+  }
+});
