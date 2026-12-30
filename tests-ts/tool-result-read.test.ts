@@ -70,6 +70,18 @@ function lastResultText(messages: readonly any[]): string {
   return messageText(results.at(-1));
 }
 
+/** 本轮（最后一条助手消息之后）的工具结果。 */
+function trailingResults(messages: readonly any[]): any[] {
+  let lastAssistant = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant") {
+      lastAssistant = i;
+      break;
+    }
+  }
+  return messages.slice(lastAssistant + 1).filter((message) => message?.role === "toolResult");
+}
+
 async function newConversation(
   runtime: MemoriaAgentRuntime,
   hostId: string,
@@ -120,6 +132,17 @@ function nextPosition(text: string): { offset: number; charOffset: number; done:
     charOffset: Number(/char_offset=(\d+)/.exec(footer)?.[1] ?? 0),
     done: false,
   };
+}
+
+/** 独立于实现，按原文计算（行号, 行内偏移）对应的字符位置。 */
+function charPosition(content: string, line: number, charOffset: number): number {
+  let position = 0;
+  for (let current = 1; current < line; current++) {
+    const next = content.indexOf("\n", position);
+    if (next < 0) return -1;
+    position = next + 1;
+  }
+  return position + charOffset;
 }
 
 /** 用同一个授权路径连续回读，直到读完；返回每一页正文。 */
@@ -206,6 +229,42 @@ it("按行读取遵守 limit，负偏移从末尾倒数，最后一页明确标�
   }
 });
 
+it("char_offset 超出该行长度时给出可理解提示，游标不回退到行首", async () => {
+  const { runtime, faux, hostId, setOutput } = await setup();
+  try {
+    const content = ["第一行", "第二行", `长行${"甲".repeat(150_000)}`, "第四行"].join("\n");
+    setOutput(content);
+    const conversation = await newConversation(runtime, hostId, "wide");
+    const request = await runCalls(conversation, faux, [
+      { name: "host_exec", arguments: { host_id: hostId, command: "cat big.log" } },
+    ]);
+    const path = /res_[a-z0-9]+\.txt/.exec(messageText(toolResults(request)[0]))?.[0]!;
+
+    // 行内续读位置超出第 3 行长度：给出可理解的提示，不返回空页，也不把游标退回行首。
+    const beyond = await runCalls(conversation, faux, [
+      { name: "read_tool_result", arguments: { path, offset: 3, char_offset: 999_999 } },
+    ]);
+    const message = toolResults(beyond).at(-1)!;
+    const text = messageText(message);
+    expect(message.isError).toBe(true);
+    expect(text).toContain("无法回读");
+    expect(text).toContain("char_offset");
+    expect(text).toContain("超出第 3 行长度");
+    expect(text).not.toContain("甲");
+    expect(text).not.toContain("[read_tool_result]");
+
+    // 该行末尾的合法续读位置仍能正常读完并转入下一行。
+    const tail = await runCalls(conversation, faux, [
+      { name: "read_tool_result", arguments: { path, offset: 3, char_offset: 150_000 } },
+    ]);
+    const tailMessage = toolResults(tail).at(-1)!;
+    expect(messageText(tailMessage)).toContain("甲甲");
+    expect(Number(tailMessage.details.next_offset)).toBe(4);
+  } finally {
+    await runtime.close();
+  }
+});
+
 it("一行 75,000 个常见汉字按返回位置续读可还原原文，无缺失、重复或乱码", async () => {
   const { runtime, faux, hostId, setOutput } = await setup();
   try {
@@ -271,37 +330,95 @@ it("含多字节字符的单行 JSON 与超过 2,000 行的文本都能按返回
   }
 });
 
-it("回读页与同轮其他结果合并计算预算，极小窗口下缩短或安全暂停且不生成新文件", async () => {
-  const { runtime, faux, hostId, setOutput } = await setup([
-    { id: "tiny", contextWindow: 2_048, maxTokens: 512 },
-    { id: "wide", contextWindow: 128_000, maxTokens: 16_000 },
-  ]);
+it("超过 2,000 行的长行文本在 pi 原生 read 的 50 KiB 截断处也能按返回位置续读还原", async () => {
+  const { runtime, faux, hostId, setOutput } = await setup();
   try {
-    setOutput(`预置内容${"S".repeat(30_000)}`);
-    const prepareConversation = await newConversation(runtime, hostId, "wide");
-    const prepared = await runCalls(prepareConversation, faux, [
+    const manyLines = Array.from({ length: 3_000 }, (_, index) => `行-${index}-${"x".repeat(40)}`).join("\n");
+    setOutput(manyLines);
+    const conversation = await newConversation(runtime, hostId, "wide");
+    const request = await runCalls(conversation, faux, [
+      { name: "host_exec", arguments: { host_id: hostId, command: "cat long.log" } },
+    ]);
+    const path = /res_[a-z0-9]+\.txt/.exec(messageText(toolResults(request)[0]))?.[0]!;
+    const { pages, raw } = await readAllPages(runtime, faux, conversation, path, { offset: 1, limit: 2_000 });
+    expect(pages.length).toBeGreaterThanOrEqual(3);
+    // 第一页被 pi 原生 read 的 50 KiB 限制截断在行中间。
+    expect(raw[0].length).toBeLessThanOrEqual(50 * 1024);
+
+    // 按脚注返回的位置（行号 + 行内偏移）在原文中定位每一页，验证无缺失、无重复。
+    let position = 0;
+    for (let index = 0; index < pages.length; index++) {
+      const body = raw[index];
+      expect(body.length).toBeGreaterThan(0);
+      expect(body).toBe(manyLines.slice(position, position + body.length));
+      const next = nextPosition(pages[index]);
+      if (next.done) {
+        expect(position + body.length).toBe(manyLines.length);
+        break;
+      }
+      position = charPosition(manyLines, next.offset, next.charOffset);
+      expect(position).toBeGreaterThan(0);
+      expect(index).toBeLessThan(pages.length - 1);
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("回读页与同轮其他结果合并计算预算：并行回读与普通工具混合时缩短页面且不生成新文件", async () => {
+  const { runtime, faux, hostId, setOutput } = await setup();
+  try {
+    const content = `开头${"丙".repeat(30_000)}结尾`;
+    setOutput(content);
+    const conversation = await newConversation(runtime, hostId, "small");
+    const durableId = String(runtime.db.getConversation(String(conversation.id))!.durableId);
+    // 本会话自己的有效结果路径（同会话产生、同会话授权）。
+    const prepared = await runCalls(conversation, faux, [
       { name: "host_exec", arguments: { host_id: hostId, command: "cat a.log" } },
     ]);
     const path = /res_[a-z0-9]+\.txt/.exec(messageText(toolResults(prepared)[0]))?.[0]!;
+    expect(path).toBeTruthy();
 
-    const conversation = await newConversation(runtime, hostId, "tiny");
     const filesBefore = readdirSync(runtime.toolResults.resultDir).length;
+    const readRefsBefore = runtime.toolResults
+      .listRefs(durableId)
+      .filter((ref) => ref.toolName === "read_tool_result").length;
+    setOutput("check");
     const request = await runCalls(conversation, faux, [
       { name: "read_tool_result", arguments: { path, offset: 1, limit: 200 } },
       { name: "read_tool_result", arguments: { path, offset: 1, limit: 200 } },
+      { name: "host_exec", arguments: { host_id: hostId, command: "echo check" } },
     ]);
-    const results = toolResults(request);
-    expect(results).toHaveLength(2);
-    for (const message of results) {
-      expect(messageText(message)).not.toContain("S".repeat(1_500));
+    const results = trailingResults(request);
+    expect(results).toHaveLength(3);
+    const pages = results.filter((message) => message.toolName === "read_tool_result");
+    expect(pages).toHaveLength(2);
+    for (const message of pages) {
+      const text = messageText(message);
+      // 同会话有效路径：确实读到了原文，而不是被拒绝的提示。
+      expect(text).not.toContain("无法回读");
+      const body = text.slice(0, text.lastIndexOf("\n\n[read_tool_result]"));
+      expect(body.length).toBeGreaterThan(0);
+      // 正文是原结果开头的一段，因整轮预算被缩短。
+      expect(body).toBe(content.slice(0, body.length));
+      expect(body.length).toBeLessThan(content.length);
+      // 续读位置等于实际返回长度，脚注与结构化游标一致。
+      expect(Number(message.details.next_char_offset)).toBe(body.length);
+      expect(text).toContain(`char_offset=${body.length}`);
+      // 单条不超过窗口的 15%（8,000 → 1,200）。
+      expect(estimateToolMessageTokens(message.toolName, text)).toBeLessThanOrEqual(1_200);
     }
-    // 极小窗口下两个回读页合计仍受预算约束，且没有生成新的卸载文件。
+    // 整轮合计不超过窗口的 30%（8,000 → 2,400）。
     const total = results.reduce(
       (sum, message) => sum + estimateToolMessageTokens(message.toolName, messageText(message)),
       0,
     );
-    expect(total).toBeLessThanOrEqual(1_024);
+    expect(total).toBeLessThanOrEqual(2_400);
+    // 回读页永远不会生成新的卸载文件。
     expect(readdirSync(runtime.toolResults.resultDir).length).toBe(filesBefore);
+    expect(
+      runtime.toolResults.listRefs(durableId).filter((ref) => ref.toolName === "read_tool_result"),
+    ).toHaveLength(readRefsBefore);
   } finally {
     await runtime.close();
   }
@@ -327,6 +444,64 @@ it("主、子会话的授权隔离对超长行与倒读同样生效", async () =
       const text = lastResultText(denied);
       expect(text).toContain("无法回读");
       expect(text).not.toContain("授权内容");
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("子会话不能倒读或用行内位置绕过父会话结果路径的授权检查", async () => {
+  const { runtime, faux, hostId, setOutput } = await setup();
+  try {
+    setOutput(`父会话内容${"父".repeat(30_000)}尾部`);
+    const parent = await newConversation(runtime, hostId, "wide");
+    const parentRequest = await runCalls(parent, faux, [
+      { name: "host_exec", arguments: { host_id: hostId, command: "cat parent.log" } },
+    ]);
+    const parentPath = /res_[a-z0-9]+\.txt/.exec(messageText(toolResults(parentRequest)[0]))?.[0]!;
+    expect(parentPath).toBeTruthy();
+
+    // 委派子任务，取得子会话句柄。
+    const delegate = await runCalls(parent, faux, [
+      { name: "delegate_subagent", arguments: { task: "读取日志" } },
+    ]);
+    expect(lastResultText(delegate)).toBeTruthy();
+    const messages = (await runtime.getConversationMessages(String(parent.id)))!;
+    const delegateSpan = messages
+      .flatMap((message) => message.trace?.spans ?? [])
+      .find((span: any) => span.name === "delegate_subagent")!;
+    const childDurable = String((delegateSpan.data as any).details.conversationId);
+    const child = (await runtime.harness.conversation(Number(childDurable) as any, ctx))!;
+
+    // 子会话自己产生一个结果，同时尝试倒读与行内读父会话的结果。
+    setOutput(`子会话内容${"子".repeat(30_000)}尾部`);
+    const childRequest = await runCalls(child, faux, [
+      { name: "host_exec", arguments: { host_id: hostId, command: "cat child.log" } },
+      { name: "read_tool_result", arguments: { path: parentPath, offset: -1 } },
+      { name: "read_tool_result", arguments: { path: parentPath, offset: 1, char_offset: 5_000 } },
+      { name: "read_tool_result", arguments: { path: parentPath, offset: -1, limit: 1 } },
+    ]);
+    const childResults = toolResults(childRequest);
+    expect(childResults).toHaveLength(4);
+    const childPath = /res_[a-z0-9]+\.txt/.exec(messageText(childResults[0]))?.[0]!;
+    expect(childPath).toBeTruthy();
+    expect(childPath).not.toBe(parentPath);
+    for (const message of childResults.slice(1)) {
+      const text = messageText(message);
+      expect(text).toContain("无法回读");
+      expect(text).not.toContain("父会话内容");
+      expect(message.details).toBeUndefined();
+    }
+
+    // 主会话同样不能倒读或行内读子会话的结果。
+    const back = await runCalls(parent, faux, [
+      { name: "read_tool_result", arguments: { path: childPath, offset: -1 } },
+      { name: "read_tool_result", arguments: { path: childPath, offset: 1, char_offset: 5_000 } },
+    ]);
+    for (const message of toolResults(back).slice(-2)) {
+      const text = messageText(message);
+      expect(text).toContain("无法回读");
+      expect(text).not.toContain("子会话内容");
     }
   } finally {
     await runtime.close();

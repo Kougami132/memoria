@@ -12,7 +12,6 @@ import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
-import { estimateToolMessageTokens } from "../src/agent/tool-results.ts";
 
 // 复验回归（工单 04）：回读页同时满足字符与 Token 上限，结构化游标与正文一致。
 // 唯一接缝：公开会话运行时 + 模拟主机输出 + 模拟模型捕获的真实请求。
@@ -89,6 +88,7 @@ async function newConversation(
 interface RoundResult {
   requests: any[][];
   status: string;
+  detail: string;
 }
 
 async function runCalls(
@@ -113,7 +113,7 @@ async function runCalls(
   faux.setResponses(Array.from({ length: 12 }, () => respond));
   const task = await conversation.submit({ type: "input", content: user }, ctx);
   const settled = await task.wait(ctx);
-  return { requests, status: settled.status };
+  return { requests, status: settled.status, detail: String((settled as any).detail ?? "") };
 }
 
 /** 从回读页脚注解析下一次续读位置。 */
@@ -282,50 +282,90 @@ it("8,000 窗口同一会话并行三次回读：页面缩短后正文、脚注�
   }
 });
 
-it("1,024 Token 窗口并行回读与普通工具混合时按预算缩短或安全暂停，不生成新文件", async () => {
+it("1,024 Token 窗口同会话有效路径并行回读与普通工具混合：按规格安全暂停，回读页不生成卸载文件", async () => {
   const { runtime, faux, hostId, setOutput } = await setup([
-    { id: "tiny", contextWindow: 1_024, maxTokens: 512 },
     { id: "huge", contextWindow: 256_000, maxTokens: 32_000 },
+    { id: "tiny", contextWindow: 1_024, maxTokens: 512 },
   ]);
   try {
-    setOutput(`预置内容${"丙".repeat(30_000)}`);
-    const prepareConversation = await newConversation(runtime, hostId, "huge");
-    const prepared = await runCalls(prepareConversation, faux, [
-      { name: "host_exec", arguments: { host_id: hostId, command: "cat a.log" } },
-    ]);
-    const path = /res_[a-z0-9]+\.txt/.exec(messageText(toolResults(prepared.requests.at(-1)!)[0]))?.[0]!;
-
-    const conversation = await newConversation(runtime, hostId, "tiny");
+    setOutput(`预置内容${"丙".repeat(30_000)}结尾`);
+    const { conversation, summary } = await runtime.createConversation({
+      modelProvider: "faux",
+      modelId: "huge",
+      scope: { hostIds: [hostId] },
+    });
     const durableId = String(runtime.db.getConversation(String(conversation.id))!.durableId);
-    const readRefsBefore = runtime.toolResults
-      .listRefs(durableId)
-      .filter((ref) => ref.toolName === "read_tool_result").length;
-    const { requests, status } = await runCalls(conversation, faux, [
-      { name: "read_tool_result", arguments: { path, offset: 1 } },
-      { name: "read_tool_result", arguments: { path, offset: 1 } },
+    const requests: any[][] = [];
+    let plan: Array<{ name: string; arguments: any }> | undefined;
+    const respond: FauxResponseFactory = ({ messages }) => {
+      // pi 的压缩摘要请求以 <conversation> 包裹历史，用短摘要回应。
+      if (messageText(messages.at(-1)).includes("<conversation>")) {
+        return fauxAssistantMessage("摘要：已排查日志");
+      }
+      requests.push(messages as any[]);
+      if (plan && (messages.at(-1) as any)?.role !== "toolResult") {
+        const calls = plan;
+        plan = undefined;
+        return fauxAssistantMessage(
+          calls.map((call) => fauxToolCall(call.name, call.arguments)),
+          { stopReason: "toolUse" },
+        );
+      }
+      return fauxAssistantMessage("已处理");
+    };
+    faux.setResponses(Array.from({ length: 40 }, () => respond));
+
+    // 同一会话先建立有效结果路径，再切到 1,024 Token 窗口重新判断容量。
+    plan = [{ name: "host_exec", arguments: { host_id: hostId, command: "cat a.log" } }];
+    const first = await conversation.submit({ type: "input", content: "排查" }, ctx);
+    expect((await first.wait(ctx)).status).toBe("done");
+    const ref = runtime.toolResults.listRefs(durableId).find((item) => item.toolName === "host_exec")!;
+    expect(ref).toBeTruthy();
+    expect(ref.revokedAt).toBeNull();
+    await runtime.configureConversation(String(conversation.id), { modelId: "tiny" });
+
+    setOutput("check");
+    requests.length = 0;
+    const filesBefore = readdirSync(runtime.toolResults.resultDir).length;
+    plan = [
+      { name: "read_tool_result", arguments: { path: ref.path, offset: 1 } },
+      { name: "read_tool_result", arguments: { path: ref.path, offset: 1 } },
       { name: "host_exec", arguments: { host_id: hostId, command: "echo check" } },
-    ]);
-    // 工具轮之后不再发出带工具结果的模型请求（暂停），或缩短后内容非空且受预算约束。
-    const afterTool = requests.slice(1).filter((messages) =>
-      messages.some((message: any) => message?.role === "toolResult"),
+    ];
+    const round = await conversation.submit({ type: "input", content: "回读" }, ctx);
+    const settled = await round.wait(ctx);
+
+    // 1,024 Token 窗口放不下：按暂停流程结束，不发出带回读页的模型请求。
+    expect(settled.status).toBe("unanswered");
+    expect(String((settled as any).detail ?? "")).toMatch(/工具结果超出当前上下文容量/);
+    expect(String((settled as any).detail ?? "")).toMatch(/暂停/);
+    const usage = (await runtime.withContextUsage(summary)).contextUsage;
+    expect(usage.status).toBe("blocked");
+    expect(usage.error ?? "").toMatch(/工具结果超出当前上下文容量/);
+    const sentReadPages = requests.filter((messages) =>
+      messages.some(
+        (message: any) =>
+          message?.role === "toolResult" && messageText(message).includes("[read_tool_result]"),
+      ),
     );
-    if (status === "unanswered") {
-      expect(afterTool).toHaveLength(0);
-    } else {
-      expect(status).toBe("done");
-      const results = toolResults(requests.at(-1)!);
-      expect(results).toHaveLength(3);
-      for (const message of results) expect(messageText(message).length).toBeGreaterThan(0);
-      const total = results.reduce(
-        (sum, message) => sum + estimateToolMessageTokens(message.toolName, messageText(message)),
-        0,
-      );
-      expect(total).toBeLessThanOrEqual(1_024);
+    expect(sentReadPages).toHaveLength(0);
+
+    // 两次回读确实在本会话授权下执行（不是被拒绝），只是没有交给模型。
+    const messages = (await runtime.getConversationMessages(String(conversation.id)))!;
+    const readSpans = messages
+      .flatMap((message) => message.trace?.spans ?? [])
+      .filter((span: any) => span.type === "tool" && span.name === "read_tool_result");
+    expect(readSpans).toHaveLength(2);
+    for (const span of readSpans) {
+      expect(String((span.data as any)?.output ?? "")).not.toContain("无法回读");
+      expect((span.data as any)?.details?.path).toBe(ref.path);
     }
-    // 回读页永远不会生成新的卸载文件。
+
+    // 回读页永远不会生成新的卸载文件；只有普通工具的结果可能被卸载。
     expect(
-      runtime.toolResults.listRefs(durableId).filter((ref) => ref.toolName === "read_tool_result"),
-    ).toHaveLength(readRefsBefore);
+      runtime.toolResults.listRefs(durableId).filter((item) => item.toolName === "read_tool_result"),
+    ).toHaveLength(0);
+    expect(readdirSync(runtime.toolResults.resultDir).length - filesBefore).toBeLessThanOrEqual(1);
   } finally {
     await runtime.close();
   }

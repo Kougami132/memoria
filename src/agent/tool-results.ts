@@ -889,6 +889,8 @@ export function enforceResultBudget(
       });
     for (const { entry } of candidates) {
       if (!overBudget()) break;
+      // 只卸载确实能节省空间的结果：预览比原文更长时不值得生成新的结果文件。
+      if (!offloadSavesSpace(service, messageText(entry.item.message))) continue;
       offloadItem(service, entry, options);
     }
     // 再缩短预览、失败提示与回读页，每次替换后重算。
@@ -909,6 +911,12 @@ export function enforceResultBudget(
     items: results,
     blocked: overBudget() ? { reason: "insufficient_context_budget" } : undefined,
   };
+}
+
+/** 卸载后的预览是否比原文更短；结果路径长度固定（res_ + 32 位十六进制 + .txt）。 */
+function offloadSavesSpace(service: ToolResultService, text: string): boolean {
+  const placeholder = join(service.resultDir, `res_${"0".repeat(32)}.txt`);
+  return buildPreview(text, { path: placeholder }).length < text.length;
 }
 
 function offloadItem(service: ToolResultService, entry: EnforcedItem, options: EnforceOptions): void {
@@ -1232,6 +1240,11 @@ export function createReadResultTool(service: ToolResultService): ToolRegistrati
         if (firstLineBytes > READ_PAGE_BYTES || charOffset > 0) {
           const lineText = await readLineText(reader, context, startLine - 1);
           if (lineText === undefined) return readFailure("结果文件无法读取指定行。");
+          if (charOffset >= lineText.length) {
+            return readFailure(
+              `char_offset ${charOffset} 超出第 ${startLine} 行长度（该行共 ${lineText.length} 字符）。`,
+            );
+          }
           const slice = lineText.slice(charOffset);
           const fitted = fitReadPage({
             text: slice,
