@@ -1541,6 +1541,69 @@ export async function handleAfterTools(
   }
 }
 
+/** 按已持久化的待补交预览重建上下文替换用的工具结果消息。 */
+function pendingReplacementMessage(record: {
+  callId: string | null;
+  toolName: string | null;
+  text: string;
+  details?: unknown;
+}): ToolResultMessage {
+  return {
+    role: "toolResult",
+    toolCallId: record.callId ?? "",
+    toolName: record.toolName ?? "",
+    content: [{ type: "text", text: record.text }],
+    isError: false,
+    timestamp: 0,
+    ...(record.details === undefined ? {} : { details: record.details }),
+  } as ToolResultMessage;
+}
+
+/**
+ * 补交待恢复的替换记录：提交失败的替换在压缩前等新的提交机会重试，
+ * 成功后实际发出的预览也进入引擎上下文，压缩、占用与下一次请求看到同一内容。
+ */
+export async function retryPendingReplacements(
+  service: ToolResultService,
+  runtime: { conversationId: number; commit: (change: (tx: any) => Promise<undefined>, context: any) => Promise<void> },
+  context: any,
+): Promise<boolean> {
+  const conversationId = String(runtime.conversationId);
+  const pending = service.listPendingReplacements(conversationId);
+  if (pending.length === 0) return false;
+  if (service.simulate.failCommit) return false;
+  const edits: ContextEdit[] = pending.map((record) => ({
+    target: record.entryId as EntryId,
+    action: "replace",
+    messages: [pendingReplacementMessage(record)],
+  }));
+  try {
+    await runtime.commit(async (tx: any) => {
+      await tx.appendEntry(OffloadEntry, Number(runtime.conversationId), {
+        edits,
+        data: {
+          items: pending.map((record) => ({
+            entryId: record.entryId,
+            callId: record.callId ?? "",
+            toolName: record.toolName ?? "",
+            action: "shorten" as const,
+            chars: record.text.length,
+          })),
+        },
+      });
+      return undefined;
+    }, context);
+  } catch {
+    // 仍无法提交：保留待补交记录，由压缩前的判定阻止把原文交给摘要模型。
+    return false;
+  }
+  service.clearPendingReplacements(
+    conversationId,
+    pending.map((record) => record.entryId),
+  );
+  return true;
+}
+
 /** 带详情的工具结果文本替换（回读页需要同时更新结构化游标）。 */
 function withDetailsText(message: ToolResultMessage, text: string, details?: unknown): ToolResultMessage {
   const updated = withText(message, text) as any;
