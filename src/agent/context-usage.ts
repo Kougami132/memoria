@@ -17,7 +17,7 @@ import {
 import type { CompactionRecord, ContextUsage } from "../../shared/context-usage.ts";
 
 /** 对齐 pi-durable 1.1 的 estimateContext。摘要之前的请求没有携带新摘要，不能当作基准。 */
-function usedTokens(view: ContextView): number {
+export function usedTokens(view: ContextView): number {
   const headId = view.head?.id ?? -Infinity;
   for (let i = view.entries.length - 1; i >= 0; i--) {
     if (view.entries[i].id <= headId) break;
@@ -105,8 +105,16 @@ export class ContextUsageReader {
       { conversationId, kind, order: "descending" }, 1, undefined, ctx,
     )).items[0];
     if (!reading.tail) return { status: "idle" };
+    const generationTask = await latest(GenerationTask.definition.name);
+    // 工具结果卸载后仍放不下必要提示时，生成任务以明确原因暂停。
+    if (failed(generationTask?.state.outcome)) {
+      const detail = generationTask?.state.outcome?.error?.detail as any;
+      if (reason(detail) === "tool_result_pause" && typeof detail?.message === "string") {
+        return { status: "blocked", error: detail.message };
+      }
+    }
     // 没有可切分历史或压缩后再次溢出时，引擎不会再创建压缩任务。等待生成最终失败后才提示恢复。
-    if (reading.overflow && failed((await latest(GenerationTask.definition.name))?.state.outcome)) {
+    if (reading.overflow && failed(generationTask?.state.outcome)) {
       return { status: "blocked", error: "上下文超出模型窗口，无法通过自动压缩继续生成。请缩短输入或切换到窗口更大的模型。" };
     }
     const task = await latest(CompactionTask.definition.name);

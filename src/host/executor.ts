@@ -29,6 +29,8 @@ export interface HostExecutionOutput {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** 输出采集触达 256 KiB 上限。 */
+  truncated?: boolean;
 }
 
 /** SSH 接收层字节硬上限：超出即截断并关闭流，杜绝大文件 cat 撑爆内存。 */
@@ -89,14 +91,56 @@ export function redactHostOutput(text: string | null | undefined): string {
     "$1=[REDACTED]",
   );
 
-  // URI 内嵌密码：`scheme://user:password@host`
+  // URI 内嵌密码：`scheme://user:password@host`（限定 scheme 长度，避免长串字母数字上的回溯）
   out = out.replace(
-    /([A-Za-z][A-Za-z0-9+.-]*:\/\/[^:/@\s]+:)([^@\s/]+)(@)/g,
+    /([A-Za-z][A-Za-z0-9+.-]{0,30}:\/\/[^:/@\s]+:)([^@\s/]+)(@)/g,
     "$1[REDACTED]$3",
   );
 
   // Authorization: Bearer <token>
   out = out.replace(/(Authorization\s*:\s*Bearer\s+)(\S+)/gi, "$1[REDACTED]");
+
+  return out;
+}
+
+/**
+ * 采集在敏感字段中途结束时，结束标记缺失使整块规则失效。
+ * 此处遮蔽或省略未完整采集的敏感片段，绝不依赖结束标记。
+ * 截断提示只是工具输出文字，不能当作可信边界：按提示分段处理每一段。
+ */
+export function redactIncompleteSecrets(text: string | null | undefined): string {
+  if (!text) return "";
+  const NOTE_RE = /(\n*\.\.\. \[Output truncated at \d+ bytes\] \.\.\.)/g;
+  const parts = text.split(NOTE_RE);
+  return parts
+    .map((part, index) => (index % 2 === 1 ? part : redactIncompleteSegment(part)))
+    .join("");
+}
+
+function redactIncompleteSegment(text: string): string {
+  if (!text) return "";
+  let out = text;
+
+  // 1) 未闭合的私钥块：从最后一个 BEGIN 起整段省略。
+  const begin = out.lastIndexOf("-----BEGIN ");
+  if (begin >= 0) {
+    const rest = out.slice(begin);
+    if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(rest) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(rest)) {
+      out = `${out.slice(0, begin)}[已省略未完整采集的私钥内容]`;
+    }
+  }
+
+  // 2) 末尾未闭合的 JSON 密钥字段：`"password": "...`
+  out = out.replace(
+    /("[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|AUTH_TOKEN|BEARER_TOKEN)[A-Za-z0-9_]*"\s*:\s*")[^"\\]*$/i,
+    '$1[REDACTED]',
+  );
+
+  // 3) 末尾未闭合的赋值密钥字段：`DB_PASSWORD=...` / `API_KEY='...`
+  out = out.replace(
+    /(\b[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|AUTH_TOKEN|BEARER_TOKEN)[A-Za-z0-9_]*\s*=\s*)("?)([^"\s;&|]*)$/i,
+    "$1$2[REDACTED]",
+  );
 
   return out;
 }
@@ -376,6 +420,7 @@ export async function executeSshCommand(
             exitCode: typeof code === "number" ? code : signal ? 128 : 0,
             stdout,
             stderr,
+            ...(truncated ? { truncated: true } : {}),
           });
         });
         stream.on("error", (streamErr: Error) => {
@@ -783,8 +828,17 @@ export class HostManager {
    * 主机输出统一脱敏出口：先跑既有输出凭据脱敏规则（URI 内嵌密码等），
    * 再按 `hosts` 表登记记录做主机连接标识脱敏。
    */
-  redactOutput(text: string | null | undefined): string {
-    return redactHostEndpoints(redactHostOutput(text), this.collectEndpointTargets());
+  redactOutput(text: string | null | undefined, truncated = false): string {
+    const redacted = redactHostEndpoints(redactHostOutput(text), this.collectEndpointTargets());
+    return truncated ? redactIncompleteSecrets(redacted) : redacted;
+  }
+
+  /** 标准输出与错误输出各自脱敏后再合并：一个流的截断提示不能充当另一个流的可信边界。 */
+  private combineStreams(res: HostExecutionOutput, truncated: boolean): string {
+    const parts = [res.stdout, res.stderr]
+      .filter((part): part is string => Boolean(part))
+      .map((part) => this.redactOutput(part, truncated));
+    return parts.join("\n").trim();
   }
 
   private hostTimeoutMs(host: { timeout_seconds?: number }): number {
@@ -795,7 +849,7 @@ export class HostManager {
   async runOnHost(
     hostId: string,
     command: string,
-  ): Promise<{ exitCode: number; output: string }> {
+  ): Promise<{ exitCode: number; output: string; truncated?: boolean }> {
     const host = this.getDecryptedHost(hostId);
     if (!host) {
       throw new Error(`Host ${hostId} not found`);
@@ -807,14 +861,14 @@ export class HostManager {
 
     if (this.customRunner) {
       const res = await this.customRunner(host, finalCmd);
-      const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-      return { exitCode: res.exitCode, output: this.redactOutput(combined) };
+      const truncated = res.truncated === true;
+      return { exitCode: res.exitCode, output: this.combineStreams(res, truncated), ...(truncated ? { truncated: true } : {}) };
     }
 
     try {
       const res = await executeSshCommand(host, finalCmd, this.hostTimeoutMs(host));
-      const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-      return { exitCode: res.exitCode, output: this.redactOutput(combined) };
+      const truncated = res.truncated === true;
+      return { exitCode: res.exitCode, output: this.combineStreams(res, truncated), ...(truncated ? { truncated: true } : {}) };
     } catch (err: any) {
       return { exitCode: 255, output: this.redactOutput(err?.message || String(err)) };
     }

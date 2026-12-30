@@ -890,6 +890,71 @@ export async function* streamAgentChat(
   const contextMessages: Array<Record<string, unknown>> = []
   const seenEntryIds = new Set<number | string>()
   const seenToolResultCallIds = new Set<string>()
+  // 上下文替换（如整轮卸载的 ContextEdit）：按条目记录可回改的位置与对应工具调用。
+  const contextIndexByEntry = new Map<number, number>()
+  const callByEntry = new Map<number, string>()
+  const toolOutputByCall = new Map<string, string>()
+
+  const pushContext = (entry: any, msg: Record<string, unknown> | null) => {
+    if (!msg) return
+    const index = contextMessages.length
+    contextMessages.push(msg)
+    if (entry?.id === undefined) return
+    const entryId = Number(entry.id)
+    contextIndexByEntry.set(entryId, index)
+    if (entry.kind === 'pi.tool-result') {
+      const callId = entry.model?.[0]?.toolCallId
+      if (callId) {
+        callByEntry.set(entryId, String(callId))
+        toolOutputByCall.set(String(callId), String((msg as any).content ?? ''))
+      }
+    }
+  }
+
+  const editText = (edit: any): string => {
+    const msg = edit?.messages?.[0]
+    if (!msg) return ''
+    const content = msg.content
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return ''
+    return content
+      .filter((block: any) => block?.type === 'text')
+      .map((block: any) => block.text)
+      .join('\n')
+  }
+
+  /** 应用一条上下文替换记录，返回需要刷新的工具 span 事件。 */
+  const applyEntryEdits = (entry: any): any[] => {
+    const updates: any[] = []
+    if (!Array.isArray(entry?.edits)) return updates
+    for (const edit of entry.edits) {
+      const target = Number(edit?.target)
+      const effective = edit?.action === 'omit' ? '' : editText(edit)
+      const index = contextIndexByEntry.get(target)
+      if (index !== undefined) {
+        contextMessages[index] = { ...contextMessages[index], content: effective }
+      }
+      const callId = callByEntry.get(target)
+      if (!callId) continue
+      const original = toolOutputByCall.get(callId)
+      toolOutputByCall.set(callId, effective)
+      updates.push({
+        type: 'trace_span',
+        phase: 'end',
+        span: {
+          id: callId,
+          type: 'tool',
+          data: {
+            output: effective,
+            ...(original !== undefined && original !== effective
+              ? { original_output: original }
+              : {}),
+          },
+        },
+      })
+    }
+    return updates
+  }
 
   try {
     while (true) {
@@ -913,6 +978,9 @@ export async function* streamAgentChat(
             }
             const entries: any[] = Array.isArray(snap?.entries) ? snap.entries : []
             contextMessages.length = 0
+            contextIndexByEntry.clear()
+            callByEntry.clear()
+            toolOutputByCall.clear()
             seenEntryIds.clear()
             seenToolResultCallIds.clear()
             activeGenSpanId = null
@@ -931,8 +999,8 @@ export async function* streamAgentChat(
               if (entry?.kind === 'pi.tool-result' && entry.model?.[0]?.toolCallId) {
                 seenToolResultCallIds.add(entry.model[0].toolCallId)
               }
-              const ctxMsg = extractContextMessageFromEntry(entry)
-              if (ctxMsg) contextMessages.push(ctxMsg)
+              pushContext(entry, extractContextMessageFromEntry(entry))
+              for (const update of applyEntryEdits(entry)) yield update
             }
             if (lastUserIdx < 0 && message) {
               contextMessages.push({ role: 'user', content: message })
@@ -943,9 +1011,10 @@ export async function* streamAgentChat(
               for (let i = lastUserIdx + 1; i < entries.length; i++) {
                 const entry = entries[i]
                 if (entry?.id !== undefined) seenEntryIds.add(entry.id)
+                // 最新一轮里的替换记录同样先于后续生成输入生效。
+                for (const update of applyEntryEdits(entry)) yield update
                 if (entry?.kind === 'pi.system' || entry?.kind === 'pi.user') {
-                  const ctxMsg = extractContextMessageFromEntry(entry)
-                  if (ctxMsg) contextMessages.push(ctxMsg)
+                  pushContext(entry, extractContextMessageFromEntry(entry))
                 } else if (entry?.kind === 'pi.assistant') {
                   const asst = entry.model?.[0]
                   if (!asst || asst.stopReason === 'error') continue
@@ -964,7 +1033,7 @@ export async function* streamAgentChat(
                     ),
                   }
                   const asstCtx = extractContextMessageFromEntry(entry)
-                  if (asstCtx) contextMessages.push(asstCtx)
+                  pushContext(entry, asstCtx)
                   const blocks = Array.isArray(asst.content) ? asst.content : []
                   for (const b of blocks) {
                     if (b.type === 'toolCall') {
@@ -994,7 +1063,7 @@ export async function* streamAgentChat(
                   endedToolIds.add(toolMsg.toolCallId)
                   if (toolMsg.toolCallId) seenToolResultCallIds.add(toolMsg.toolCallId)
                   const toolCtx = extractContextMessageFromEntry(entry)
-                  if (toolCtx) contextMessages.push(toolCtx)
+                  pushContext(entry, toolCtx)
                   const roleMeta = resolveToolAgentMeta(toolMsg.toolName)
                   const outText = Array.isArray(toolMsg.content)
                     ? toolMsg.content
@@ -1218,14 +1287,17 @@ export async function* streamAgentChat(
               }
             }
             yield* text.reconcile()
+          } else if (ev.type === 'entry_appended') {
+            for (const update of applyEntryEdits(ev.entry)) yield update
           } else if (ev.type === 'message_end') {
             const entry = ev.entry
+            for (const update of applyEntryEdits(entry)) yield update
             if (entry?.kind === 'pi.system' || entry?.kind === 'pi.user') {
               if (entry.id === undefined || !seenEntryIds.has(entry.id)) {
                 if (entry.id !== undefined) seenEntryIds.add(entry.id)
                 const ctxMsg = extractContextMessageFromEntry(entry)
                 if (ctxMsg) {
-                  contextMessages.push(ctxMsg)
+                  pushContext(entry, ctxMsg)
                   if (activeGenSpanId) {
                     const liveOut = text.currentTurnOutput()
                     yield {
@@ -1254,8 +1326,7 @@ export async function* streamAgentChat(
               if (callId && !seenToolResultCallIds.has(callId)) {
                 seenToolResultCallIds.add(callId)
                 if (entry.id !== undefined) seenEntryIds.add(entry.id)
-                const toolCtx = extractContextMessageFromEntry(entry)
-                if (toolCtx) contextMessages.push(toolCtx)
+                pushContext(entry, extractContextMessageFromEntry(entry))
               }
             } else {
               const endedMsg = entry?.model?.[0]
@@ -1280,7 +1351,7 @@ export async function* streamAgentChat(
                   ),
                 }
                 const asstCtx = extractContextMessageFromEntry(entry)
-                if (asstCtx) contextMessages.push(asstCtx)
+                pushContext(entry, asstCtx)
               }
             }
           } else if (ev.type === 'tool_execution_start') {
@@ -1332,8 +1403,7 @@ export async function* streamAgentChat(
             if (ev.entry && ev.toolCallId && !seenToolResultCallIds.has(ev.toolCallId)) {
               seenToolResultCallIds.add(ev.toolCallId)
               if (ev.entry.id !== undefined) seenEntryIds.add(ev.entry.id)
-              const toolCtx = extractContextMessageFromEntry(ev.entry)
-              if (toolCtx) contextMessages.push(toolCtx)
+              pushContext(ev.entry, extractContextMessageFromEntry(ev.entry))
             }
             const durationMs =
               typeof toolMsg?.durationMs === 'number'

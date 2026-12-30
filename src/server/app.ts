@@ -36,10 +36,70 @@ import { browseLocalPath, normalizeWebdavPath, WebDAVVaultConnector } from "../v
 const LOG_TAIL_BUFFER_BYTES = 512 * 1024;
 
 /** 摘要是模型输入，不能作为普通用户消息或原始错误下发。 */
-function clientSnapshot(snapshot: SnapshotEvent) {
+function clientSnapshot(
+  snapshot: SnapshotEvent,
+  pendingReplacements: ReadonlyArray<{
+    entryId: number;
+    callId?: string | null;
+    toolName?: string | null;
+    text: string;
+    details?: unknown;
+  }> = [],
+) {
+  const entries: any[] = snapshot.entries.filter((entry) => !CompactionEntry.is(entry));
+  if (pendingReplacements.length > 0) {
+    // 尚未补交的上下文替换：作为替换记录接在目标条目之后，使 Web 轨迹与实际发给模型的预览一致。
+    const byEntryId = new Map<number, any[]>();
+    for (const pending of pendingReplacements) {
+      const entryId = Number(pending.entryId);
+      if (!entries.some((entry) => Number(entry.id) === entryId)) continue;
+      const list = byEntryId.get(entryId) ?? [];
+      list.push({
+        id: `pending_replacement_${entryId}`,
+        kind: "memoria.offload",
+        edits: [
+          {
+            target: entryId,
+            action: "replace",
+            messages: [
+              {
+                role: "toolResult",
+                toolCallId: pending.callId ?? "",
+                toolName: pending.toolName ?? "",
+                content: [{ type: "text", text: pending.text }],
+                ...(pending.details === undefined ? {} : { details: pending.details }),
+                isError: false,
+                timestamp: 0,
+              },
+            ],
+          },
+        ],
+        data: {
+          items: [
+            {
+              entryId,
+              callId: pending.callId ?? null,
+              toolName: pending.toolName ?? null,
+              action: "replace",
+              chars: pending.text.length,
+            },
+          ],
+        },
+      });
+      byEntryId.set(entryId, list);
+    }
+    const ordered: any[] = [];
+    for (const entry of entries) {
+      ordered.push(entry);
+      const extra = byEntryId.get(Number(entry.id));
+      if (extra) ordered.push(...extra);
+    }
+    entries.length = 0;
+    entries.push(...ordered);
+  }
   return {
     ...snapshot,
-    entries: snapshot.entries.filter((entry) => !CompactionEntry.is(entry)),
+    entries,
     compactions: snapshot.compactions.map(({ retry: _retry, ...status }) => status),
   };
 }
@@ -614,8 +674,7 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     const id = c.req.param("id");
     const existing = db.getConversation(id);
     if (!existing) return c.json({ detail: "Conversation not found" }, 404);
-    await runtime.abortConversation(id).catch(() => {});
-    db.deleteConversation(id);
+    await runtime.deleteConversation(id);
     return c.body(null, 204);
   };
   app.delete("/api/conversations/:id", deleteConversationHandler);
@@ -724,7 +783,10 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
         data: JSON.stringify({
           type: "snapshot",
           conversation: await runtime.withContextUsage(summary, false),
-          snapshot: clientSnapshot(snapshot),
+          snapshot: clientSnapshot(
+            snapshot,
+            runtime.toolResults.listPendingReplacements(String(summary.durableId)),
+          ),
         }),
       });
       await writeSnapshot(snap);
@@ -851,10 +913,8 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
     const existing = db.getConversation(id);
     if (!existing) return c.json({ detail: "Conversation not found" }, 404);
     const body = await c.req.json().catch(() => ({}));
-    const conv = await runtime.harness.conversation(existing.durableId as any, BACKGROUND_CONTEXT);
-    if (!conv) return c.json({ detail: "Conversation not found" }, 404);
-    await conv.reset(body.handoff, BACKGROUND_CONTEXT);
-    await runtime.clearConversationDynamicGrants(id, BACKGROUND_CONTEXT);
+    const ok = await runtime.resetConversation(id, body.handoff, BACKGROUND_CONTEXT);
+    if (!ok) return c.json({ detail: "Conversation not found" }, 404);
     return c.json({ ok: true });
   });
 

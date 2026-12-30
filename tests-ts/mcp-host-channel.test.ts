@@ -1062,3 +1062,59 @@ describe("工单02：全链路双层脱敏与主机操作审计落库", () => {
   });
 });
 
+
+// 工单 02 回归：内置智能体的工具结果卸载不改变外部 MCP 主机通道的清单、截断与审计约定。
+describe("工单02回归：MCP 主机通道不返回结果路径", () => {
+  let scenario: McpScenario;
+  let token: string;
+  let host: any;
+
+  beforeEach(async () => {
+    scenario = await createMcpScenario();
+    host = await createHost(scenario, {
+      name: "prod-mcp",
+      host: "203.0.113.40",
+      username: "ops",
+      security_profile: "autonomous",
+    });
+    const cred = await createCredential(scenario, { name: "codex-mcp", scope_mode: "all" });
+    token = cred.json.token;
+  });
+
+  afterEach(async () => {
+    await scenario?.runtime.close();
+  });
+
+  it("工具清单保持原样，超长输出仍按原上限截断且不出现卸载路径", async () => {
+    const listed = await mcpRequest(scenario, token, {
+      jsonrpc: "2.0",
+      id: "tools_list",
+      method: "tools/list",
+      params: {},
+    });
+    expect(listed.status).toBe(200);
+    const names = (listed.json.result?.tools ?? []).map((tool: any) => tool.name).sort();
+    expect(names).toEqual(["host_exec", "host_read_log", "list_hosts"]);
+
+    scenario.setRunner(async () => ({
+      exitCode: 0,
+      stdout: `MCP开头${"Q".repeat(MAX_OUTPUT_CHARS + 5_000)}MCP结尾`,
+      stderr: "",
+    }));
+    const res = await callTool(scenario, token, "host_exec", {
+      host_id: host.id,
+      command: "cat /var/log/app.log",
+    }, "mcp_long");
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain("MCP开头");
+    expect(res.text).not.toContain("MCP结尾");
+    expect(res.text).toContain("characters omitted] ...");
+    expect(res.text).not.toContain("[工具结果已卸载]");
+    expect(res.text).not.toContain("read_tool_result");
+    expect(res.text).not.toContain("res_");
+    expect(scenario.executed).toHaveLength(1);
+
+    const audit = scenario.db.listHostAuditLogs({ channel: "mcp", limit: 5 }).items[0];
+    expect(audit.output_preview?.length ?? 0).toBeLessThanOrEqual(MAX_OUTPUT_CHARS + 100);
+  });
+});

@@ -131,6 +131,8 @@ const DISCOVERY_TOOLS = [
   "delegate_subagent",
   "list_hosts",
   "list_knowledge_bases",
+  // ADR-0016：受限结果回读工具在主、子会话共有的基础扩展上，不预注任何资源实例。
+  "read_tool_result",
 ];
 
 describe("工单01：Level 0 零预注", () => {
