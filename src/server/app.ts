@@ -26,6 +26,7 @@ import { resolveEmbeddingEndpoint } from "../rag/embedder.ts";
 import { maskSecret, type AppDatabase } from "../db/database.ts";
 import { createLogger, resolveLogPath } from "../logging.ts";
 import type { MemoriaAgentRuntime } from "../agent/runtime.ts";
+import { pendingReplacementMessage, type PendingReplacement } from "../agent/tool-results.ts";
 import {
   generateMcpToken,
   handleMcpRequest,
@@ -38,13 +39,7 @@ const LOG_TAIL_BUFFER_BYTES = 512 * 1024;
 /** 摘要是模型输入，不能作为普通用户消息或原始错误下发。 */
 function clientSnapshot(
   snapshot: SnapshotEvent,
-  pendingReplacements: ReadonlyArray<{
-    entryId: number;
-    callId?: string | null;
-    toolName?: string | null;
-    text: string;
-    details?: unknown;
-  }> = [],
+  pendingReplacements: readonly PendingReplacement[] = [],
 ) {
   const entries: any[] = snapshot.entries.filter((entry) => !CompactionEntry.is(entry));
   if (pendingReplacements.length > 0) {
@@ -61,17 +56,7 @@ function clientSnapshot(
           {
             target: entryId,
             action: "replace",
-            messages: [
-              {
-                role: "toolResult",
-                toolCallId: pending.callId ?? "",
-                toolName: pending.toolName ?? "",
-                content: [{ type: "text", text: pending.text }],
-                ...(pending.details === undefined ? {} : { details: pending.details }),
-                isError: false,
-                timestamp: 0,
-              },
-            ],
+            messages: [pendingReplacementMessage(pending)],
           },
         ],
         data: {
@@ -80,7 +65,7 @@ function clientSnapshot(
               entryId,
               callId: pending.callId ?? null,
               toolName: pending.toolName ?? null,
-              action: "replace",
+              action: pending.action ?? "shorten",
               chars: pending.text.length,
             },
           ],

@@ -69,63 +69,6 @@ async function failPaused(runtime: any, text: string, context: any): Promise<voi
   }, context);
 }
 
-// 调度器通过任务对象的引用判断定义是否被替换，所有快照必须复用同一对象。
-const generation = GenerationTask.definition;
-const adaptiveGeneration: typeof GenerationTask = defineTask({
-  ...generation,
-  phases: {
-    ...generation.phases,
-    async prepare(task, runtime, context) {
-      const { model } = await runtime.agent(context);
-      return generation.phases.prepare(task, withPolicy(runtime, model), context);
-    },
-    // 同步或延迟响应都可能报告溢出，沿用本次请求固定的模型。
-    async request(task, runtime, context) {
-      const ref = task.state.checkpoint.model;
-      if (checkPause) {
-        try {
-          // 此时阈值压缩已完成，按最新有效上下文重算。
-          const view = await runtime.context(runtime.conversationId, context);
-          const model = runtime.models.getModel(ref.provider, ref.modelId);
-          const reason = checkPause(view, model as any);
-          if (reason) {
-            await failPaused(runtime, reason, context);
-            return;
-          }
-        } catch (error) {
-          if (context.abortSignal?.aborted) throw error;
-          runtime.report(error);
-        }
-      }
-      return generation.phases.request(task, withPolicy(runtime, ref), context);
-    },
-    poll(task, runtime, context) {
-      return generation.phases.poll(task, withPolicy(runtime, task.state.checkpoint.model), context);
-    },
-  },
-});
-
-const compaction = CompactionTask.definition;
-const adaptiveCompaction: typeof CompactionTask = defineTask({
-  ...compaction,
-  phases: {
-    ...compaction.phases,
-    async select(task, runtime, context) {
-      // 提交失败的上下文替换在压缩前先补交：摘要选择与摘要模型都按实际发出的内容展开。
-      if (retryPending) {
-        try {
-          await retryPending(runtime, context);
-        } catch (error) {
-          if (context.abortSignal?.aborted) throw error;
-          runtime.report(error);
-        }
-      }
-      const { model } = await runtime.agent(context);
-      return compaction.phases.select(task, withPolicy(runtime, model), context);
-    },
-  },
-});
-
 export interface PauseCheck {
   (view: { messages: readonly any[] }, model: { contextWindow: number; maxTokens: number } | undefined):
     | string
@@ -137,21 +80,79 @@ export interface PendingRetry {
   (runtime: TaskRuntime<any, any, any, any>, context: any): Promise<boolean>;
 }
 
-let checkPause: PauseCheck | undefined;
-let retryPending: PendingRetry | undefined;
+// 基础任务定义来自 pi-durable；包装定义按注册表创建，钩子随各自运行时独立生效。
+const generation = GenerationTask.definition;
+const compaction = CompactionTask.definition;
 
-const replacements = new Map<string, AnyTask>([
-  [generation.name, adaptiveGeneration],
-  [compaction.name, adaptiveCompaction],
-]);
+/** 为单个运行时注册表创建带自动压缩策略与暂停判定的任务包装。 */
+function createTasks(pause?: PauseCheck, pendingRetry?: PendingRetry): Map<string, AnyTask> {
+  const adaptiveGeneration: typeof GenerationTask = defineTask({
+    ...generation,
+    phases: {
+      ...generation.phases,
+      async prepare(task, runtime, context) {
+        const { model } = await runtime.agent(context);
+        return generation.phases.prepare(task, withPolicy(runtime, model), context);
+      },
+      // 同步或延迟响应都可能报告溢出，沿用本次请求固定的模型。
+      async request(task, runtime, context) {
+        const ref = task.state.checkpoint.model;
+        if (pause) {
+          try {
+            // 此时阈值压缩已完成，按最新有效上下文重算。
+            const view = await runtime.context(runtime.conversationId, context);
+            const model = runtime.models.getModel(ref.provider, ref.modelId);
+            const reason = pause(view, model as any);
+            if (reason) {
+              await failPaused(runtime, reason, context);
+              return;
+            }
+          } catch (error) {
+            if (context.abortSignal?.aborted) throw error;
+            runtime.report(error);
+          }
+        }
+        return generation.phases.request(task, withPolicy(runtime, ref), context);
+      },
+      poll(task, runtime, context) {
+        return generation.phases.poll(task, withPolicy(runtime, task.state.checkpoint.model), context);
+      },
+    },
+  });
+
+  const adaptiveCompaction: typeof CompactionTask = defineTask({
+    ...compaction,
+    phases: {
+      ...compaction.phases,
+      async select(task, runtime, context) {
+        // 提交失败的上下文替换在压缩前先补交：摘要选择与摘要模型都按实际发出的内容展开。
+        if (pendingRetry) {
+          try {
+            await pendingRetry(runtime, context);
+          } catch (error) {
+            if (context.abortSignal?.aborted) throw error;
+            runtime.report(error);
+          }
+        }
+        const { model } = await runtime.agent(context);
+        return compaction.phases.select(task, withPolicy(runtime, model), context);
+      },
+    },
+  });
+
+  // 调度器通过任务对象的引用判断定义是否被替换，同一注册表的每次快照必须复用同一对象。
+  return new Map<string, AnyTask>([
+    [generation.name, adaptiveGeneration],
+    [compaction.name, adaptiveCompaction],
+  ]);
+}
 
 export function withAutomaticCompaction(
   registry: RegistryReader,
   pause?: PauseCheck,
   pendingRetry?: PendingRetry,
 ): RegistryReader {
-  checkPause = pause;
-  retryPending = pendingRetry;
+  const replacements = createTasks(pause, pendingRetry);
   return {
     subscribe: (listener) => registry.subscribe(listener),
     snapshot() {

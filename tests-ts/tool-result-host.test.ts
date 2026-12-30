@@ -24,7 +24,7 @@ interface Setup {
   executed: string[];
 }
 
-async function setup(options: { output?: () => { stdout: string; stderr?: string; exitCode?: number; truncated?: boolean } } = {}) {
+async function setup(options: { output?: () => { stdout: string; stderr?: string; exitCode?: number; truncated?: boolean }; fail?: Error } = {}) {
   const faux = fauxProvider({
     provider: "faux",
     models: [
@@ -41,6 +41,7 @@ async function setup(options: { output?: () => { stdout: string; stderr?: string
     toolResultDir: mkdtempSync(join(tmpdir(), "memoria-host-")),
     hostRunner: async (_host, command) => {
       executed.push(command);
+      if (options.fail) throw options.fail;
       const next = options.output?.() ?? { stdout: "ok" };
       outputs.push(next.stdout);
       return { exitCode: next.exitCode ?? 0, stdout: next.stdout, stderr: next.stderr ?? "", ...(next.truncated ? { truncated: true } : {}) };
@@ -371,6 +372,65 @@ it("stderr 中途截断未闭合私钥块与 stdout 中途截断密钥赋值都�
     const audit = JSON.stringify(runtime.db.listHostAuditLogs({ hostId, limit: 20 }).items);
     expect(audit).not.toContain("SYNTHETIC_STDOUT_TAIL");
     expect(audit).not.toContain("SYNTHETIC_STDERR_TAIL");
+  } finally {
+    await runtime.close();
+  }
+});
+
+// 代码审查回归（工单 02）：敏感内容即使没有结束标记也要遮蔽，且不依赖采集触顶。
+it("未触顶的输出以未闭合敏感片段结尾时，预览、文件、历史与审计都无残留", async () => {
+  const stdout = [
+    "日志开始",
+    ...Array.from({ length: 1_200 }, (_, i) => `第 ${i} 行正常日志`),
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "MIIEowIBAAKCAQEASYSTEM_UNCLOSED_KEY_BODY",
+    '{"password":"SYSTEM_UNCLOSED_JSON_TAIL',
+  ].join("\n");
+  const { runtime, faux, hostId } = await setup({ output: () => ({ stdout }) });
+  try {
+    const conversation = await newConversation(runtime, hostId, "wide");
+    const request = await runToolRound(conversation, faux, {
+      name: "host_exec",
+      arguments: { host_id: hostId, command: "cat /var/log/app.log" },
+    });
+    const text = toolResultText(request);
+    const durableId = durableIdOf(runtime, conversation);
+    const refs = runtime.toolResults.listRefs(durableId);
+    expect(refs).toHaveLength(1);
+    const fileContent = (await import("node:fs")).readFileSync(refs[0].path, "utf8");
+    const history = JSON.stringify(await runtime.getConversationMessages(String(conversation.id)));
+    const audit = JSON.stringify(runtime.db.listHostAuditLogs({ hostId, limit: 20 }).items);
+    for (const leaked of ["SYSTEM_UNCLOSED_KEY_BODY", "SYSTEM_UNCLOSED_JSON_TAIL", "BEGIN RSA PRIVATE KEY"]) {
+      expect(text).not.toContain(leaked);
+      expect(fileContent).not.toContain(leaked);
+      expect(history).not.toContain(leaked);
+      expect(audit).not.toContain(leaked);
+    }
+    // 采集未触顶：不出现“采集已达上限”的说明，但已省略的私钥内容仍明示。
+    expect(text).not.toContain("采集已达上限");
+    expect(text).toContain("已省略未完整采集的私钥内容");
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("主机异常信息中的未闭合敏感片段同样被遮蔽", async () => {
+  const { runtime, faux, hostId } = await setup({
+    fail: new Error(
+      "SSH 通道中断：-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEASYSTEM_ERROR_KEY_BODY",
+    ),
+  });
+  try {
+    const conversation = await newConversation(runtime, hostId);
+    const request = await runToolRound(conversation, faux, {
+      name: "host_exec",
+      arguments: { host_id: hostId, command: "cat /etc/app.env" },
+    });
+    const text = toolResultText(request);
+    expect(text).not.toContain("SYSTEM_ERROR_KEY_BODY");
+    expect(text).toContain("主机命令执行异常");
+    const audit = JSON.stringify(runtime.db.listHostAuditLogs({ hostId, limit: 20 }).items);
+    expect(audit).not.toContain("SYSTEM_ERROR_KEY_BODY");
   } finally {
     await runtime.close();
   }

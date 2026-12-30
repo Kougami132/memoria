@@ -363,6 +363,18 @@ describe("redactHostOutput 既有输出凭据脱敏规则保持不变", () => {
     expect(redactHostOutput("ssh root@203.0.113.9:2222")).toBe("ssh root@203.0.113.9:2222");
     expect(redactHostOutput("PASSWORD=x")).toBe("PASSWORD=[REDACTED]");
   });
+
+  it("任意长度的 URI scheme 内嵌密码都被脱敏", () => {
+    // scheme 末尾超过 30 个非字母字符：收紧 scheme 长度会漏掉这类凭据。
+    const scheme = `abc${"1".repeat(40)}`;
+    expect(redactHostOutput(`${scheme}://user:password@example.com/path`)).toBe(
+      `${scheme}://user:[REDACTED]@example.com/path`,
+    );
+    const longScheme = "x".repeat(40);
+    expect(redactHostOutput(`${longScheme}://user:password@example.com/path`)).toBe(
+      `${longScheme}://user:[REDACTED]@example.com/path`,
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

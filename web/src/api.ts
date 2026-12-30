@@ -18,6 +18,7 @@ import type {
   ModelProviderConfig,
   ThinkingLevel,
 } from '../../shared/types.ts'
+import { contentText } from '../../shared/content-text.ts'
 import type { ContextUsage } from '../../shared/context-usage.ts'
 
 export type {
@@ -911,17 +912,7 @@ export async function* streamAgentChat(
     }
   }
 
-  const editText = (edit: any): string => {
-    const msg = edit?.messages?.[0]
-    if (!msg) return ''
-    const content = msg.content
-    if (typeof content === 'string') return content
-    if (!Array.isArray(content)) return ''
-    return content
-      .filter((block: any) => block?.type === 'text')
-      .map((block: any) => block.text)
-      .join('\n')
-  }
+  const editText = (edit: any): string => contentText(edit?.messages?.[0]?.content, '\n')
 
   /** 应用一条上下文替换记录，返回需要刷新的工具 span 事件。 */
   const applyEntryEdits = (entry: any): any[] => {
