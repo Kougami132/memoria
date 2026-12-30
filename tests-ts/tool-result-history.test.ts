@@ -118,6 +118,12 @@ it("整轮卸载的原始条目仍在历史中，但下一次请求与刷新后�
     // 工具状态、顺序与调用对应关系保留；原始输出与模型输入分开可辨。
     const toolSpans = spans.filter((span) => span.type === "tool");
     expect(toolSpans.map((span) => span.name)).toEqual(["kb_read", "kb_read", "kb_read"]);
+    const inputToolMessages = ((lastGeneration.data as any)?.input ?? []).filter(
+      (message: any) => message?.role === "tool",
+    );
+    expect(inputToolMessages.map((message: any) => message.tool_call_id)).toEqual(
+      toolSpans.map((span) => span.id),
+    );
     expect(toolSpans[0].data?.output).toBe(received[0]);
     expect(String(toolSpans[0].data?.original_output ?? "")).toContain("B".repeat(50_000));
     expect(toolSpans[1].data?.output).toBe(received[1]);
@@ -160,6 +166,141 @@ it("整轮卸载的原始条目仍在历史中，但下一次请求与刷新后�
     const lastAssistant = [...messages].reverse().find((message) => message.role === "assistant")!;
     expect(lastAssistant.content).toContain("诊断完成");
     expect(lastAssistant.content).not.toContain("[工具结果已卸载]");
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("QQ 私聊只投递最终回答文本，不因轨迹重建额外输出工具正文", async () => {
+  const faux = fauxProvider({
+    provider: "faux",
+    models: [{ id: "huge", contextWindow: 256_000, maxTokens: 32_000 }],
+  });
+  const runtime = await MemoriaAgentRuntime.create({
+    dbPath: ":memory:",
+    customProviders: [faux.provider],
+    toolResultDir: mkdtempSync(join(tmpdir(), "memoria-qq-")),
+    hostRunner: async () => ({
+      exitCode: 0,
+      stdout: `日志开头${"F".repeat(12_000)}日志结尾`,
+      stderr: "",
+    }),
+  });
+  try {
+    runtime.db.setSetting("default_provider", "faux");
+    runtime.db.setSetting("llm_model", "huge");
+    runtime.db.setSetting("qq_c2c_enabled", "true");
+    runtime.db.setSetting("qq_allow_unlisted_users", "true");
+    const host = runtime.hostManager.createHost({
+      name: "istore",
+      host: "10.0.0.1",
+      username: "root",
+      auth_type: "password",
+      credential: "secret",
+      security_profile: "autonomous",
+    });
+    await runtime.createConversation({
+      id: "qq_c2c_user_123",
+      channel: "qq",
+      modelProvider: "faux",
+      modelId: "huge",
+      scope: { hostIds: [host.id] },
+    });
+    const seen: string[][] = [];
+    let step = 0;
+    const respond: FauxResponseFactory = ({ messages }) => {
+      seen.push(toolContents(messages as any[]));
+      step++;
+      if (step === 1) {
+        return fauxAssistantMessage(
+          fauxToolCall("host_exec", { host_id: host.id, command: "cat /var/log/app.log" }),
+          { stopReason: "toolUse" },
+        );
+      }
+      return fauxAssistantMessage("日志已定位：末尾的报错来自磁盘写满。");
+    };
+    faux.setResponses(Array.from({ length: 6 }, () => respond));
+
+    const result = await runtime.qqBot.handleInboundMessage({
+      contextType: "c2c",
+      userOpenid: "user_123",
+      content: "检查主机日志",
+      msgId: "qq_1",
+    });
+    expect(result.allowed).toBe(true);
+    // 模型收到的是卸载预览。
+    const received = seen.at(-1)!;
+    expect(received.join("")).toContain("[工具结果已卸载]");
+    expect(received.join("")).not.toContain("F".repeat(2_000));
+    // QQ 只投递回答文本，不带工具正文或卸载预览。
+    const delivered = (result.replies ?? []).join("\n");
+    expect(delivered).toContain("日志已定位");
+    expect(delivered).not.toContain("[工具结果已卸载]");
+    expect(delivered).not.toContain("F".repeat(2_000));
+  } finally {
+    await runtime.close();
+  }
+});
+
+it("子会话替换提交失败时，子会话轨迹同样按实际发出的预览重建", async () => {
+  const { runtime, faux, kbId } = await setup();
+  try {
+    const docs = {
+      a: await ingest(runtime, kbId, `甲${"A".repeat(95_000 - 2)}`, "a.md"),
+      b: await ingest(runtime, kbId, `乙${"C".repeat(70_000 - 2)}`, "b.md"),
+      c: await ingest(runtime, kbId, `丙${"D".repeat(60_000 - 2)}`, "c.md"),
+    };
+    const seen: string[][] = [];
+    let step = 0;
+    const respond: FauxResponseFactory = ({ messages }) => {
+      seen.push(toolContents(messages as any[]));
+      step++;
+      if (step === 1) {
+        return fauxAssistantMessage(fauxToolCall("delegate_subagent", { task: "读取三份日志" }), {
+          stopReason: "toolUse",
+        });
+      }
+      if (step === 2) {
+        return fauxAssistantMessage(
+          [
+            fauxToolCall("kb_read", { doc_id: docs.a, max_chars: 95_000 - 7 }),
+            fauxToolCall("kb_read", { doc_id: docs.b, max_chars: 70_000 - 7 }),
+            fauxToolCall("kb_read", { doc_id: docs.c, max_chars: 60_000 - 7 }),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }
+      if (step === 3) return fauxAssistantMessage("子会话结论：甲日志是关键");
+      return fauxAssistantMessage("最终回答");
+    };
+    faux.setResponses(Array.from({ length: 8 }, () => respond));
+
+    const { conversation, summary } = await runtime.createConversation({
+      modelProvider: "faux",
+      modelId: "huge",
+      scope: { kbIds: [kbId] },
+    });
+    runtime.toolResults.simulate.failCommit = true;
+    const submission = await conversation.submit({ type: "input", content: "排查" }, ctx);
+    await submission.wait(ctx);
+    runtime.toolResults.simulate.failCommit = false;
+
+    // 模型实际收到的子会话请求：最大的那条已经是预览。
+    const childReceived = seen[2];
+    expect(childReceived).toHaveLength(3);
+    expect(childReceived[0]).toContain("[工具结果已卸载]");
+    expect(childReceived.join("")).not.toContain("A".repeat(50_000));
+
+    const messages = (await runtime.getConversationMessages(summary.id))!;
+    const spans = messages.flatMap((message) => message.trace?.spans ?? []);
+    const delegate = spans.find((span) => span.name === "delegate_subagent")!;
+    const childSpans = ((delegate.data as any).details?.spans ?? []) as any[];
+    const childGeneration = childSpans.filter((span) => span.type === "generation").at(-1)!;
+    expect(spanToolContents(childGeneration)).toEqual(childReceived);
+    expect(JSON.stringify(childGeneration)).not.toContain("A".repeat(50_000));
+    const childToolSpans = childSpans.filter((span) => span.type === "tool");
+    expect(childToolSpans[0].data?.output).toBe(childReceived[0]);
+    expect(String(childToolSpans[0].data?.original_output ?? "")).toContain("A".repeat(50_000));
   } finally {
     await runtime.close();
   }

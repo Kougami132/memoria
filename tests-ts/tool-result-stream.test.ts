@@ -184,6 +184,15 @@ async function replaySnapshotWithoutSubmitting(
   expect(snapRes.ok).toBe(true);
   const snapshotText = await snapRes.text();
   expect(snapshotText).toContain("memoria.offload");
+  return replaySnapshotText(app, sessionId, snapshotText);
+}
+
+/** 将给定的真实快照文本交给 streamAgentChat 重放（只模拟提交成功响应）。 */
+async function replaySnapshotText(
+  app: ReturnType<typeof createApp>,
+  sessionId: string,
+  snapshotText: string,
+): Promise<AgentStreamEvent[]> {
   const current = globalThis.fetch;
   globalThis.fetch = (async (input: any, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -204,6 +213,94 @@ async function replaySnapshotWithoutSubmitting(
     globalThis.fetch = current;
   }
 }
+
+/** 只读取事件流开头的快照帧，模拟在途中断线重连。 */
+async function firstSnapshotText(app: ReturnType<typeof createApp>, sessionId: string): Promise<string> {
+  const res = await app.request(`/api/conversations/${sessionId}/events`);
+  expect(res.ok).toBe(true);
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (!buffer.includes("\n\n")) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return buffer;
+}
+
+it("断线重连到在途生成时，快照重建的生成输入与工具输出等于模型实际请求", async () => {
+  const h = await setup();
+  try {
+    const { summary } = await h.runtime.createConversation({
+      modelProvider: "faux",
+      modelId: "huge",
+      scope: { kbIds: [h.kb.id] },
+    });
+    const requests: any[][] = [];
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let step = 0;
+    const respond: FauxResponseFactory = ({ messages }) => {
+      requests.push(messages as any[]);
+      step++;
+      if (step === 1) {
+        return fauxAssistantMessage(
+          h.calls.map((call) => fauxToolCall(call.name, call.arguments)),
+          { stopReason: "toolUse" },
+        );
+      }
+      if (step === 2) return gate.then(() => fauxAssistantMessage("诊断完成"));
+      return fauxAssistantMessage("诊断完成");
+    };
+    h.faux.setResponses(Array.from({ length: 8 }, () => respond));
+
+    const livePromise = collectStream(summary.id, "排查日志");
+    const started = Date.now();
+    while (requests.length < 2 && Date.now() - started < 15000) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    // 工具已结束、下一轮生成在途。
+    expect(requests.length).toBe(2);
+    const actualToolTexts = requests[1]
+      .filter((message: any) => message?.role === "toolResult")
+      .map(messageText);
+    expect(actualToolTexts).toHaveLength(3);
+    expect(actualToolTexts[1]).toContain("工具结果已卸载");
+
+    const snapshotText = await firstSnapshotText(h.app, summary.id);
+    expect(snapshotText).toContain("memoria.offload");
+    release();
+    const live = await livePromise;
+    expect(generationSpans(live).length).toBeGreaterThanOrEqual(2);
+
+    // 重连后的快照轨迹：在途生成的输入与工具输出逐条等于模型当时实际收到的文本。
+    const replayed = await replaySnapshotText(h.app, summary.id, snapshotText);
+    const generations = generationSpans(replayed);
+    expect(generations.length).toBeGreaterThanOrEqual(2);
+    for (const span of generations) {
+      const toolInputs = ((span.data as any)?.input ?? [])
+        .filter((message: any) => message?.role === "tool")
+        .map((message: any) => String(message.content ?? ""));
+      if (toolInputs.length > 0) expect(toolInputs).toEqual(actualToolTexts);
+      expect(JSON.stringify(span.data)).not.toContain("B".repeat(50_000));
+    }
+    const tools = [...lastToolSpansById(toolSpans(replayed)).values()]
+      .map((span) => String(span.data?.output ?? ""))
+      .filter((text) => text.length > 0);
+    expect(tools.sort()).toEqual([...actualToolTexts].sort());
+    expect(tools.join("")).not.toContain("B".repeat(50_000));
+  } finally {
+    h.restoreFetch();
+    await h.runtime.close();
+  }
+});
 
 it("直接重放已完成轮次的真实快照（不新增消息）：生成输入与工具输出逐条等于模型实际收到的文本", async () => {
   const h = await setup();
