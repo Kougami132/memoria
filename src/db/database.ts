@@ -57,6 +57,8 @@ export const DEFAULT_HOST_DANGEROUS_PATTERNS = [
   String.raw`\bfdisk\b`,
   String.raw`\bdd\s+if=.*of=/dev/[a-z0-9]+`,
   String.raw`\b(?:reboot|shutdown|poweroff|init\s+0|init\s+6)\b`,
+  String.raw`\b(?:Restart-Computer|Stop-Computer|Clear-Disk|Format-Volume|diskpart)\b`,
+  String.raw`\bformat(?:\.exe|\.com)?\s+[a-z]:`,
   String.raw`>\s*/dev/(?:sd[a-z]|nvme[0-9]|hd[a-z])`,
   String.raw`\bchmod\s+-[a-zA-Z]*R[a-zA-Z]*\s+[0-7]*777\s+(?:/|/\*)(?:\s|$)`,
   String.raw`\bchown\s+-[a-zA-Z]*R[a-zA-Z]*\s+\S+\s+(?:/|/\*)(?:\s|$)`,

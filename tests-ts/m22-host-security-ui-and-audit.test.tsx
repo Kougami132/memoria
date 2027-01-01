@@ -305,6 +305,20 @@ describe("web/src/lib/host-security.ts 全站唯一安全元数据", () => {
 // Hosts.tsx
 // ------------------------------------------------------------------
 describe("Hosts.tsx 极简主机表单与安全画像", () => {
+  it("主机列表说明 Windows 通过测试连接识别系统，添加时提示使用实际登录账户", async () => {
+    renderAt(
+      <Routes>
+        <Route path="/hosts" element={<Hosts />} />
+      </Routes>,
+      "/hosts",
+    );
+    await flush();
+    expect(container.textContent).toMatch(/Windows.*测试连接.*识别/);
+    click(buttonByText("添加主机"));
+    await flush();
+    expect(container.querySelector("form")?.textContent).toMatch(/Windows.*登录账户/);
+  });
+
   it("仅并排 3 张画像卡片，无 default_cwd / writable_paths / 高级折叠区", async () => {
     renderAt(
       <Routes>

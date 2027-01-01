@@ -151,6 +151,86 @@ describe("只读查询统一 observe 定级", () => {
   });
 });
 
+describe("Windows 主机命令安全裁决", () => {
+  it("Windows 上的简单跨平台工具保留既有查询、动作签名与交互拦截", () => {
+    const guard = new CommandGuard({ osInfo: "Windows", profile: "guarded" });
+    expect(guard.analyze("docker compose ps").verdict).toBe("allow");
+    expect(guard.analyze("git status --short").verdict).toBe("allow");
+    expect(guard.analyze("docker compose restart app")).toMatchObject({
+      verdict: "ask", actionSignature: "docker compose restart *",
+    });
+    expect(guard.analyze("docker logs -f app").reason).toBe("blocked_interactive");
+    expect(guard.analyze("git status & echo text > report.txt")).toMatchObject({
+      verdict: "ask", actionSignature: null,
+    });
+  });
+
+  it("Windows 关机、重启与磁盘破坏操作遵循默认红线，普通服务重启仍按画像裁决", () => {
+    const guard = new CommandGuard({ osInfo: "Windows", profile: "autonomous" });
+    for (const command of [
+      "Restart-Computer -Force", "Stop-Computer", "Clear-Disk -Number 1", "Format-Volume -DriveLetter D",
+      "diskpart.exe", "format D: /q", 'powershell -Command "Restart-Computer"',
+    ]) {
+      expect(guard.analyze(command), command).toMatchObject({
+        riskTier: "forbidden", reason: "blocked_forbidden", verdict: "deny",
+      });
+    }
+    expect(guard.analyze("Restart-Service sshd").verdict).toBe("allow");
+  });
+
+  it("只对明确的 PowerShell 诊断查询免审，脚本、写入和含义不明确的别名仍需审批", () => {
+    const guard = new CommandGuard({ osInfo: "Microsoft Windows NT 10.0.20348.0", profile: "guarded" });
+    for (const command of [
+      "Get-ComputerInfo", "Get-NetIPAddress", "Get-Disk", "Get-Volume", "Get-Location",
+      "Get-ChildItem 'C:\\Program Files'", "Get-Content -LiteralPath 'D:\\日志\\app.log' -Tail 10",
+      'powershell -NoProfile -Command "Get-Process"', "Get-Service -Name sshd",
+    ]) {
+      expect(guard.analyze(command), command).toMatchObject({ riskTier: "observe", verdict: "allow" });
+    }
+    for (const command of [
+      "sc start sshd", "sc query sshd", "sc.exe stop sshd", "ipconfig /flushdns",
+      "Set-Content app.log text", "tasklist > tasks.txt", "Get-Service | Stop-Service",
+      "Get-Process; Restart-Service sshd", "Get-Content $(Get-Item app.log)", "Get-Unknown",
+      "cmd /c echo update > app.log", "powershell -EncodedCommand QQ==",
+    ]) {
+      expect(guard.analyze(command), command).toMatchObject({
+        riskTier: "mutate", verdict: "ask", actionSignature: null,
+      });
+    }
+  });
+
+  it("Windows 持续输出和等待输入的命令在全权自治下也必须拦截", () => {
+    const guard = new CommandGuard({ osInfo: "Windows_NT", profile: "autonomous" });
+    for (const command of [
+      "PING.EXE -t localhost", "ping -n 2 -t localhost", "Get-Content C:\\app.log -Wait",
+      'powershell.exe -NoProfile -Command "Get-Content app.log -Wait"', "dir /p", "pause", "cmd.exe",
+      "vim app.log", "tail -f app.log", "docker logs -f app",
+    ]) {
+      expect(guard.analyze(command), command).toMatchObject({ verdict: "deny", reason: "blocked_interactive" });
+    }
+    expect(guard.analyze("ping -n 4 localhost").verdict).toBe("allow");
+    expect(assess("ping -n 4 localhost", "guarded").reason).toBe("blocked_interactive");
+  });
+
+  it("已识别的只读 Windows 主机允许常用的原生诊断查询", () => {
+    const db = new AppDatabase(":memory:");
+    try {
+      const hm = new HostManager(db);
+      const host = hm.createHost({ name: "office", host: "win.example", security_profile: "observe_only" });
+      hm.updateHost(host.id, { os_info: "Microsoft Windows [版本 10.0.22631]" });
+      const guard = hm.createGuardForHost(host.id);
+      for (const command of [
+        "cmd /c ver", "systeminfo", "TASKLIST.exe /svc", "ipconfig /all", "netstat -ano",
+        "sc.exe query sshd", "ping -n 4 localhost", "whoami", 'dir "C:\\Program Files"',
+      ]) {
+        expect(guard.analyze(command), command).toMatchObject({ riskTier: "observe", verdict: "allow" });
+      }
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("变更操作统一 mutate 定级", () => {
   const mutateCommands = [
     "echo hi > /tmp/a.log",
@@ -642,6 +722,21 @@ describe("HostManager 画像字段读写与运行时护栏", () => {
       expect(decrypted.timeout_seconds).toBe(45);
       expect(decrypted).not.toHaveProperty("default_cwd");
       expect(hm).not.toHaveProperty("getSensitivePaths");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Windows 命令保留路径、引号和 sudo 原文", async () => {
+    const db = new AppDatabase(":memory:");
+    try {
+      const hm = new HostManager(db, {
+        customRunner: async (_, command) => ({ exitCode: 0, stdout: command, stderr: "" }),
+      });
+      const host = hm.createHost({ name: "office", host: "win.example" });
+      hm.updateHost(host.id, { os_info: "Microsoft Windows [版本 10.0.26100]" });
+      const command = 'sudo cmd /c dir "D:\\Program Files"';
+      expect((await hm.runOnHost(host.id, command)).output).toBe(command);
     } finally {
       db.close();
     }

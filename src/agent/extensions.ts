@@ -24,6 +24,7 @@ import { contentText } from "../../shared/content-text.ts";
 import type { AppDatabase } from "../db/database.ts";
 import type { HostManager } from "../host/executor.ts";
 import { analyzeHostOperation } from "../host/guard.ts";
+import { isWindowsHost, platformLabel, prepareHostLogRead, WINDOWS_HOST_GUIDANCE } from "../host/platform.ts";
 import type { HybridRagPipeline } from "../rag/hybrid-retriever.ts";
 import { MemoriaScopeDoc, type MemoriaScopeDocState } from "./documents.ts";
 import { executeWebSearch, fetchWebPage } from "./web-search.ts";
@@ -533,7 +534,7 @@ export function createMemoriaExtensions(
           // 严格遵循 ADR-0011：连接标识（host / port / username / proxy_url）绝不进入模型上下文。
           const lines = hosts.map(
             (h) =>
-              `- [${h.id}] ${h.name}${h.description ? `: ${h.description}` : ""} (tags=${h.tags.length > 0 ? h.tags.join("/") : "-"}, securityProfile=${normalizeSecurityProfile(h.security_profile)}, activated=${activated.has(h.id) ? "yes" : "no"})`,
+              `- [${h.id}] ${h.name}${platformLabel(h.os_info)}${h.description ? `: ${h.description}` : ""} (tags=${h.tags.length > 0 ? h.tags.join("/") : "-"}, securityProfile=${normalizeSecurityProfile(h.security_profile)}, activated=${activated.has(h.id) ? "yes" : "no"})`,
           );
           return {
             content: [
@@ -574,7 +575,7 @@ export function createMemoriaExtensions(
           const activated = hosts.filter((h) => validation.valid.includes(h.id));
           const lines = activated.map(
             (h) =>
-              `- [${h.id}] ${h.name} (securityProfile=${normalizeSecurityProfile(h.security_profile)})`,
+              `- [${h.id}] ${h.name}${platformLabel(h.os_info)} (securityProfile=${normalizeSecurityProfile(h.security_profile)})`,
           );
           return {
             content: [
@@ -741,12 +742,11 @@ export function createMemoriaExtensions(
     } = resolveHostScopeContext(scope, api.conversationId);
     const grants = (rootScope?.hostDynamicGrants ?? scope?.hostDynamicGrants ?? []) as SessionDynamicGrant[];
     const isChild = rootSummary ? Number(rootSummary.durableId) !== Number(api.conversationId) : false;
-    const commandLabel =
-      kind === "host_read_log"
-        ? `tail -n ${Math.min(500, Math.max(1, args.lines ?? 100))} ${args.path ?? ""}`.trim()
-        : (args.command ?? "");
-
     const targetHost = hostManager.getDecryptedHost(args.host_id);
+    const logRead = kind === "host_read_log"
+      ? prepareHostLogRead(targetHost?.os_info, args.path ?? "", args.lines)
+      : undefined;
+    const commandLabel = logRead?.label ?? args.command ?? "";
     if (!targetHost) {
       db.logHostAudit({
         sessionId: rootId,
@@ -772,6 +772,7 @@ export function createMemoriaExtensions(
       path: args.path,
       host: {
         id: targetHost.id,
+        osInfo: targetHost.os_info,
         securityProfile: targetHost.security_profile,
       },
       dynamicGrants: grants.filter((g) => g.hostId === targetHost.id),
@@ -886,11 +887,7 @@ export function createMemoriaExtensions(
     }
 
     try {
-      const execCommand =
-        kind === "host_read_log"
-          ? `tail -n ${Math.min(500, Math.max(1, args.lines ?? 100))} "${String(args.path ?? "").replace(/(["\\$`])/g, "\\$1")}"`
-          : (args.command ?? "");
-      const res = await hostManager.runOnHost(targetHost.id, execCommand);
+      const res = await hostManager.runOnHost(targetHost.id, logRead?.command ?? commandLabel);
       db.logHostAudit({
         ...auditBase,
         verdict: auditVerdict,
@@ -943,12 +940,16 @@ export function createMemoriaExtensions(
         const hosts = hostManager.listPublicHosts().filter((h) => hostIds.includes(h.id));
         if (hosts.length === 0) return undefined;
         const lines = hosts.map(
-          (h) => `- [${h.id}] ${h.name} (securityProfile=${normalizeSecurityProfile(h.security_profile)})`,
+          (h) => `- [${h.id}] ${h.name}${platformLabel(h.os_info)} (securityProfile=${normalizeSecurityProfile(h.security_profile)})`,
         );
         return [
           "当前会话已激活以下受控主机，可使用 host_exec 与 host_read_log 执行诊断：",
           ...lines,
-          "执行准则：SSH 命令默认在登录用户家目录执行，多项目目录切换请在命令内使用 `cd <目录> && ...`；禁止使用裸 top/less/ping 等交互式命令，请改用批处理写法（如 top -b -n 1、ping -c 4）；需要人工确认的高危操作会进入审批流。",
+          "SSH 命令默认在登录用户家目录执行。按目标系统使用非交互命令，需要人工确认的操作会进入审批流。",
+          ...(hosts.some((h) => isWindowsHost(h.os_info)) ? [WINDOWS_HOST_GUIDANCE] : []),
+          ...(hosts.some((h) => !isWindowsHost(h.os_info))
+            ? ["Linux / Unix 主机可用 `cd <目录> && ...` 切换项目目录。禁止裸 top/less/ping，请用 top -b -n 1、ping -c 4 等批处理写法。"]
+            : []),
         ].join("\n");
       }),
     ],

@@ -9,6 +9,7 @@ import {
 } from "../../shared/types.ts";
 import { DEFAULT_HOST_DANGEROUS_PATTERNS, type AppDatabase } from "../db/database.ts";
 import { decryptSecret, encryptSecret } from "./crypto.ts";
+import { hostPlatform, isWindowsHost } from "./platform.ts";
 import {
   CommandGuard,
   HostApprovalManager,
@@ -45,6 +46,7 @@ const gbkDecoder = new TextDecoder("gbk");
  */
 function decodeHostOutput(bytes: Buffer): string {
   if (bytes.length === 0) return "";
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.toString("utf16le", 2);
   try {
     return utf8FatalDecoder.decode(bytes);
   } catch {
@@ -339,18 +341,68 @@ function clampTimeoutMs(value: number | undefined): number {
   return n;
 }
 
-export async function executeSshCommand(
-  host: {
-    host: string;
-    port: number;
-    username: string;
-    auth_type: "password" | "key";
-    credential?: string;
-    proxy_url?: string;
-  },
+interface SshTarget {
+  host: string;
+  port: number;
+  username: string;
+  auth_type: "password" | "key";
+  credential?: string;
+  proxy_url?: string;
+}
+
+type RunCommand = (command: string) => Promise<HostExecutionOutput>;
+
+const UNIX_VERSION = "uname -sr";
+const WINDOWS_VERSION = "cmd /c ver";
+const POWERSHELL_VERSION = 'powershell.exe -NoProfile -NonInteractive -Command "[Environment]::OSVersion.VersionString"';
+const WINDOWS_SHELL_ERROR = /CommandNotFoundException|不是内部或外部命令|命令提示符|not recognized as an internal/i;
+
+async function probeOperatingSystem(run: RunCommand, previous: string) {
+  const platform = hostPlatform(previous);
+  // 旧版在没有输出时误存了 "Linux"，只有带版本的 Unix 记录才可信。
+  const unixFirst = platform && platform !== "Windows" && /\s\S/.test(previous);
+  const probes = unixFirst ? [UNIX_VERSION, WINDOWS_VERSION] : [WINDOWS_VERSION, UNIX_VERSION];
+  let windows = platform === "Windows";
+  let windowsError = "";
+  let unixError = "";
+  for (const probe of [...probes, POWERSHELL_VERSION]) {
+    if (windows && probe === UNIX_VERSION) continue;
+    if (!windows && probe === POWERSHELL_VERSION) continue;
+    const res = await run(probe).catch((err: unknown) => {
+      // ssh2 用这个错误表示服务端拒绝了该条 exec 请求。认证、代理、断线等错误直接上报。
+      if (err instanceof Error && err.message === "Unable to exec") {
+        return { exitCode: 1, stdout: "", stderr: "SSH 服务端拒绝执行系统探测命令" };
+      }
+      throw err;
+    });
+    const detail = res.stderr.trim() || res.stdout.trim();
+    windows ||= WINDOWS_SHELL_ERROR.test(detail);
+    const lines = res.stdout.split(/\r?\n/).map((line) => line.trim());
+    const osInfo = probe === UNIX_VERSION
+      ? !windows && lines.find((line) => /^(?!uname\b)[a-z][\w.+/-]*\s+\S+/i.test(line))
+      : lines.find(isWindowsHost);
+    if (res.exitCode === 0 && osInfo) return { osInfo, failure: "" };
+    if (probe === UNIX_VERSION) unixError = detail;
+    else windowsError ||= detail;
+  }
+  // 两类探测均失败时，保留目标系统的诊断，不向 Windows 用户展示 uname 错误。
+  return { osInfo: "", failure: windows ? windowsError : unixError || windowsError };
+}
+
+export function executeSshCommand(
+  host: SshTarget,
   command: string,
   timeoutMs = 15000,
 ): Promise<HostExecutionOutput> {
+  return withSshSession(host, timeoutMs, (run) => run(command));
+}
+
+// 同一次连接测试的系统探测共用登录、代理隧道与总超时，每条命令独立收集输出。
+async function withSshSession<T>(
+  host: SshTarget,
+  timeoutMs: number,
+  operation: (run: RunCommand) => Promise<T>,
+): Promise<T> {
   let sock: net.Socket | undefined;
   if (host.proxy_url) {
     sock = await createProxyTunnelSocket(host.proxy_url, host.host, host.port, Math.min(timeoutMs, 5000));
@@ -378,7 +430,7 @@ export async function executeSshCommand(
       }
     };
 
-    const done = (err: Error | null, res?: HostExecutionOutput) => {
+    const done = (err: Error | null, res?: T) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -390,9 +442,9 @@ export async function executeSshCommand(
       done(new Error(`SSH 操作超时 (${timeoutMs}ms)`));
     }, timeoutMs);
 
-    conn.on("ready", () => {
+    const run: RunCommand = (command) => new Promise((resolveCommand, rejectCommand) => {
       conn.exec(command, (err, stream) => {
-        if (err) return done(err);
+        if (err) return rejectCommand(err);
         // 原始字节先落桶，流结束再整体解码：既不会被网络分包切断多字节字符，也留得下 GBK 回退的余地。
         const stdoutChunks: Buffer[] = [];
         const stderrChunks: Buffer[] = [];
@@ -433,17 +485,19 @@ export async function executeSshCommand(
           if (truncated && !stdout.includes("[Output truncated at")) {
             stdout += `\n\n... [Output truncated at ${MAX_STREAM_BYTES} bytes] ...`;
           }
-          done(null, {
+          resolveCommand({
             exitCode: typeof code === "number" ? code : signal ? 128 : 0,
             stdout,
             stderr,
             ...(truncated ? { truncated: true } : {}),
           });
         });
-        stream.on("error", (streamErr: Error) => {
-          done(streamErr);
-        });
+        stream.on("error", rejectCommand);
       });
+    });
+
+    conn.on("ready", () => {
+      if (!settled) operation(run).then((res) => done(null, res), (err) => done(err));
     });
 
     conn.on("error", (err: any) => {
@@ -702,6 +756,8 @@ export class HostManager {
           : "ask_confirmation"
         : legacySecurityMode(nextProfile));
 
+    const targetChanged = (patch.host ?? existing.host) !== existing.host
+      || (patch.port ?? existing.port) !== existing.port;
     const now = new Date().toISOString();
     this.db.raw
       .prepare(
@@ -727,8 +783,8 @@ export class HostManager {
         nextSecMode,
         nextProfile,
         patch.timeout_seconds ?? existing.timeout_seconds,
-        patch.status ?? existing.status,
-        patch.os_info ?? existing.os_info,
+        patch.status ?? (targetChanged ? "inactive" : existing.status),
+        patch.os_info ?? (targetChanged ? "" : existing.os_info),
         now,
         hostId,
       );
@@ -748,31 +804,18 @@ export class HostManager {
       throw new Error(`Host not found: ${hostId}`);
     }
     const start = Date.now();
-    // Linux/macOS 走 `uname -sr`；Windows 没有 uname，回退 `cmd /c ver`（对 cmd / PowerShell 默认 shell 都可用）。
-    const osProbes = ["uname -sr", "cmd /c ver"];
-    const run = (command: string): Promise<HostExecutionOutput> =>
-      this.customRunner ? this.customRunner(host, command) : executeSshCommand(host, command, 8000);
+    const probeSystem = (run: RunCommand) => probeOperatingSystem(run, host.os_info);
 
     try {
-      let failure = "";
-      for (const probe of osProbes) {
-        const res = await run(probe);
-        if (res.exitCode === 0) {
-          const osInfo = res.stdout.trim() || "Linux";
-          const latency = Math.max(1, Date.now() - start);
-          this.updateHost(hostId, { status: "active", os_info: osInfo });
-          return {
-            ok: true,
-            status: "active",
-            latency_ms: latency,
-            os_info: osInfo,
-            message: "连接成功",
-          };
-        }
-        failure = failure || res.stderr.trim() || res.stdout.trim();
-      }
-
+      const runner = this.customRunner;
+      const { osInfo, failure } = runner
+        ? await probeSystem((command) => runner(host, command))
+        : await withSshSession(host, 8000, probeSystem);
       const latency = Math.max(1, Date.now() - start);
+      if (osInfo) {
+        this.updateHost(hostId, { status: "active", os_info: osInfo });
+        return { ok: true, status: "active", latency_ms: latency, os_info: osInfo, message: "连接成功" };
+      }
       this.updateHost(hostId, { status: "error" });
       return {
         ok: false,
@@ -812,6 +855,7 @@ export class HostManager {
     const host = this.getDecryptedHost(hostId);
     const profile: HostSecurityProfile = host?.security_profile ?? "guarded";
     return new CommandGuard({
+      osInfo: host?.os_info,
       securityMode: legacySecurityMode(profile),
       profile,
       dangerousPatterns: this.getDangerousPatterns(),
@@ -872,7 +916,7 @@ export class HostManager {
 
     // SSH 直接在远端登录用户的默认家目录执行；多项目目录切换由命令串内的
     // `cd <项目目录> && ...` 动态完成，不再前置拼接 default_cwd。
-    const finalCmd = ensureNonInteractiveSudo(command);
+    const finalCmd = isWindowsHost(host.os_info) ? command : ensureNonInteractiveSudo(command);
 
     if (this.customRunner) {
       const res = await this.customRunner(host, finalCmd);

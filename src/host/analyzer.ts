@@ -1208,6 +1208,68 @@ export function analyzeCommandRisk(
   return toResult(state);
 }
 
+const WINDOWS_QUERY_CMDLETS = new Set([
+  "get-computerinfo", "get-netipaddress", "get-disk", "get-volume", "get-location",
+  "get-childitem", "get-content", "get-process", "get-service",
+]);
+
+// cmd 和 PowerShell 的转义、别名与 POSIX 不同。只有完整匹配的简单查询才免审，
+// 不按反斜杠转义或剥离执行器，未识别的脚本和复合命令不生成会话授权签名。
+function isWindowsQuery(text: string): boolean {
+  if (!/^[\p{L}\p{N}_ .:/\\*?[\]"'-]+$/u.test(text)) return false;
+  const ps = /^(?:powershell|pwsh)(?:\.exe)?(?: +-(?:NoLogo|NoProfile|NonInteractive))* +-Command +"([^"]+)"$/i.exec(text);
+  const [name, ...args] = (ps?.[1] ?? text).toLowerCase().split(/ +/);
+  if (WINDOWS_QUERY_CMDLETS.has(name)) return true;
+  const cmd = name.replace(/\.exe$/, "");
+  const rest = args.join(" ");
+  switch (cmd) {
+    case "cmd": return /^(?:\/d )?\/c ver$/.test(rest);
+    case "ver":
+    case "hostname":
+    case "systeminfo": return args.length === 0;
+    case "whoami":
+    case "tasklist": return args.every((arg) => /^\/[a-z]+$/.test(arg));
+    case "ipconfig": return !rest || rest === "/all" || rest === "/displaydns";
+    case "netstat": return args.every((arg) => /^-[a-z]+$/.test(arg));
+    case "sc": return name === "sc.exe" && /^(?:query|queryex|qc)(?: |$)/.test(rest);
+    case "ping": return /^-n [1-9]\d* [\w.:-]+$/.test(rest);
+    case "dir":
+    case "type": return true;
+    default: return false;
+  }
+}
+
+export function analyzeWindowsCommandRisk(command: string, forbiddenRegexes: RegExp[]): HostCommandRiskResult {
+  const text = command.trim();
+  // 仅复用不含 Shell 特殊字符的跨平台工具子命令，保留其动作签名。
+  if (/^(?:git|docker|kubectl|pm2|npm|pnpm|yarn)(?: +[\w./:-]+)*$/i.test(text)) {
+    return analyzeCommandRisk(text, forbiddenRegexes);
+  }
+  const state = emptyState(forbiddenRegexes);
+  checkForbidden(command, forbiddenRegexes, state);
+  if (/\bping(?:\.exe)?\b[^|;&\r\n]*\s[-/]t\b/i.test(text)) {
+    state.interactive = { command, guidance: "请去掉持续探测参数，用 ping -n 4 <host> 限定次数" };
+  } else if (/\b(?:Get-Content|gc|cat|type)\b[^|;&\r\n]*\s-w(?:a(?:i(?:t)?)?)?\b/i.test(text)) {
+    state.interactive = { command, guidance: "请去掉 -Wait，使用 Get-Content -Tail 100 或 host_read_log" };
+  } else if (/^(?:cmd|powershell|pwsh)(?:\.exe)?$/i.test(text)
+    || /(?:^|[\s|;&"'])(?:pause|Read-Host|more(?:\.com)?)\b|\bdir\s+[^|;&\r\n]*\/p\b/i.test(text)) {
+    state.interactive = { command, guidance: "请使用非交互命令，避免等待输入或分页" };
+  } else {
+    for (const part of text.split(/[|;&\r\n]+/)) {
+      const [name, ...args] = part.trim().split(/\s+/);
+      const program = name.toLowerCase().replace(/\.exe$/, "");
+      if (program === "ping") continue; // Windows ping 默认只发送四次。
+      state.interactive = detectInteractive([program, ...args]);
+      if (state.interactive) break;
+    }
+  }
+  if (!isWindowsQuery(text)) {
+    bump(state, "mutate");
+    state.unsignedNeeded = true;
+  }
+  return toResult(state);
+}
+
 /** 分析一次 `host_read_log` 目标路径读取风险：默认只读，命中全局红线即为禁令。 */
 export function analyzeReadPathRisk(
   targetPath: string,

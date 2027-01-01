@@ -5,6 +5,8 @@ export const RECOMMENDED_HOST_DANGEROUS_PATTERNS = [
   '\\bfdisk\\b',
   '\\bdd\\s+if=.*of=/dev/[a-z0-9]+',
   '\\b(?:reboot|shutdown|poweroff|init\\s+0|init\\s+6)\\b',
+  '\\b(?:Restart-Computer|Stop-Computer|Clear-Disk|Format-Volume|diskpart)\\b',
+  '\\bformat(?:\\.exe|\\.com)?\\s+[a-z]:',
   '>\\s*/dev/(?:sd[a-z]|nvme[0-9]|hd[a-z])',
   '\\bchmod\\s+-[a-zA-Z]*R[a-zA-Z]*\\s+[0-7]*777\\s+(?:/|/\\*)(?:\\s|$)',
   '\\bchown\\s+-[a-zA-Z]*R[a-zA-Z]*\\s+\\S+\\s+(?:/|/\\*)(?:\\s|$)',

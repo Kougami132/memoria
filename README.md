@@ -26,6 +26,7 @@
   - **多格式解析与 Vault 自动同步**：支持 `.md`、`.markdown`、`.txt`、`.pdf`、`.docx`、`.yaml` 上传解析，以及本地目录 / WebDAV Vault 的 SHA-256 增量同步（内置断连防误删保护阈值）。
 
 - **受控主机 SSH 连接器与持久化审批流**
+  - **Windows 主机**支持使用实际 Windows 账户通过 SSH 登录。保存后点击「测试连接」识别系统，旧主机也可重新测试。内置智能体与 MCP 会据此选择查询规则和日志读取方式。`host_read_log` 使用 Windows PowerShell 读取文件末尾，支持 `C:\Logs\app.log` 等路径。`host_exec` 使用远端默认 Shell，使用 PowerShell 命令时可显式运行 `powershell.exe -NoProfile -NonInteractive -Command "Get-Service"`。
   - **凭据强加密与代理穿透**：主机密码、私钥与含认证的 `proxy_url` 均采用 `node:crypto` PBKDF2 + AES-256-GCM 加密存储，接口脱敏回显（`******`）；支持 `http://`、`https://`、`socks5://`、`socks5h://`（默认远程 DNS `rdns=true`）隧道穿透与分层连通性诊断。
   - **三级安全策略（`CommandGuard`）**：
     - `read_only`（只读安全）：仅允许白名单查询指令（如 `uptime`、`df -h`、`free -m`、`docker ps`），其余直接拦截。

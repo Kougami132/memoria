@@ -471,6 +471,26 @@ describe("controlled_hosts 系统提示词剥离连接三元组", () => {
     await scenario?.runtime.close();
   });
 
+  it("只激活 Windows 主机时按系统给出诊断建议，排除 Unix 专用示例和原始版本回显", async () => {
+    scenario = await createEndpointScenario();
+    const hm = scenario.runtime.hostManager;
+    const host = hm.createHost({ name: "office", host: "203.0.113.77" });
+    hm.updateHost(host.id, { os_info: "Microsoft Windows [版本 10.0.22631]\r\nprivate-banner" });
+    let prompt = "";
+    scenario.faux.setResponses([
+      ((context: any) => {
+        prompt = transcriptText(context);
+        return fauxAssistantMessage([fauxText("已了解主机系统")]);
+      }) as FauxResponseStep,
+    ]);
+    const conv = await submitEndpointPrompt(scenario, [host.id], "查看办公主机");
+    await waitEndpointIdle(scenario, conv.durableId);
+    expect(prompt).toMatch(/office.*Windows/);
+    expect(prompt).toContain("PowerShell");
+    expect(prompt).toContain("ping -n 4");
+    expect(prompt).not.toMatch(/top -b|ping -c|private-banner|203\.0\.113\.77/);
+  });
+
   it("发往模型的系统提示词仅含主机 id / 别名 / 有效画像，绝不含 username、host 与 port", async () => {
     scenario = await createEndpointScenario();
     const host = scenario.runtime.hostManager.createHost({
@@ -513,6 +533,57 @@ describe("host_exec / host_read_log 端到端连接标识脱敏", () => {
 
   afterEach(async () => {
     await scenario?.runtime.close();
+  });
+
+  it("内置智能体用 Windows 的只读查询检查进程", async () => {
+    scenario = await createEndpointScenario();
+    const hm = scenario.runtime.hostManager;
+    const host = hm.createHost({ name: "office", host: "203.0.113.77", security_profile: "observe_only" });
+    hm.updateHost(host.id, { os_info: "Microsoft Windows NT 10.0.20348.0" });
+    const command = "Get-Process -Name sshd";
+    scenario.faux.setResponses([
+      fauxAssistantMessage(
+        [fauxToolCall("host_exec", { host_id: host.id, command }, { id: "winps" })],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxText("已检查进程")]),
+    ]);
+    const conv = await submitEndpointPrompt(scenario, [host.id], "检查 sshd 进程");
+    await waitEndpointIdle(scenario, conv.durableId);
+    expect(scenario.executed).toEqual([command]);
+  });
+
+  it("内置智能体在 Windows 上读取相对路径日志，模型得到脱敏内容和可读的操作记录", async () => {
+    scenario = await createEndpointScenario();
+    const hm = scenario.runtime.hostManager;
+    const host = hm.createHost({ name: "office", host: "203.0.113.77", security_profile: "observe_only" });
+    hm.updateHost(host.id, { os_info: "Microsoft Windows NT 10.0.20348.0" });
+    hm.setCustomRunner(async (_, command) => {
+      if (/^powershell/i.test(command)) {
+        return { exitCode: 0, stdout: "连接 203.0.113.77 失败\r\n", stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "不是内部或外部命令" };
+    });
+    const path = "运行日志\\app.log";
+    let transcript = "";
+    scenario.faux.setResponses([
+      fauxAssistantMessage(
+        [fauxToolCall("host_read_log", { host_id: host.id, path, lines: 5 }, { id: "winlog" })],
+        { stopReason: "toolUse" },
+      ),
+      ((context: any) => {
+        transcript = transcriptText(context);
+        return fauxAssistantMessage([fauxText("已检查日志")]);
+      }) as FauxResponseStep,
+    ]);
+    const conv = await submitEndpointPrompt(scenario, [host.id], "帮我读一下日志");
+    await waitEndpointIdle(scenario, conv.durableId);
+    expect(transcript).toContain("连接 [HOST:office] 失败");
+    expect(transcript).not.toContain("203.0.113.77");
+    expect(scenario.runtime.db.listHostAuditLogs({ hostId: host.id }).items[0]).toMatchObject({
+      command: "Get-Content -LiteralPath '运行日志\\app.log' -Tail 5",
+      verdict: "auto_allowed",
+    });
   });
 
   it("工具输出中的已登记主机、跨主机地址与代理地址在模型上下文与审计预览中均被掩码", async () => {

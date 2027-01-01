@@ -9,6 +9,7 @@ import {
 import type { AppDatabase } from "../db/database.ts";
 import type { HostManager } from "../host/executor.ts";
 import { analyzeHostOperation, truncateHostOutput } from "../host/guard.ts";
+import { isWindowsHost, platformLabel, prepareHostLogRead, WINDOWS_HOST_GUIDANCE } from "../host/platform.ts";
 
 const MCP_TOKEN_PREFIX = "mem_mcp_";
 const MCP_TOKEN_RANDOM_BYTES = 24;
@@ -58,7 +59,7 @@ const MCP_TOOL_DEFINITIONS = [
   {
     name: "list_hosts",
     description:
-      "列出当前外部接入凭证可见的受控主机目录（仅 id / 别名 / 简介 / 标签 / 主机安全画像，绝不包含地址、端口、用户名或代理地址）。当用户未明确指定目标受控主机时先调用本工具并与用户确认。",
+      "列出当前外部接入凭证可见的受控主机目录（仅 id / 别名 / 简介 / 标签 / 主机安全画像 / 已识别的系统类型）。当用户未明确指定目标受控主机时先调用本工具并与用户确认。",
     inputSchema: {
       type: "object",
       properties: {},
@@ -218,11 +219,12 @@ function renderVisibleHosts(ctx: GatewayContext): string {
   // 严格遵循 ADR-0011：host / port / username / proxy_url 绝不进入外部模型上下文。
   const lines = hosts.map(
     (h) =>
-      `- [${h.id}] ${h.name}${h.description ? `: ${h.description}` : ""} (tags=${h.tags.length > 0 ? h.tags.join("/") : "-"}, securityProfile=${normalizeSecurityProfile(h.security_profile)})`,
+      `- [${h.id}] ${h.name}${platformLabel(h.os_info)}${h.description ? `: ${h.description}` : ""} (tags=${h.tags.length > 0 ? h.tags.join("/") : "-"}, securityProfile=${normalizeSecurityProfile(h.security_profile)})`,
   );
   return [
     `当前外部接入凭证（${ctx.credential.name}）可见的受控主机目录（未授权的受控主机不会出现在此目录中）：`,
     ...lines,
+    ...(hosts.some((h) => isWindowsHost(h.os_info)) ? [WINDOWS_HOST_GUIDANCE] : []),
     "",
     HOST_CONFIRM_REMINDER,
   ].join("\n");
@@ -257,15 +259,13 @@ async function runHostTool(
   const sessionId = formatCredentialSessionId(credential);
   const redact = hostManager.redactOutput.bind(hostManager);
 
-  const linesRaw = Number(args.lines);
-  const lines = Number.isFinite(linesRaw)
-    ? Math.min(500, Math.max(1, Math.trunc(linesRaw) || 100))
-    : 100;
   const path = args.path ?? "";
-  const commandLabel = kind === "host_read_log" ? `tail -n ${lines} ${path}`.trim() : (args.command ?? "");
-
   const visibleHosts = resolveCredentialVisibleHosts(hostManager, credential);
   const resolution = resolveTargetHost(visibleHosts, args.hostIdentifier);
+  const logRead = kind === "host_read_log"
+    ? prepareHostLogRead(resolution.ok ? resolution.host.os_info : undefined, path, args.lines)
+    : undefined;
+  const commandLabel = logRead?.label ?? args.command ?? "";
 
   const baseAudit = {
     sessionId,
@@ -322,7 +322,7 @@ async function runHostTool(
     toolName: kind,
     command: kind === "host_exec" ? (args.command ?? "") : undefined,
     path: kind === "host_read_log" ? path : undefined,
-    host: { id: targetHost.id, securityProfile: targetHost.security_profile },
+    host: { id: targetHost.id, securityProfile: targetHost.security_profile, osInfo: targetHost.os_info },
     globalDangerousPatterns: hostManager.getDangerousPatterns(),
   });
 
@@ -368,11 +368,7 @@ async function runHostTool(
   }
 
   try {
-    const execCommand =
-      kind === "host_read_log"
-        ? `tail -n ${lines} "${path.replace(/(["\\$`])/g, "\\$1")}"`
-        : (args.command ?? "");
-    const res = await hostManager.runOnHost(targetHost.id, execCommand);
+    const res = await hostManager.runOnHost(targetHost.id, logRead?.command ?? commandLabel);
     // `runOnHost` 已做脱敏，此处幂等再兜底一次后写入审计预览与返回文本。
     const output = redact(res.output);
     db.logHostAudit({

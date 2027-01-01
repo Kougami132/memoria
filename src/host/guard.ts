@@ -11,8 +11,10 @@ import {
   actionSignatureFromRisk,
   analyzeCommandRisk,
   analyzeReadPathRisk,
+  analyzeWindowsCommandRisk,
   compilePatterns,
 } from "./analyzer.ts";
+import { isWindowsHost } from "./platform.ts";
 
 // 统一对外重导出：保持外部 `import { ... } from "../host/guard.ts"` 零破坏。
 export {
@@ -112,6 +114,7 @@ export class CommandInteractiveBlocked extends CommandSafetyViolation {
 
 export interface HostOperationHostContext {
   id?: string;
+  osInfo?: string;
   securityProfile?: HostSecurityProfile | null;
   security_mode?: HostSecurityMode | null;
   safe_mode?: boolean | null;
@@ -161,7 +164,9 @@ export function analyzeHostOperation(input: AnalyzeHostOperationInput): HostOper
   const riskState =
     input.toolName === "host_read_log"
       ? analyzeReadPathRisk((input.path ?? input.command ?? "").trim(), forbiddenRegexes)
-      : analyzeCommandRisk(input.command ?? "", forbiddenRegexes);
+      : isWindowsHost(host.osInfo)
+        ? analyzeWindowsCommandRisk(input.command ?? "", forbiddenRegexes)
+        : analyzeCommandRisk(input.command ?? "", forbiddenRegexes);
 
   const riskTier = riskState.risk;
   // 直接复用同一份风险分析结果导出签名，避免二次词法扫描导致复合命令误生成宽泛签名。
@@ -215,6 +220,7 @@ export function analyzeHostOperation(input: AnalyzeHostOperationInput): HostOper
 // ------------------------------------------------------------------
 
 export interface CommandGuardOptions {
+  osInfo?: string;
   safeMode?: boolean;
   securityMode?: HostSecurityMode;
   dangerousPatterns?: string[];
@@ -245,6 +251,7 @@ export class CommandGuard {
     this.maxOutputChars = options?.maxOutputChars ?? MAX_OUTPUT_CHARS;
     this.hostContext = {
       id: options?.hostId,
+      osInfo: options?.osInfo,
       securityProfile: options?.profile,
       security_mode: options?.securityMode,
       safe_mode: options?.safeMode,

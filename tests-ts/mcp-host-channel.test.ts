@@ -1,4 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MemoriaAgentRuntime } from "../src/agent/runtime.ts";
 import { AppDatabase } from "../src/db/database.ts";
@@ -763,6 +767,82 @@ describe("工单02：3×3 主机安全画像 × 词法风险矩阵与无交互 F
 
   afterEach(async () => {
     await scenario?.runtime.close();
+  });
+
+  it("MCP 在只读 Windows 主机上允许原生命令和明确的 PowerShell 查询，拒绝变更", async () => {
+    scenario.runtime.hostManager.updateHost(observeHost.id, { os_info: "Microsoft Windows [版本 10.0.22631]" });
+    const query = 'powershell.exe -NoProfile -NonInteractive -Command "Get-Service -Name sshd"';
+    const exec = (command: string) => callTool(scenario, token, "host_exec", { host_id: observeHost.id, command });
+    expect(await exec(query)).toMatchObject({ isError: false, text: `OK: ${query}` });
+    expect((await exec("ipconfig /all")).isError).toBe(false);
+    expect((await exec("ipconfig /release")).isError).toBe(true);
+    expect((await exec("Restart-Service sshd")).isError).toBe(true);
+    expect(scenario.executed).toEqual([query, "ipconfig /all"]);
+  });
+
+  it("主机目录按已探测的系统提示命令用法，原始版本回显不进入 MCP", async () => {
+    const hm = scenario.runtime.hostManager;
+    hm.updateHost(observeHost.id, { os_info: "Microsoft Windows [版本 10.0.22631]\r\nprivate-banner" });
+    hm.updateHost(guardedHost.id, { os_info: "Darwin 24.3.0" });
+    hm.updateHost(autonomousHost.id, { os_info: "Linux 6.1.0" });
+    const directory = await callTool(scenario, token, "list_hosts", {});
+    expect(directory.text).toMatch(/prod-observe.*Windows/);
+    expect(directory.text).toMatch(/prod-guarded.*macOS/);
+    expect(directory.text).toMatch(/lab-autonomous.*Linux/);
+    expect(directory.text).toContain("PowerShell");
+    expect(directory.text).not.toContain("private-banner");
+  });
+
+  // 仅用测试生成的临时路径，让真实 Windows Shell 处理 host_read_log 发出的命令。
+  async function readWindowsLog(
+    filename: string,
+    data: Buffer | string,
+    lines: number,
+    shell: "cmd" | "powershell" = "cmd",
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "memoria-log-"));
+    const path = join(dir, filename);
+    writeFileSync(path, data);
+    try {
+      scenario.setRunner(async (_, command) => {
+        const options = { cwd: dir, encoding: "utf8", timeout: 10000 } as const;
+        const result = shell === "cmd"
+          ? spawnSync(command, { ...options, shell: true })
+          : spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], options);
+        return { exitCode: result.status ?? 1, stdout: result.stdout, stderr: result.stderr };
+      });
+      return await callTool(scenario, token, "host_read_log", { host_id: observeHost.id, path, lines });
+    } finally {
+      unlinkSync(path);
+      rmdirSync(dir);
+    }
+  }
+
+  it.runIf(process.platform === "win32")("Windows 只读主机通过真实 cmd 读取特殊路径的日志末尾并脱敏", async () => {
+    scenario.runtime.hostManager.updateHost(observeHost.id, { os_info: "Microsoft Windows [版本 10.0.22631]" });
+    const log = await readWindowsLog(
+      "中文 [1] O'Brien & $test %PATH%.log",
+      "首行\r\n末尾记录\r\nDB_PASSWORD=testsecret\r\n",
+      2,
+    );
+    expect(log.text.split(/\r?\n/)).toEqual(["末尾记录", "DB_PASSWORD=[REDACTED]"]);
+    expect(log.isError).toBe(false);
+  });
+
+  it.runIf(process.platform === "win32")("中文 Windows 的 GBK 日志读回时保留中文", async (ctx) => {
+    const codePage = spawnSync("powershell.exe", ["-NoProfile", "-Command", "[Text.Encoding]::Default.CodePage"], {
+      encoding: "utf8",
+    });
+    if (codePage.stdout.trim() !== "936") ctx.skip();
+    // “第一行\r\n中文日志\r\n”的 GBK 字节。
+    const gbk = Buffer.from("b5dad2bbd0d00d0ad6d0cec4c8d5d6be0d0a", "hex");
+    expect(await readWindowsLog("app.log", gbk, 1)).toMatchObject({ isError: false, text: "中文日志" });
+  });
+
+  it.runIf(process.platform === "win32")("尚未测试连接时也能在 PowerShell 下按盘符路径读取日志", async () => {
+    const data = Buffer.from("\ufefffirst\r\nlast\r\n", "utf16le");
+    const log = await readWindowsLog("记录 [today] $(test).log", data, 1, "powershell");
+    expect(log).toMatchObject({ isError: false, text: "last" });
   });
 
   it("三档画像的只读查询（host_read_log / 复合只读排障命令）均自动放行并记审计", async () => {

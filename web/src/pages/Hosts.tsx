@@ -209,6 +209,9 @@ function HostForm({
             className="rounded-xl border-border bg-background font-mono text-sm"
             required
           />
+          <p className="text-[11px] text-muted-foreground">
+            Windows 主机请填写实际的 SSH 登录账户，例如 Administrator。
+          </p>
         </div>
 
         <div className="space-y-1.5">
@@ -401,7 +404,7 @@ export default function Hosts() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">主机管理 (SSH Hosts)</h1>
           <p className="text-sm text-muted-foreground mt-1">
-            配置可供对话与 Agent 调用的 Linux / Unix 远程主机，按安全画像设定不可突破的权限上限
+            通过 SSH 管理 Linux、macOS 和 Windows 主机。保存后点击「测试连接」识别系统。
           </p>
         </div>
         <Button
