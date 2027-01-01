@@ -15,6 +15,12 @@
   - **QQ 官方 Bot 私聊通道**：基于官方 WebSocket 网关的纯单人私聊（C2C）接入，具备用户白名单、限流熔断、`/new` 会话切换、自然语言资源选定、实时主机审批推送与 Markdown 分片渲染能力。
   - **MCP 主机通道 (`/mcp`)**：面向外部 Coding Agent 的无状态 Streamable HTTP 受控主机网关（见 `ADR-0013`），以可独立吊销的**外部接入凭证**（Bearer 令牌，仅存 SHA-256 单向哈希）鉴权，直接暴露 `list_hosts` / `host_read_log` / `host_exec` 三原语，不经内置对话大模型中转且不签发 `Mcp-Session-Id`，按主机安全画像裁决并对需人工审批的变更操作即时拒绝。
 
+### Web 对话中的插话
+
+用户发送插话后，当前气泡继续在上方生成，正在执行的工具留在原过程卡中更新。插话立即显示在下方，每条各自标注「等待处理」。如果还没有正文或过程卡，用户消息旁会加上「插话」标识。
+
+当一条插话进入模型上下文时，页面移除它的等待提示，收起上一张过程卡，在这条插话下方显示新的过程和正文。刷新页面或切回会话时，页面从会话记录和待处理队列恢复顺序。回答结束后沿用原有的历史展示，中途说明仍可在相应过程卡中查看。
+
 ---
 
 ## 2. 领域术语表 (Ubiquitous Language)
@@ -28,7 +34,8 @@
 | **模型与思考配置** | `AgentConfig` (`pi.agent`) | 会话级模型选择（Provider + Model ID）、思考深度（`thinkingLevel`: `off`/`low`/`medium`/`high`）与启用扩展列表。 |
 | **领域扩展** | `Extension` | `pi-durable` 的能力模块化单元（包括发现激活扩展、`KnowledgeExtension`、`HostExtension`、`WebExtension`、`SubagentExtension`），封装工具、动态系统提示词切片（`Section`）与拦截钩子（`Hook`）。 |
 | **子智能体委派** | `Subagent` (`delegate_subagent`) | 由当前工具调用任务拥有的隔离子会话（Task-owned Child Conversation），仅继承父会话已激活的资源与执行工具，用于处理多步排障或重度检索并将结论回传主会话。 |
-| **实时操控与追问** | `Steer` / `FollowUp` | 会话运行中提交的指令：`steer` 在当前工具轮次结束后立即插入并修正运行方向；`followUp` 在本轮回答完成后自动启动下一轮。 |
+| **插话纠偏** | `steer` | 用户在回答过程中补充或修正当前任务。若工具执行完后还有下一轮推理，智能体可以从该轮起参考补充内容。若当前回答直接结束，插话留到下一次回答处理。 |
+| **排队追问** | `followUp` | 用户在回答过程中提前提交下一次提问。智能体等当前回答结束后再处理。 |
 | **知识库** | `KnowledgeBase` (`kb`) | 文档逻辑集合，支持 `upload`（手动上传 `.md`/`.txt`/`.pdf`/`.docx`）或 `vault`（绑定外部目录/WebDAV 自动同步）。 |
 | **知识库保险库** | `Vault` | 外部存储源绑定实体（Local 目录或 WebDAV），支持定时 SHA-256 增量扫描与自动重索引。 |
 | **文档与分块** | `Document` / `Chunk` | 知识库中的具体文件与切分片段，在 SQLite 中同时存储 `Float32Array` 向量 BLOB 与 `FTS5` 中文分词全文索引。 |

@@ -270,3 +270,29 @@ export interface SettingsMap {
   web_search_api_key: string;
   web_search_endpoint: string;
 }
+
+/** 统一构造与识别已落盘条目、排队提交及前端乐观态的消息标识。 */
+export const entryMessageId = (entryId: number | string) => `msg_${entryId}`;
+
+export function parseEntryMessageId(id: string): number | undefined {
+  const raw = id.startsWith("msg_") ? id.slice(4) : id;
+  if (!raw.trim()) return undefined;
+  const parsed = Number(raw);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+export const submissionMessageId = (submissionId: number | string) => `user_${submissionId}`;
+
+export function parseSubmissionMessageId(id: string): number | undefined {
+  const match = /^user_(\d+)$/.exec(id);
+  return match ? Number(match[1]) : undefined;
+}
+
+export const sendingMessageId = (token: string) => `sending-${token}`;
+export const isSendingMessageId = (id: string) => id.startsWith("sending-");
+
+export const tempMessageId = (token: number | string = Date.now()) => `temp-${token}`;
+export const isTempMessageId = (id: string) => id.startsWith("temp-");
+
+export const matchesMessageId = (a: string, b: string) =>
+  a === b || entryMessageId(a) === b || a === entryMessageId(b);

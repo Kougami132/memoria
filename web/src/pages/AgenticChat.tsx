@@ -50,9 +50,19 @@ import {
 } from '@/components/MentionAutocompletePopover'
 import { PROFILE_LABEL as HOST_PROFILE_LABEL, resolveHostProfile, riskTierMeta } from '@/lib/host-security'
 import { formatContextWindow } from '@/lib/model-spec'
+import { generateId } from '@/lib/utils'
 import { MarkdownContent } from '@/components/MarkdownContent'
 import { CompactionDivider, CompactionRecovery, ContextDetails, ContextRing } from '@/components/SessionContext'
 import type { CompactionRecord } from '../../../shared/context-usage.ts'
+import {
+  isSendingMessageId,
+  isTempMessageId,
+  matchesMessageId,
+  parseEntryMessageId,
+  sendingMessageId,
+  submissionMessageId,
+  tempMessageId,
+} from '../../../shared/types.ts'
 import {
   ProcessTimeline,
   buildMessageSegments,
@@ -94,6 +104,7 @@ interface HostApprovalPrompt {
 }
 
 interface StreamingAssistantState {
+  inputId?: string
   thought: string
   thoughtExpanded: boolean
   traces: AgentTraceSpan[]
@@ -104,6 +115,16 @@ interface StreamingAssistantState {
   retryStatus?: string
   compacting?: boolean
   error?: string
+}
+
+function startReply(inputId?: string): StreamingAssistantState {
+  return { inputId, thought: '', thoughtExpanded: true, traces: [], answer: '', isStreaming: true, pendingApprovals: [] }
+}
+
+// 一条或多条插话可以排在当前回答之后，不能只检查消息列表的末行。
+function hasActiveReply(messages: Message[]) {
+  return messages.some((m) => m.status === 'streaming' || m.status === 'pending_approval' ||
+    (m.status === 'approved' && !m.content))
 }
 
 /** 一路流式运行只属于它自己的会话：切走时不能继续渲染在别人的会话里。 */
@@ -119,7 +140,7 @@ function withCompactions(messages: Message[], history: CompactionRecord[] = []) 
   const rows: (Message | CompactionRecord)[] = []
   let next = 0
   for (const msg of messages) {
-    const entryId = msg.entry_id ?? Number(msg.id.replace(/^msg_/, ''))
+    const entryId = msg.entry_id ?? parseEntryMessageId(msg.id)
     while (next < history.length && (!entryId || history[next].entryId < entryId)) {
       rows.push(history[next++])
     }
@@ -137,6 +158,8 @@ export function AgenticChat() {
   }, [activeSessionId])
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
+  const [sendError, setSendError] = useState('')
+  const failedSendBySessionRef = useRef<Map<string, { text: string; error: string }>>(new Map())
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
   // 会话 id 未知时（新会话首次提交前）用空串作为归属。
@@ -152,6 +175,8 @@ export function AgenticChat() {
   // 已点击过允许/拒绝的审批 ID：防止轮询在途响应或重复事件把已处理的审批卡片再次弹出来。
   const respondedApprovalIdsRef = useRef<Set<string>>(new Set())
   const abortControllerRef = useRef<AbortController | null>(null)
+  // 插话提交或生效前发出的轮询，不能覆盖之后的用户消息或把等待状态加回来。
+  const messageRevision = useRef(0)
   const currentSendingTextRef = useRef<string>('')
   const currentUserMsgIdRef = useRef<string | null>(null)
   const currentTempUserMsgIdRef = useRef<string | null>(null)
@@ -326,9 +351,17 @@ export function AgenticChat() {
     abortControllerRef.current = null
   }, [])
 
-  // 切换会话时清空草稿并恢复底部跟随，避免把 A 会话没发出去的内容发进 B 会话。
+  // 切换会话时清空草稿并恢复底部跟随，避免把 A 会话没发出去的内容发进 B 会话；若该会话后台提交失败则恢复提示与原文。
   useEffect(() => {
-    setInput('')
+    const pendingFailure = activeSessionId ? failedSendBySessionRef.current.get(activeSessionId) : undefined
+    if (pendingFailure && activeSessionId) {
+      failedSendBySessionRef.current.delete(activeSessionId)
+      setInput(pendingFailure.text)
+      setSendError(pendingFailure.error)
+    } else {
+      setInput('')
+      setSendError('')
+    }
     mention.clearSelected()
     stickToBottomRef.current = true
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -359,6 +392,46 @@ export function AgenticChat() {
       }
     })
 
+  const mergePolledMessages = (prev: Message[], msgs: Message[], targetSessionId: string): Message[] => {
+    if (prev.some((m) => m.status === 'queued' && isSendingMessageId(m.id))) return prev
+    if (
+      msgs.length === 0 &&
+      currentSessionIdRef.current === targetSessionId &&
+      prev.some((m) => isTempMessageId(m.id))
+    ) {
+      return prev
+    }
+    return msgs
+  }
+
+  const pollSessionMessages = async (
+    targetSessionId: string,
+    schedule: (next: () => void, delayMs: number) => void,
+    isActive: () => boolean,
+    refreshUsage = false,
+  ) => {
+    try {
+      const revision = messageRevision.current
+      const rawMsgs = await api.getAgentMessages(targetSessionId)
+      if (!isActive()) return
+      if (revision !== messageRevision.current) {
+        schedule(() => void pollSessionMessages(targetSessionId, schedule, isActive, refreshUsage), 0)
+        return
+      }
+      // 刷新或切回后没有本地事件流，跟随原有消息轮询一起更新占用。
+      if (refreshUsage) {
+        void queryClient.invalidateQueries({ queryKey: ['agent-session', targetSessionId] })
+      }
+      const msgs = sanitizePolledMessages(rawMsgs)
+      setMessages((prev) => mergePolledMessages(prev, msgs, targetSessionId))
+      if (hasActiveReply(msgs)) {
+        schedule(() => void pollSessionMessages(targetSessionId, schedule, isActive, true), 1500)
+      }
+    } catch (err) {
+      console.error('Failed to fetch agent messages:', err)
+    }
+  }
+
   // Load messages for current session & poll if background task is streaming
   useEffect(() => {
     // 切会话先清空：否则上一个会话的消息会一直挂在新会话里，直到自己的 fetch 回来。
@@ -378,36 +451,11 @@ export function AgenticChat() {
       return
     }
     let isMounted = true
-    let pollTimer: any = null
-
-    const fetchAndCheckStatus = async () => {
-      try {
-        const rawMsgs = await api.getAgentMessages(activeSessionId)
-        if (!isMounted) return
-        // 刷新或切回后没有本地事件流，跟随原有消息轮询一起更新占用。
-        if (pollTimer) void queryClient.invalidateQueries({ queryKey: ['agent-session', activeSessionId] })
-        const msgs = sanitizePolledMessages(rawMsgs)
-        setMessages((prev) => {
-          if (
-            msgs.length === 0 &&
-            currentSessionIdRef.current === activeSessionId &&
-            prev.some((m) => m.id.startsWith('temp-'))
-          ) {
-            return prev
-          }
-          return msgs
-        })
-
-        const lastMsg = msgs[msgs.length - 1]
-        if (lastMsg && lastMsg.role === 'assistant' && (lastMsg.status === 'streaming' || lastMsg.status === 'pending_approval' || (lastMsg.status === 'approved' && !lastMsg.content))) {
-          pollTimer = setTimeout(fetchAndCheckStatus, 1500)
-        }
-      } catch (err) {
-        console.error('Failed to fetch agent messages:', err)
-      }
+    let pollTimer: ReturnType<typeof setTimeout> | null = null
+    const schedule = (next: () => void, delayMs: number) => {
+      pollTimer = setTimeout(next, delayMs)
     }
-
-    fetchAndCheckStatus()
+    void pollSessionMessages(activeSessionId, schedule, () => isMounted)
 
     return () => {
       isMounted = false
@@ -492,6 +540,7 @@ export function AgenticChat() {
     targetSessionId?: string,
     userMsgId?: string,
     activated?: { kbIds: string[]; hostIds: string[] },
+    attachOnly = false,
   ) => {
     currentSendingTextRef.current = text
     currentTempUserMsgIdRef.current = userMsgId ?? null
@@ -507,7 +556,7 @@ export function AgenticChat() {
     setActiveStream({
       sessionId: streamOwner,
       controller: abortController,
-      state: { thought: '', thoughtExpanded: true, traces: [], answer: '', isStreaming: true, pendingApprovals: [] },
+      state: startReply(),
     })
     const updateStream = (updater: (prev: StreamingAssistantState) => StreamingAssistantState | null) => {
       setActiveStream((prev) => {
@@ -528,6 +577,7 @@ export function AgenticChat() {
         scope: isNewConversation ? { webSearch } : undefined,
         activateKbIds: activated && activated.kbIds.length > 0 ? activated.kbIds : undefined,
         activateHostIds: activated && activated.hostIds.length > 0 ? activated.hostIds : undefined,
+        attachOnly,
       })) {
         if (event.type === 'init') {
           if (!ownsStream()) {
@@ -554,6 +604,50 @@ export function AgenticChat() {
             navigate(`/agentic-chat/${encodeURIComponent(event.session_id)}`, { replace: true })
             refetchSessions()
           }
+        } else if (event.type === 'input_placed' && currentSessionId && ownsStream()) {
+          // 上一回答已完成时，停止生成只能回退新回答的提问。
+          if (event.startsRun) {
+            currentUserMsgIdRef.current = event.user_message_id ?? null
+            currentTempUserMsgIdRef.current = null
+            currentSendingTextRef.current = ''
+          }
+          const isPlaced = (m: Message) =>
+            m.status === 'queued' &&
+            (m.id === event.requestId ||
+              (event.submissionId !== undefined && m.id === submissionMessageId(event.submissionId)))
+          const applyHistory = (history: Message[]) => {
+            const boundary = history.findIndex((m) => m.id === event.user_message_id)
+            if (boundary < 0 || !ownsStream() || viewedSessionIdRef.current !== currentSessionId) return false
+            if (event.startsRun) currentSendingTextRef.current = history[boundary].content
+            setMessages((prev) => {
+              const idx = prev.findIndex((m) => m.id === event.user_message_id)
+              const tail = idx >= 0
+                ? prev.slice(idx + 1)
+                : prev.filter((m) => m.status === 'queued' && !isPlaced(m))
+              return [...history.slice(0, boundary + 1), ...tail]
+            })
+            return true
+          }
+          // 读取插话之前的过程卡，之后的增量只归新气泡。单次历史读取失败不中断事件流，后台补取。
+          if (viewedSessionIdRef.current === currentSessionId) {
+            const targetId = currentSessionId
+            try {
+              applyHistory(await api.getAgentMessages(targetId))
+            } catch {
+              if (ownsStream() && viewedSessionIdRef.current === targetId) {
+                setMessages((prev) =>
+                  prev.map((m) => {
+                    if (!isPlaced(m)) return m
+                    if (event.startsRun) currentSendingTextRef.current = m.content
+                    return { ...m, id: event.user_message_id ?? m.id, status: 'completed' }
+                  }),
+                )
+                void api.getAgentMessages(targetId).then(applyHistory).catch(() => {})
+              }
+            }
+          }
+          messageRevision.current++
+          updateStream((prev) => ({ ...startReply(event.user_message_id), compacting: prev.compacting }))
         } else if (event.type === 'compaction_start' || event.type === 'compaction_end') {
           const compacting = event.type === 'compaction_start'
           updateStream((prev) => ({ ...prev, compacting }))
@@ -627,6 +721,7 @@ export function AgenticChat() {
             retryStatus: undefined,
           }))
         } else if (event.type === 'done') {
+          let updatedMsgs: Message[] | null = null
           const finalId = event.session_id || currentSessionId
           if (ownsStream() && event.session_id && event.session_id !== streamOwner) {
             streamOwner = event.session_id
@@ -634,12 +729,31 @@ export function AgenticChat() {
           }
           if (finalId) {
             refreshSession(finalId)
-            if (!ownsStream()) break
-            const updatedMsgs = await api.getAgentMessages(finalId)
-            // 用户可能已经切到别的会话，不要把 A 的消息灌进 B 的列表。
-            if (ownsStream() && viewedSessionIdRef.current === finalId) setMessages(sanitizePolledMessages(updatedMsgs))
+            while (ownsStream()) {
+              const revision = ++messageRevision.current
+              updatedMsgs = await api.getAgentMessages(finalId)
+              if (revision === messageRevision.current) break
+            }
+            // 用户可能已经切到别的会话，不要把 A 的消息灌进 B 的列表；保留仍在提交中的插话。
+            if (updatedMsgs && ownsStream() && viewedSessionIdRef.current === finalId) {
+              const nextMsgs = sanitizePolledMessages(updatedMsgs)
+              setMessages((prev) => [
+                ...nextMsgs,
+                ...prev.filter((m) => m.status === 'queued' && isSendingMessageId(m.id)),
+              ])
+            }
           }
           updateStream(() => null)
+          if (
+            finalId &&
+            updatedMsgs &&
+            hasActiveReply(updatedMsgs) &&
+            ownsStream() &&
+            viewedSessionIdRef.current === finalId
+          ) {
+            abortControllerRef.current = null
+            void executeAgentStream('', finalId, undefined, undefined, true)
+          }
           break
         } else if (event.type === 'error') {
           // 后端已把失败条目落盘时直接切到落定消息视图并卸载 activeStream；
@@ -703,7 +817,7 @@ export function AgenticChat() {
 
     if (!textToRestore) {
       for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === 'user') {
+        if (messages[i].role === 'user' && messages[i].status !== 'queued') {
           textToRestore = messages[i].content
           break
         }
@@ -731,7 +845,7 @@ export function AgenticChat() {
       }
       if (cutoffIndex < 0) {
         for (let i = prev.length - 1; i >= 0; i--) {
-          if (prev[i].role === 'user') {
+          if (prev[i].role === 'user' && prev[i].status !== 'queued') {
             cutoffIndex = i
             break
           }
@@ -766,9 +880,10 @@ export function AgenticChat() {
     if (isStoppingRef.current) return
     const text = input.trim()
     if (!text || isResponding) return
+    setSendError('')
 
     const userMsg: Message = {
-      id: 'temp-' + Date.now(),
+      id: tempMessageId(),
       session_id: activeSessionId || '',
       role: 'user',
       content: text,
@@ -800,12 +915,10 @@ export function AgenticChat() {
     setEditingMessageId(null)
     try {
       await api.truncateAgentSession(activeSessionId, { message_id: messageId, inclusive: true })
-      const targetIdx = messages.findIndex(
-        (m) => m.id === messageId || m.id === 'msg_' + messageId || 'msg_' + m.id === messageId,
-      )
+      const targetIdx = messages.findIndex((m) => matchesMessageId(m.id, messageId))
       const keptMessages = targetIdx >= 0 ? messages.slice(0, targetIdx) : messages
       const userMsg: Message = {
-        id: 'temp-' + Date.now(),
+        id: tempMessageId(),
         session_id: activeSessionId,
         role: 'user',
         content: newContent.trim(),
@@ -830,9 +943,7 @@ export function AgenticChat() {
 
   const handleRegenerate = async (assistantMsgId: string) => {
     if (!activeSessionId || isResponding) return
-    const targetIdx = messages.findIndex(
-      (m) => m.id === assistantMsgId || m.id === 'msg_' + assistantMsgId || 'msg_' + m.id === assistantMsgId,
-    )
+    const targetIdx = messages.findIndex((m) => matchesMessageId(m.id, assistantMsgId))
     if (targetIdx < 0) return
 
     // Find preceding user message
@@ -852,6 +963,10 @@ export function AgenticChat() {
     const text = input.trim()
     const sessId = currentSessionIdRef.current || activeSessionId
     if (!text || !sessId) return
+    messageRevision.current++
+    const requestId = sendingMessageId(generateId())
+    failedSendBySessionRef.current.delete(sessId)
+    setSendError('')
     const activated = extractActivatedMentionIds(text, mentionTargets, mention.getSelectedTargets())
     setInput('')
     mention.close()
@@ -859,23 +974,47 @@ export function AgenticChat() {
     setMessages((prev) => [
       ...prev,
       {
-        id: 'steer-' + Date.now(),
+        id: requestId,
         session_id: sessId,
         role: 'user',
         content: text,
+        status: 'queued',
+        metadata: { whenBusy },
         created_at: new Date().toISOString(),
         sources: [],
       },
     ])
     try {
-      await api.submitToConversation(sessId, {
+      const { submissionId } = await api.submitToConversation(sessId, {
         content: text,
+        requestId,
         whenBusy,
         activateKbIds: activated.kbIds.length > 0 ? activated.kbIds : undefined,
         activateHostIds: activated.hostIds.length > 0 ? activated.hostIds : undefined,
       })
-    } catch (err) {
-      console.error('Failed to submit steer/followUp:', err)
+      messageRevision.current++
+      if (viewedSessionIdRef.current === sessId) {
+        const nextId = submissionMessageId(submissionId)
+        setMessages((prev) => prev.map((m) => m.id === requestId ? { ...m, id: nextId } : m))
+        if (!abortControllerRef.current) {
+          void executeAgentStream(text, sessId, nextId, undefined, true)
+        }
+      }
+    } catch {
+      const kind = whenBusy === 'steer' ? '插话' : '追问'
+      if (viewedSessionIdRef.current !== sessId) {
+        const existing = failedSendBySessionRef.current.get(sessId)
+        failedSendBySessionRef.current.set(sessId, {
+          text: existing ? existing.text : text,
+          error: `${kind}发送失败，请重试。${existing ? text : ''}`,
+        })
+        return
+      }
+      setMessages((prev) => prev.filter((m) => m.id !== requestId))
+      setInput((draft) => draft || text)
+      setSendError(`${kind}发送失败，请重试。${inputRef.current?.value ? text : ''}`)
+    } finally {
+      messageRevision.current++
     }
   }
 
@@ -940,33 +1079,18 @@ export function AgenticChat() {
    try {
      await submitHostApprovalDecision(approvalId, decision, reason)
       if (activeSessionId) {
-        const checkAfterDecision = async () => {
-          // 用户可能已经切走，不要把旧会话的消息灌进新会话。
-          if (viewedSessionIdRef.current !== activeSessionId) return
-          try {
-            const rawMsgs = await api.getAgentMessages(activeSessionId)
-            if (viewedSessionIdRef.current !== activeSessionId) return
-            const msgs = sanitizePolledMessages(rawMsgs)
-            setMessages(msgs)
-            const lastMsg = msgs[msgs.length - 1]
-            if (lastMsg && lastMsg.role === 'assistant' && (lastMsg.status === 'streaming' || lastMsg.status === 'pending_approval' || (lastMsg.status === 'approved' && !lastMsg.content))) {
-              setTimeout(checkAfterDecision, 1500)
-            }
-          } catch (err) {
-            console.error('Failed to poll agent status after approval decision:', err)
-          }
+        const targetId = activeSessionId
+        const schedule = (next: () => void, delayMs: number) => {
+          setTimeout(next, delayMs)
         }
-        setTimeout(checkAfterDecision, 800)
+        schedule(() => void pollSessionMessages(targetId, schedule, () => viewedSessionIdRef.current === targetId), 800)
       }
    } catch (err) {
      console.error('Failed to respond to approval:', err)
    }
  }
 
- const isResponding = Boolean(
-   streamState?.isStreaming ||
-    messages.some((m) => m.status === 'streaming' || m.status === 'pending_approval' || (m.status === 'approved' && !m.content))
- )
+  const isResponding = Boolean(streamState?.isStreaming || hasActiveReply(messages))
 
   // 顶栏模型选择器：按模型渠道分组展示文本生成模型，并为每个选项标注紧凑上下文窗口容量。
   const modelGroups: Array<[string, { providerName: string; models: api.AvailableModelOption[] }]> = []
@@ -1002,12 +1126,21 @@ export function AgenticChat() {
     contextWindow: currentModelOption?.contextWindow || savedUsage.contextWindow,
     status: streamState?.compacting ? 'compacting' : savedUsage.status,
   }
-  const visibleMessages = streamState
-    ? messages.filter((m) => m.status !== 'streaming' && m.status !== 'pending_approval')
-    : messages
-  const rows = withCompactions(visibleMessages, contextUsage?.history)
+  const queued = messages.filter((m) => m.status === 'queued')
+  const visibleMessages = messages.filter((m) => m.status !== 'queued' &&
+    !(streamState && (m.status === 'streaming' || m.status === 'pending_approval')))
   const blocked = contextUsage?.status === 'blocked' && !isResponding
-  const retryMessage = blocked && messages.findLast((msg) => msg.role === 'user' && msg.session_id === activeSessionId)
+  const placeholderOnly = streamState && !streamState.answer && !streamState.thought &&
+    !streamState.traces.length && !streamState.pendingApprovals.length &&
+    !streamState.error && !streamState.retryStatus
+  const showStream = streamState && !blocked && !(queued.length && placeholderOnly)
+  // 先渲染正在生成的原回复，再显示等待处理的输入。
+  const rows: (Message | CompactionRecord | StreamingAssistantState)[] = [
+    ...withCompactions(visibleMessages, contextUsage?.history),
+    ...(showStream ? [streamState] : []),
+    ...queued,
+  ]
+  const retryMessage = blocked && visibleMessages.findLast((msg) => msg.role === 'user' && msg.session_id === activeSessionId)
   // 压缩失败时保留原始提问和执行过程。普通的「重新生成」会先截断消息，不能用于这里。
   const recovery = blocked && (
     <CompactionRecovery
@@ -1275,12 +1408,15 @@ export function AgenticChat() {
             </div>
           ) : (
             <>
-              {rows.map((msg) => 'entryId' in msg ? (
+              {rows.map((msg) => 'isStreaming' in msg ? (
+                <StreamingMessageItem key={`stream-${msg.inputId ?? ''}`} state={msg} onRespondApproval={handleRespondApproval} />
+              ) : 'entryId' in msg ? (
                 <CompactionDivider key={`compact-${msg.entryId}`} record={msg} />
               ) : (
                 <ChatMessageItem
                   key={msg.id}
                   msg={msg}
+                  labelSteer={Boolean(placeholderOnly)}
                   recovery={msg === failedMessage && recovery}
                   isResponding={isResponding}
                   isEditing={editingMessageId === msg.id}
@@ -1304,8 +1440,6 @@ export function AgenticChat() {
                 />
               ))}
 
-              {/* Streaming message */}
-              {streamState && !blocked && <StreamingMessageItem state={streamState} onRespondApproval={handleRespondApproval} />}
               {!failedMessage && recovery}
               {contextUsage?.status === 'compacting' && (
                 <div role="status" className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
@@ -1321,6 +1455,7 @@ export function AgenticChat() {
         {/* Input Bar */}
         <div className="p-4 border-t border-border bg-background">
           <form onSubmit={handleSend} className="max-w-3xl mx-auto flex flex-col gap-2">
+            {sendError && <p role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">{sendError}</p>}
             <div className="relative border border-border rounded-xl bg-muted/20 focus-within:ring-1 focus-within:ring-primary focus-within:border-primary transition-all">
               <textarea
                 ref={inputRef}
@@ -1546,6 +1681,7 @@ function AssistantProcessShell({
 
 function ChatMessageItem({
   msg,
+  labelSteer,
   recovery,
   isResponding,
   isEditing,
@@ -1562,6 +1698,7 @@ function ChatMessageItem({
   mentionTargets,
 }: {
   msg: Message
+  labelSteer: boolean
   recovery?: ReactNode
   isResponding: boolean
   isEditing: boolean
@@ -1594,6 +1731,7 @@ function ChatMessageItem({
   // 都不提供「复制」，避免把过程过渡文本或报错文本当成最终回复写入剪贴板。
   const showActionBar =
     !isInFlight &&
+    !msg.metadata?.before_steer &&
     msg.status !== 'failed' &&
     !(msg.status === 'approved' && !msg.content) &&
     Boolean(msg.content)
@@ -1691,6 +1829,12 @@ function ChatMessageItem({
               <div className="bg-primary text-primary-foreground px-4 py-2.5 rounded-2xl rounded-tr-sm text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
                 {msg.content}
               </div>
+              {msg.status === 'queued' && (
+                <span role="status" className="px-1 text-xs text-muted-foreground">
+                  {msg.metadata?.whenBusy === 'followUp' ? '排队追问 · ' : labelSteer ? '插话 · ' : ''}
+                  等待处理
+                </span>
+              )}
               <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground pt-0.5">
                 <button
                   onClick={() => onCopy(msg.id, msg.content)}

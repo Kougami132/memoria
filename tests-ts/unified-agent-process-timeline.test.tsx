@@ -274,6 +274,485 @@ async function startNewConversation(prompt: string) {
   await submitMainForm();
 }
 
+describe("Web 插话", () => {
+  const log = () => container.querySelector('[role="log"]')!.textContent!;
+
+  async function steer(text: string) {
+    await typeInto(container.querySelector("textarea")!, text);
+    await click(buttonByText("插话纠偏"));
+  }
+
+  async function checkingHost() {
+    const h = await setup({ gates: 1 });
+    h.faux.setResponses([
+      fauxAssistantMessage([
+        fauxText(INTERMEDIATE_TEXT),
+        fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: "uptime" }),
+      ], { stopReason: "toolUse" }),
+      fauxAssistantMessage(FINAL_REPLY_TEXT),
+    ]);
+    await startNewConversation("@istore 检查主机");
+    expect(await waitFor(() => log().includes("工具执行中") && !!answerBubble())).toBe(true);
+    return h;
+  }
+
+  it("01 插话立即出现在当前回复下方", async () => {
+    await checkingHost();
+    await steer("再看一下负载");
+    expect(log()).toMatch(/检查主机.*运行状态。.*再看一下负载/s);
+  });
+
+  it("02 插话还未进入上下文时显示等待处理", async () => {
+    await checkingHost();
+    await steer("只看磁盘");
+    expect(log()).toMatch(/只看磁盘.*等待处理/s);
+  });
+
+  it("03 首段内容到达之前按回车，标明插话并省去空回复占位", async () => {
+    const h = await setup({ gates: 1 });
+    const { summary } = await h.runtime.createConversation({ title: "设备" });
+    const gate = makeGate();
+    h.faux.setResponses([async () => {
+      await h.gates[0].wait;
+      return fauxAssistantMessage("收到");
+    }, fauxAssistantMessage(FINAL_REPLY_TEXT)]);
+    const request = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const response = await request(input, init);
+      if (String(input).endsWith("/events")) await gate.wait;
+      return response;
+    };
+    mount(`/agentic-chat/${summary.id}`);
+    expect(await waitFor(() => Boolean(byText("设备") && buttonByText("Faux Reasoner")))).toBe(true);
+    const composer = container.querySelector("textarea")!;
+    await typeInto(composer, "开始巡检");
+    await submitMainForm();
+    try {
+      await typeInto(composer, "仅看负载");
+      await act(async () => {
+        composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      });
+      expect(log()).toMatch(/开始巡检.*仅看负载.*插话.*等待处理/s);
+      expect(log()).not.toContain("助手正在思考与响应中");
+    } finally {
+      await act(async () => {
+        gate.release();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+  });
+
+  async function duringTools(withText = true, otherSession = false) {
+    const h = await setup({ gates: 2 });
+    if (otherSession) await h.runtime.createConversation({ title: "另一会话" });
+    const { summary } = await h.runtime.createConversation({ title: "运行检查" });
+    h.faux.setResponses([
+      ...[ROUND1_THOUGHT, ROUND2_THOUGHT].map((thought, i) =>
+        fauxAssistantMessage([
+          fauxThinking(thought),
+          ...(i === 0 && withText ? [fauxText(INTERMEDIATE_TEXT)] : []),
+          fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: `check_${i}` }),
+        ], { stopReason: "toolUse" }),
+      ),
+      fauxAssistantMessage(FINAL_REPLY_TEXT),
+    ]);
+    const path = `/agentic-chat/${summary.id}`;
+    mount(path);
+    expect(await waitFor(() => Boolean(byText("运行检查") && buttonByText("Faux Reasoner")))).toBe(true);
+    await typeInto(container.querySelector("textarea")!, "@istore 看看主机");
+    await submitMainForm();
+    expect(await waitFor(() => log().includes(ROUND1_THOUGHT) && log().includes("工具执行中"))).toBe(true);
+    return { h, path };
+  }
+
+  it("04 两条同文插话按各自的处理进度移除等待提示", async () => {
+    const { h } = await duringTools();
+    await steer("再核实一次");
+    await steer("再核实一次");
+    expect(log().match(/等待处理/g)).toHaveLength(2);
+    h.gates[0].release();
+    expect(await waitFor(() => log().includes(ROUND2_THOUGHT))).toBe(true);
+    expect(log().match(/等待处理/g)).toHaveLength(1);
+    expect(log().match(/再核实一次/g)).toHaveLength(2);
+  });
+
+  async function afterFirstSteerPlaced() {
+    const { h } = await duringTools();
+    await steer("核对最近负载");
+    h.gates[0].release();
+    expect(await waitFor(() => log().includes(ROUND2_THOUGHT))).toBe(true);
+    return h;
+  }
+
+  it("05 开始处理插话时，旧过程卡收起，新过程卡在插话下方展开", async () => {
+    await afterFirstSteerPlaced();
+    expect(log()).toMatch(/思考与执行过程.*核对最近负载.*思考与执行过程/s);
+    expect(log()).not.toContain(ROUND1_THOUGHT);
+    expect(log().match(/思考与执行过程/g)).toHaveLength(2);
+  });
+
+  it("06 插话生效后，前一段的正文留在插话上方，直至回答结束", async () => {
+    const h = await afterFirstSteerPlaced();
+    expect(log()).toMatch(/运行状态。.*核对最近负载/s);
+    h.gates[1].release();
+    expect(await waitFor(() =>
+      answerBubble()?.textContent === FINAL_REPLY_TEXT && !container.querySelector('button[title="停止生成"]'),
+    )).toBe(true);
+    expect(answerBubbles().map((el) => el.textContent)).toEqual([FINAL_REPLY_TEXT]);
+  });
+
+  it("07 插话前的中途说明仍不能作为最终回答复制", async () => {
+    await afterFirstSteerPlaced();
+    // 此时只有最初的提问和插话能复制。
+    expect(container.querySelectorAll('[role="log"] button[title="复制"]')).toHaveLength(2);
+  });
+
+  it("08 只有工具过程时，刷新后原过程卡和两条待处理插话都还在", async () => {
+    const { path } = await duringTools(false);
+    await steer("核对本周");
+    await steer("只看白天");
+    unmount();
+    mount(path);
+    expect(await waitFor(() => log().includes(ROUND1_THOUGHT))).toBe(true);
+    expect(log()).toMatch(/思考与执行过程.*工具执行中.*核对本周.*等待处理.*只看白天.*等待处理/s);
+  });
+
+  it("09 重开会话后，队尾还有插话时也能跟进处理进度", async () => {
+    const { h, path } = await duringTools(false);
+    await steer("核对本周");
+    await steer("只看白天");
+    unmount();
+    mount(path);
+    expect(await waitFor(() => log().includes("只看白天"))).toBe(true);
+    h.gates[0].release();
+    expect(await waitFor(() => log().includes(ROUND2_THOUGHT), 5000)).toBe(true);
+    expect(log().match(/等待处理/g)).toHaveLength(1);
+    expect(log()).toMatch(/核对本周.*思考与执行过程.*只看白天.*等待处理/s);
+  });
+
+  it("10 切回会话时慢到的旧消息列表不能覆盖新插话", async () => {
+    await duringTools(true, true);
+    await click(byText("另一会话"));
+    expect(await waitFor(() => log().includes("你好！我是 AI Agent 助手"))).toBe(true);
+    // 重新打开该会话后，首次读取消息的请求比当前流慢。
+    const request = globalThis.fetch;
+    const gate = makeGate();
+    globalThis.fetch = async (input, init) => {
+      const response = await request(input, init);
+      if (String(input).endsWith("/messages") && !gate.started) {
+        gate.started = true;
+        await gate.wait;
+      }
+      return response;
+    };
+    try {
+      await click(byText("运行检查"));
+      expect(await waitFor(() => log().includes(ROUND1_THOUGHT))).toBe(true);
+      await waitFor(() => gate.started);
+      await steer("核对本周");
+    } finally {
+      await act(async () => {
+        gate.release();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(await waitFor(() => log().includes("看看主机"))).toBe(true);
+    expect(log()).toMatch(/运行状态。.*核对本周.*等待处理/s);
+  });
+
+  async function steerDuringSentence() {
+    const h = await setup({ tokensPerSecond: 7 });
+    const { summary } = await h.runtime.createConversation({ title: "设备" });
+    const first = "我先检查磁盘的使用情况，列出剩余空间不足的分区，逐个核对挂载点，然后检查内存和系统负载。";
+    const next = "好的，只检查磁盘，其他项目跳过。我会列出每个挂载点的可用空间。";
+    h.faux.setResponses([fauxAssistantMessage(first), fauxAssistantMessage(next)]);
+    const path = `/agentic-chat/${summary.id}`;
+    mount(path);
+    expect(await waitFor(() => Boolean(byText("设备") && buttonByText("Faux Reasoner")))).toBe(true);
+    await typeInto(container.querySelector("textarea")!, "检查服务器");
+    await submitMainForm();
+    expect(await waitFor(() => !!answerBubble()?.textContent)).toBe(true);
+    expect(answerBubble()!.textContent!.length).toBeLessThan(first.length);
+    await steer("只要磁盘");
+    return { first, next, path };
+  }
+
+  it("11 半句时插话，原句在上面写完，下一次回答自动接在插话下面", async () => {
+    const { first, next } = await steerDuringSentence();
+    expect(log()).toContain("等待处理");
+    expect(await waitFor(() => answerBubble()?.textContent === next)).toBe(true);
+    expect(answerBubbles().map((el) => el.textContent)).toEqual([first, next]);
+    expect(log()).toMatch(/系统负载。.*只要磁盘.*好的，只检查磁盘/s);
+  });
+
+  it("12 停止由插话开启的新回答，只回退新提问", async () => {
+    const { first, path } = await steerDuringSentence();
+    expect(await waitFor(() => answerBubbles().length === 2)).toBe(true);
+    // 停止后会先乐观更新。等服务端响应后，再重开同一页核对保留的记录。
+    const request = globalThis.fetch;
+    const finished = makeGate();
+    globalThis.fetch = async (input, init) => {
+      const response = await request(input, init);
+      if (String(input).endsWith("/abort")) finished.release();
+      return response;
+    };
+    await click(container.querySelector('button[title="停止生成"]'));
+    await act(async () => finished.wait);
+    await flush();
+    expect(container.querySelector("textarea")!.value).toBe("只要磁盘");
+    unmount();
+    mount(path);
+    expect(await waitFor(() => answerBubble()?.textContent === first)).toBe(true);
+    expect(log()).not.toContain("只要磁盘");
+  });
+
+  it("13 插话提交失败时撤下等待提示并保留文字供重试", async () => {
+    await checkingHost();
+    const request = globalThis.fetch;
+    globalThis.fetch = (input, init) => String(input).endsWith("/submit")
+      ? Promise.resolve(new Response("无法提交", { status: 503 }))
+      : request(input, init);
+    await steer("核对本周");
+    expect(log()).not.toContain("等待处理");
+    expect(container.textContent).toContain("插话发送失败");
+    expect(container.querySelector("textarea")!.value).toBe("核对本周");
+  });
+
+  it("14 运行中排队追问和插话能区分，追问不会被标作插话", async () => {
+    await checkingHost();
+    await typeInto(container.querySelector("textarea")!, "下一次再查磁盘");
+    await click(buttonByText("排队追问"));
+    await steer("本次只看负载");
+    expect(log()).toMatch(/下一次再查磁盘.*排队追问.*等待处理.*本次只看负载.*等待处理/s);
+  });
+
+  it("15 事件流接入时插话已启动新回答，停止后仍保留首问和已完成的回答", async () => {
+    const h = await setup({ tokensPerSecond: 5 });
+    const { summary } = await h.runtime.createConversation({ title: "设备" });
+    const path = `/agentic-chat/${summary.id}`;
+    const events = makeGate();
+    const model = makeGate();
+    const nextStarted = makeGate();
+    const aborted = makeGate();
+    h.faux.setResponses([
+      async () => {
+        await model.wait;
+        return fauxAssistantMessage("首问已完成。");
+      },
+      () => {
+        nextStarted.release();
+        return fauxAssistantMessage("正在检查磁盘的使用情况，我会列出每一个挂载点的可用空间，请稍候。");
+      },
+    ]);
+    const request = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      // 在订阅建立前暂停，让首帧快照直接落在第二次回答中。
+      if (String(input).endsWith("/events")) await events.wait;
+      const response = await request(input, init);
+      if (String(input).endsWith("/abort")) aborted.release();
+      return response;
+    };
+    mount(path);
+    expect(await waitFor(() => Boolean(byText("设备") && buttonByText("Faux Reasoner")))).toBe(true);
+    await typeInto(container.querySelector("textarea")!, "检查服务器");
+    await submitMainForm();
+    try {
+      await steer("只要磁盘");
+      expect(log()).toContain("等待处理");
+      model.release();
+      await nextStarted.wait;
+    } finally {
+      model.release();
+      events.release();
+    }
+    expect(await waitFor(() => !!answerBubble()?.textContent?.startsWith("正在"))).toBe(true);
+    const during = log();
+    await click(container.querySelector('button[title="停止生成"]'));
+    await act(async () => aborted.wait);
+    await flush();
+    const draft = container.querySelector("textarea")!.value;
+    unmount();
+    mount(path);
+    expect(await waitFor(() => log().includes("首问已完成。"), 2500)).toBe(true);
+    expect(log()).not.toContain("只要磁盘");
+    expect(draft).toBe("只要磁盘");
+    expect(during).toMatch(/首问已完成。.*只要磁盘.*正在/s);
+    expect(during).not.toContain("等待处理");
+  });
+
+  it("16 插话提交到达前原回答刚好结束，仍保留插话并继续显示新回答", async () => {
+    const { h, path } = await duringTools();
+    const request = globalThis.fetch;
+    const slow = makeGate();
+    globalThis.fetch = async (input, init) => {
+      if (String(input).endsWith("/submit")) {
+        slow.started = true;
+        await slow.wait;
+      }
+      return request(input, init);
+    };
+    try {
+      await steer("还想看一次负载");
+      expect(log()).toMatch(/还想看一次负载.*等待处理/s);
+      expect(slow.started).toBe(true);
+      h.gates[0].release();
+      h.gates[1].release();
+      expect(
+        await waitFor(
+          () =>
+            log().includes(FINAL_REPLY_TEXT) &&
+            Boolean(container.querySelector('[data-testid="assistant-action-bar"]')),
+        ),
+      ).toBe(true);
+      expect(log()).toContain("还想看一次负载");
+      h.faux.setResponses([fauxAssistantMessage("新的负载信息已经准备好")]);
+    } finally {
+      await act(async () => {
+        slow.release();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(await waitFor(() => log().includes("新的负载信息已经准备好"), 4000)).toBe(true);
+    expect(log()).toMatch(/还想看一次负载.*新的负载信息已经准备好/s);
+    expect(log()).not.toContain("等待处理");
+    unmount();
+    mount(path);
+    expect(await waitFor(() => log().includes("新的负载信息已经准备好"))).toBe(true);
+  });
+
+  it("17 插话生效时单次历史读取失败，仍移除等待提示并继续显示后续回答", async () => {
+    const { h, path } = await duringTools();
+    await steer("看看夜间负载");
+    const request = globalThis.fetch;
+    let failedOnce = false;
+    globalThis.fetch = async (input, init) => {
+      if (String(input).endsWith("/messages") && !failedOnce) {
+        failedOnce = true;
+        return new Response(JSON.stringify({ detail: "单次历史读取失败" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return request(input, init);
+    };
+    h.gates[0].release();
+    expect(await waitFor(() => h.gates[1].started && failedOnce)).toBe(true);
+    expect(await waitFor(() => log().includes(ROUND2_THOUGHT))).toBe(true);
+    expect(log()).not.toContain("等待处理");
+    expect(log()).toMatch(/看看夜间负载.*思考与执行过程/s);
+    h.gates[1].release();
+    expect(await waitFor(() => log().includes(FINAL_REPLY_TEXT), 4000)).toBe(true);
+    unmount();
+    mount(path);
+    expect(await waitFor(() => log().includes(FINAL_REPLY_TEXT))).toBe(true);
+  });
+
+  it("18 上下文压缩阻断且仍有待处理插话时显示恢复操作，重试不会重复提交插话", async () => {
+    const h = await setup({ gates: 1 });
+    const { summary } = await h.runtime.createConversation({ title: "设备" });
+    const path = `/agentic-chat/${summary.id}`;
+    h.faux.setResponses([
+      async () => {
+        await h.gates[0].wait;
+        return fauxAssistantMessage("", {
+          stopReason: "error",
+          errorMessage: "Your input exceeds the context window",
+        });
+      },
+      fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: "insufficient_quota: upstream model unavailable",
+      }),
+    ]);
+    mount(path);
+    expect(await waitFor(() => Boolean(byText("设备") && buttonByText("Faux Reasoner")))).toBe(true);
+    await typeInto(container.querySelector("textarea")!, "检查服务器");
+    await submitMainForm();
+    await steer("只要磁盘");
+    expect(log()).toContain("等待处理");
+    h.gates[0].release();
+    expect(await waitFor(() => !container.querySelector('button[title="停止生成"]'), 3000)).toBe(true);
+    unmount();
+    mount(path);
+    expect(
+      await waitFor(
+        () =>
+          Boolean(container.querySelector('button[aria-label^="上下文占用"]')) &&
+          log().includes("只要磁盘"),
+      ),
+    ).toBe(true);
+    await click(container.querySelector('button[aria-label^="上下文占用"]'));
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain("压缩失败，生成已中断");
+    expect(container.querySelector('button[title="停止生成"]')).toBeNull();
+    expect(log()).toContain("等待处理");
+    expect(log()).toContain("切换模型");
+    expect(buttonByText("重试")).toBeTruthy();
+
+    h.faux.setResponses([fauxAssistantMessage("恢复后只检查磁盘")]);
+    await click(buttonByText("重试"));
+    expect(await waitFor(() => log().includes("恢复后只检查磁盘"), 4000)).toBe(true);
+    expect(log().match(/只要磁盘/g)).toHaveLength(1);
+  });
+
+  it("19 发送插话后切换会话，提交失败时切回原会话仍保留失败提示和原文", async () => {
+    await duringTools(true, true);
+    const request = globalThis.fetch;
+    const slow = makeGate();
+    globalThis.fetch = async (input, init) => {
+      if (String(input).endsWith("/submit")) {
+        slow.started = true;
+        await slow.wait;
+        return new Response("服务临时不可用", { status: 503 });
+      }
+      return request(input, init);
+    };
+    try {
+      await steer("核实昨晚情况");
+      expect(log()).toContain("等待处理");
+      expect(slow.started).toBe(true);
+      await click(byText("另一会话"));
+      expect(await waitFor(() => log().includes("你好！我是 AI Agent 助手"))).toBe(true);
+    } finally {
+      await act(async () => {
+        slow.release();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(container.querySelector("textarea")!.value).toBe("");
+    expect(container.textContent).not.toContain("插话发送失败");
+    await click(byText("运行检查"));
+    expect(await waitFor(() => log().includes("看看主机"))).toBe(true);
+    expect(log()).not.toContain("等待处理");
+    expect(container.textContent).toContain("插话发送失败");
+    expect(container.querySelector("textarea")!.value).toBe("核实昨晚情况");
+  });
+
+  it("20 插话生效后保留前一段正文的缩进代码块格式", async () => {
+    const h = await setup({ gates: 2 });
+    h.faux.setResponses([
+      ...[ROUND1_THOUGHT, ROUND2_THOUGHT].map((thought, i) =>
+        fauxAssistantMessage(
+          [
+            fauxThinking(thought),
+            ...(i === 0 ? [fauxText("    ls -lh")] : []),
+            fauxToolCall("host_exec", { host_id: h.host.id, command: "uptime" }, { id: `cmd_${i}` }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+      ),
+      fauxAssistantMessage(FINAL_REPLY_TEXT),
+    ]);
+    await startNewConversation("@istore 检查主机");
+    expect(
+      await waitFor(() => log().includes("工具执行中") && Boolean(answerBubble()?.querySelector("pre code"))),
+    ).toBe(true);
+    await steer("还是核对最近负载");
+    h.gates[0].release();
+    expect(await waitFor(() => log().includes(ROUND2_THOUGHT))).toBe(true);
+    expect(answerBubble()?.querySelector("pre code")?.textContent ?? "").toContain("ls -lh");
+  });
+});
+
 describe("工单 02：统一「思考与执行过程」时序折叠卡片", () => {
   it("三轮工具循环：流式期间过程卡展开且主气泡保留最新文本，完成后自动收起并可按 3 段贯通分隔核验四层元素", async () => {
     const h = await setup({ gates: 2 });

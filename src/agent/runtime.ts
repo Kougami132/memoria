@@ -7,6 +7,7 @@ import {
   configure,
   createRegistry,
   Harness,
+  InboxDoc,
   LiveDoc,
   ResetEntry,
   UsageDoc,
@@ -22,6 +23,10 @@ import {
 } from "@earendil-works/pi-durable";
 import {
   channelToHostKey,
+  entryMessageId,
+  parseEntryMessageId,
+  parseSubmissionMessageId,
+  submissionMessageId,
   type ConversationScope,
   type ConversationSummary,
   type HostApprovalRecord,
@@ -54,17 +59,18 @@ import {
   type PendingReplacement,
 } from "./tool-results.ts";
 import type { ContextUsage } from "../../shared/context-usage.ts";
+import { contentText } from "../../shared/content-text.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 export interface FormattedMessage {
   id: string;
-  entry_id: number;
+  entry_id?: number;
   session_id: string;
   role: "user" | "assistant";
   content: string;
-  status: "completed" | "streaming" | "pending_approval" | "interrupted" | "failed";
+  status: "completed" | "streaming" | "pending_approval" | "interrupted" | "failed" | "queued";
   /** 审批挂起时携带 `approval_id` / `host_*` / `command`，供刷新或重新进入会话后恢复审批卡片。 */
   metadata?: Record<string, unknown>;
   created_at: string;
@@ -762,14 +768,13 @@ export class MemoriaAgentRuntime {
     messageId: string,
     context: Context,
   ): Promise<number | undefined> {
-    const submissionMatch = /^user_(\d+)$/.exec(messageId);
-    if (submissionMatch) {
-      const submission = await this.harness.submission(Number(submissionMatch[1]) as SubmissionId, context);
+    const submissionId = parseSubmissionMessageId(messageId);
+    if (submissionId !== undefined) {
+      const submission = await this.harness.submission(submissionId as SubmissionId, context);
       const record = await submission?.status(context);
       return record?.entry === undefined ? undefined : Number(record.entry);
     }
-    const entryId = Number(messageId.replace(/^msg_/, ""));
-    return Number.isNaN(entryId) ? undefined : entryId;
+    return parseEntryMessageId(messageId);
   }
 
   async withContextUsage(
@@ -807,20 +812,46 @@ export class MemoriaAgentRuntime {
       entries.push(...page.items);
       cursor = page.next;
     } while (cursor);
-    const live = await this.harness.snapshot(LiveDoc, conv.id, context);
-    const usage = await this.harness.snapshot(UsageDoc, conv.id, context);
+    const [live, inbox, usage] = await Promise.all([
+      this.harness.snapshot(LiveDoc, conv.id, context),
+      this.harness.snapshot(InboxDoc, conv.id, context),
+      this.harness.snapshot(UsageDoc, conv.id, context),
+    ]);
     // 审批冒泡：根会话（含其派生的子会话）在途 pending 审批全部并入消息元数据。
     const pendingApprovals = this.hostManager.approvalManager.listPendingApprovals(existing.id);
 
     const pendingReplacements = this.toolResults.listPendingReplacements(String(existing.durableId));
-    return this.formatTranscriptToMessages(
+    // 当前回答中的插话已经成为用户条目。只在该回答仍运行时保留这些条目前的主气泡。
+    const activeSteers = new Set<EntryId>();
+    for (const input of live?.run?.inputs.slice(1) ?? []) {
+      const submission = await this.harness.submission(input, context);
+      const record = await submission?.status(context);
+      if (record?.entry !== undefined) activeSteers.add(record.entry);
+    }
+    const messages = this.formatTranscriptToMessages(
       existing.id,
       entries.reverse(),
       live,
       usage,
       pendingApprovals,
       pendingReplacements,
+      activeSteers,
     );
+    // 排队中的输入尚无会话条目。只投影用户输入，不把后台写入或尚未处理的文字塞进模型历史。
+    for (const item of inbox?.items ?? []) {
+      if (item.mode === "write") continue;
+      messages.push({
+        id: submissionMessageId(item.id),
+        session_id: existing.id,
+        role: "user",
+        content: contentText(item.content, "\n"),
+        status: "queued",
+        metadata: { whenBusy: item.mode },
+        created_at: new Date().toISOString(),
+        sources: [],
+      });
+    }
+    return messages;
   }
 
   formatTranscriptToMessages(
@@ -830,6 +861,7 @@ export class MemoriaAgentRuntime {
     _usage: any,
     pendingApprovals: HostApprovalRecord[] = [],
     pendingReplacements: readonly PendingReplacement[] = [],
+    activeSteers: ReadonlySet<EntryId> = new Set(),
   ): FormattedMessage[] {
     const messages: FormattedMessage[] = [];
     let currentTurnReasoning: string[] = [];
@@ -938,14 +970,14 @@ export class MemoriaAgentRuntime {
         }
       } else if (entry.kind === "pi.user") {
         flushPendingError();
-        // 工具循环中途被中止（未回滚）后用户又发了新提问：前序未收尾轮次必须先独立结算为
-        // interrupted，否则它的分段、中途文本与最新文本会整个嫁接到下一条提问的回合上。
+        // 插话或中止后再次提问，都在用户消息前结束上一张过程卡。
         if (currentTurnSpans.length > 0 || currentTurnReasoning.length > 0) {
+          const steered = activeSteers.has(entry.id);
           flushAssistantTurn(
             lastAssistantEntryId ?? Number(entry.id),
-            "",
-            "interrupted",
-            undefined,
+            steered ? latestTurnText : "",
+            steered ? "completed" : "interrupted",
+            steered ? { before_steer: true } : undefined,
             "interrupted_",
           );
           lastAssistantEntryId = undefined;
@@ -962,7 +994,7 @@ export class MemoriaAgentRuntime {
               : "";
         contextMessages.set(entry.id, { role: "user", content: text });
         messages.push({
-          id: `msg_${entry.id}`,
+          id: entryMessageId(entry.id),
           entry_id: Number(entry.id),
           session_id: sessionId,
           role: "user",
@@ -1008,8 +1040,9 @@ export class MemoriaAgentRuntime {
         const durationMs = typeof asst.durationMs === "number" ? asst.durationMs : 0;
         const endedMs = startedMs !== undefined ? startedMs + durationMs : undefined;
         const genThinking = thinkingParts.join("\n\n").trim();
-        const genText = textParts.join("\n").trim();
-        if (genText) latestTurnText = genText;
+        const rawGenText = textParts.join("\n");
+        const genText = rawGenText.trim();
+        if (genText) latestTurnText = rawGenText;
 
         currentTurnSpans.push({
           id: `gen_${entry.id}`,
@@ -1126,6 +1159,7 @@ export class MemoriaAgentRuntime {
       const blocks = Array.isArray(partialMsg?.content) ? partialMsg.content : [];
       const { thinkingParts: liveThinkingParts, textParts, toolCalls: liveToolCalls } =
         parseAssistantBlocks(blocks, `call_live_${inFlightId}`);
+      const rawLiveText = textParts.join("\n");
       currentTurnReasoning.push(...liveThinkingParts);
       const hasRunningTools =
         Array.isArray(live?.tools) && live.tools.some((t: any) => t.status !== "done");
@@ -1141,7 +1175,7 @@ export class MemoriaAgentRuntime {
           currentTurnTokens.total += liveUsage.total_tokens;
         }
         const liveThought = liveThinkingParts.join("\n\n").trim();
-        const liveText = textParts.join("\n").trim();
+        const liveText = rawLiveText.trim();
         currentTurnSpans.push({
           id: `gen_live_${inFlightId}_${live?.generation?.attempt ?? 1}`,
           type: "generation",
@@ -1230,9 +1264,9 @@ export class MemoriaAgentRuntime {
       const firstApproval = mergedApprovals[0];
       flushAssistantTurn(
         inFlightId,
-        // 在途主气泡回显：在飞请求已吐出非空 text 则取在飞 text，
-        // 否则（正在思考或执行工具）回退取本回合最近一条已落盘的非空请求 text。
-        textParts.join("\n").trim() || latestTurnText,
+        // 在途主气泡回显：在飞请求已吐出非空 text 则取在飞原文，
+        // 否则（正在思考或执行工具）回退取本回合最近一条已落盘的非空请求原文。
+        rawLiveText.trim() ? rawLiveText : latestTurnText,
         firstApproval ? "pending_approval" : "streaming",
         firstApproval ? { ...firstApproval, pending_approvals: mergedApprovals } : undefined,
         "inflight_",

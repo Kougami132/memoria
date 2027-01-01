@@ -829,7 +829,11 @@ export function createApp(runtime: MemoriaAgentRuntime): Hono {
             await writeSnapshot(ev);
             continue;
           }
-          await stream.writeSSE({ event: ev.type, data: JSON.stringify(ev) });
+          // 直接回答结束时，待处理的用户输入可以在同一次提交中启动下一次回答。
+          const data = ev.type === "run_end" && events.some((item) => item.type === "run_start")
+            ? { ...ev, continues: true }
+            : ev;
+          await stream.writeSSE({ event: ev.type, data: JSON.stringify(data) });
         }
         // 后台压缩可晚于 run_end。最后一个任务结束后再关闭，重连亦同。
         if (!running && !compactions.size) closeStream();

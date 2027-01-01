@@ -12,11 +12,13 @@ const json = (body: unknown) => ({
   body: JSON.stringify(body),
 })
 
-import type {
-  AvailableModelOption,
-  FetchedModelInfo,
-  ModelProviderConfig,
-  ThinkingLevel,
+import {
+  entryMessageId,
+  submissionMessageId,
+  type AvailableModelOption,
+  type FetchedModelInfo,
+  type ModelProviderConfig,
+  type ThinkingLevel,
 } from '../../shared/types.ts'
 import { contentText } from '../../shared/content-text.ts'
 import type { ContextUsage } from '../../shared/context-usage.ts'
@@ -444,12 +446,16 @@ export interface AgentStreamEvent {
     | 'tool_start'
     | 'tool_end'
     | 'inbox_update'
+    | 'input_placed'
     | 'done'
     | 'error'
   phase?: 'start' | 'end'
   session_id?: string
   message_id?: string
   user_message_id?: string
+  requestId?: string
+  submissionId?: number
+  startsRun?: boolean
   span?: AgentTraceSpan
   delta?: string
   // `thought_delta` / `answer_delta` 默认由消费端追加；置 true 表示用本事件的文本整体替换已显示内容，
@@ -513,6 +519,7 @@ export const submitToConversation = (
   id: string,
   data: {
     content: string
+    requestId?: string
     whenBusy?: 'steer' | 'followUp'
     modelProvider?: string
     modelId?: string
@@ -846,28 +853,38 @@ export async function* streamAgentChat(
     whenBusy?: 'steer' | 'followUp'
     activateKbIds?: string[]
     activateHostIds?: string[]
+    attachOnly?: boolean
   },
 ): AsyncGenerator<AgentStreamEvent> {
-  // 1. Admit submission on pi-durable conversation
-  const targetId = sessionId || 'new'
-  const submitRes = await submitToConversation(targetId, {
-    content: message,
-    whenBusy: options?.whenBusy ?? 'followUp',
-    modelProvider: options?.modelProvider,
-    modelId: options?.modelId,
-    thinkingLevel: options?.thinkingLevel,
-    scope: options?.scope,
-    activateKbIds: options?.activateKbIds,
-    activateHostIds: options?.activateHostIds,
-  })
+  // 1. Admit submission on pi-durable conversation (unless attaching to an already-admitted run)
+  let activeSessionId: string
+  let fallbackModel: string
+  let lastInputId: number | undefined
+  if (options?.attachOnly && sessionId) {
+    activeSessionId = sessionId
+    fallbackModel = options?.modelId || 'llm'
+  } else {
+    const targetId = sessionId || 'new'
+    const submitRes = await submitToConversation(targetId, {
+      content: message,
+      whenBusy: options?.whenBusy ?? 'followUp',
+      modelProvider: options?.modelProvider,
+      modelId: options?.modelId,
+      thinkingLevel: options?.thinkingLevel,
+      scope: options?.scope,
+      activateKbIds: options?.activateKbIds,
+      activateHostIds: options?.activateHostIds,
+    })
 
-  const activeSessionId = submitRes.conversation.id
-  const fallbackModel = submitRes.conversation.modelId || options?.modelId || 'llm'
-  yield {
-    type: 'init',
-    session_id: activeSessionId,
-    message_id: `msg_${submitRes.submissionId}`,
-    user_message_id: `user_${submitRes.submissionId}`,
+    activeSessionId = submitRes.conversation.id
+    fallbackModel = submitRes.conversation.modelId || options?.modelId || 'llm'
+    lastInputId = submitRes.submissionId
+    yield {
+      type: 'init',
+      session_id: activeSessionId,
+      message_id: entryMessageId(submitRes.submissionId),
+      user_message_id: submissionMessageId(submitRes.submissionId),
+    }
   }
 
   // 2. Attach to native pi-durable watchEvents SSE stream
@@ -883,7 +900,8 @@ export async function* streamAgentChat(
   const decoder = new TextDecoder()
   let buffer = ''
   const toolStartTimes = new Map<string, number>()
-  const text = createStreamTextReconciler()
+  let text = createStreamTextReconciler()
+  let startsRun = false
   let genCounter = 0
   let activeGenSpanId: string | null = null
   let activeGenStartMs = Date.now()
@@ -968,6 +986,23 @@ export async function* streamAgentChat(
               yield { type: 'compaction_start' }
             }
             const entries: any[] = Array.isArray(snap?.entries) ? snap.entries : []
+            // 首帧和积压后的替换快照不会重放 placed。按当前回答的输入顺序恢复漏掉的分界，
+            // 只有 inputs[0] 是停止生成时应回退的提问。
+            const inputs: number[] = snap?.run?.inputs ?? []
+            if (inputs.length && inputs.at(-1) !== lastInputId) {
+              const users = entries.filter((entry) => entry?.kind === 'pi.user').slice(-inputs.length)
+              text = createStreamTextReconciler()
+              const startIdx = lastInputId === undefined ? 0 : inputs.indexOf(lastInputId) + 1
+              for (let i = startIdx; i < inputs.length; i++) {
+                lastInputId = inputs[i]
+                yield {
+                  type: 'input_placed',
+                  startsRun: i === 0,
+                  submissionId: lastInputId,
+                  user_message_id: users[i]?.id !== undefined ? entryMessageId(users[i].id) : undefined,
+                }
+              }
+            }
             contextMessages.length = 0
             contextIndexByEntry.clear()
             callByEntry.clear()
@@ -1456,6 +1491,19 @@ export async function* streamAgentChat(
               phase: 'end',
               retry_attempt: ev.attempt,
             }
+          } else if (ev.type === 'submission' && ev.record?.type === 'input' && ev.record.status === 'placed') {
+            lastInputId = ev.record.id
+            // 保留模型上下文，下一张过程卡和正文从空白开始。
+            text = createStreamTextReconciler()
+            activeGenSpanId = null
+            yield {
+              type: 'input_placed',
+              startsRun,
+              requestId: ev.record.requestId,
+              submissionId: ev.record.id,
+              user_message_id: entryMessageId(ev.record.entry),
+            }
+            startsRun = false
           } else if (ev.type === 'inbox_update') {
             yield {
               type: 'inbox_update',
@@ -1467,6 +1515,8 @@ export async function* streamAgentChat(
               detail: ev.message || 'Task failed',
             }
             return
+          } else if (ev.type === 'run_end' && ev.continues) {
+            startsRun = true
           } else if (ev.type === 'run_end') {
             yield {
               type: 'done',
