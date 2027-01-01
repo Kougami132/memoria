@@ -1,11 +1,16 @@
 import { Type } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
+  CompactionTask,
+  GenerationTask,
   configure,
   defineExtension,
   defineTool,
+  hook,
   section,
+  wrapTool,
   type Extension,
+  type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import {
   channelToHostKey,
@@ -15,12 +20,29 @@ import {
   type HostChannelKey,
   type SessionDynamicGrant,
 } from "../../shared/types.ts";
+import { contentText } from "../../shared/content-text.ts";
 import type { AppDatabase } from "../db/database.ts";
 import type { HostManager } from "../host/executor.ts";
-import { CommandGuard, analyzeHostOperation } from "../host/guard.ts";
+import { analyzeHostOperation } from "../host/guard.ts";
 import type { HybridRagPipeline } from "../rag/hybrid-retriever.ts";
 import { MemoriaScopeDoc, type MemoriaScopeDocState } from "./documents.ts";
 import { executeWebSearch, fetchWebPage } from "./web-search.ts";
+import {
+  createReadResultTool,
+  effectiveReplacements,
+  handleAfterTools,
+  offloadSingleResult,
+  resolveBudget,
+  safeBeforeRequestFallback,
+  safeFailurePreview,
+  verifyBeforeRequest,
+  type PendingReplacement,
+  type ResultBudget,
+  type ToolResultService,
+} from "./tool-results.ts";
+
+/** 预算内的工具结果可能占用的 UTF-8 字节与行数，抬高 pi 默认的 50 KiB / 2,000 行兜底上限。 */
+const RESULT_OUTPUT_LIMITS = { maxBytes: 1_000_000, maxLines: 100_001 };
 
 const AUDIT_PREVIEW_CHARS = 500;
 
@@ -113,11 +135,19 @@ export function resolveToolAgentMeta(toolName: string): {
   return { agent_id: "main", agent_name: "Agent", agent_role: "orchestrator" };
 }
 
-function collectSubagentTrace(entries: readonly any[], parentCallId: string) {
+function collectSubagentTrace(
+  entries: readonly any[],
+  parentCallId: string,
+  pendingReplacements: readonly PendingReplacement[] = [],
+) {
   const sources: any[] = [];
   const spans: any[] = [];
   const toolSpanMap = new Map<string, any>();
   const contextMessages: Array<Record<string, unknown>> = [];
+  // 子会话同样按生效的上下文替换重建模型输入；替换从被替换条目生效（模型在下一次请求里就收到它）。
+  // 尚未补交的待恢复替换与已落盘的替换记录一样生效：模型当时收到的就是预览。
+  const effectiveByEntry = effectiveReplacements(entries, pendingReplacements);
+  const cloneContext = () => contextMessages.map((message) => ({ ...message }));
   let promptTokens = 0;
   let completionTokens = 0;
   let totalTokens = 0;
@@ -135,16 +165,7 @@ function collectSubagentTrace(entries: readonly any[], parentCallId: string) {
       }
     } else if (entry.kind === "pi.user") {
       const userMsg = entry.model?.[0];
-      const text =
-        typeof userMsg?.content === "string"
-          ? userMsg.content
-          : Array.isArray(userMsg?.content)
-            ? userMsg.content
-                .filter((b: any) => b.type === "text")
-                .map((b: any) => b.text)
-                .join("\n")
-            : "";
-      contextMessages.push({ role: "user", content: text });
+      contextMessages.push({ role: "user", content: contentText(userMsg?.content, "\n") });
     } else if (entry.kind === "pi.assistant") {
       const asst = entry.model?.[0];
       if (!asst || asst.stopReason === "error") continue;
@@ -204,7 +225,7 @@ function collectSubagentTrace(entries: readonly any[], parentCallId: string) {
         reasoning: thought || null,
         usage: genUsage,
         data: {
-          input: [...contextMessages],
+          input: cloneContext(),
           output: Object.keys(genOutput).length > 0 ? genOutput : content || null,
         },
       });
@@ -234,21 +255,18 @@ function collectSubagentTrace(entries: readonly any[], parentCallId: string) {
     } else if (entry.kind === "pi.tool-result") {
       const toolMsg = entry.model?.[0];
       if (!toolMsg) continue;
-      const outText = Array.isArray(toolMsg.content)
-        ? toolMsg.content
-            .filter((b: any) => b.type === "text")
-            .map((b: any) => b.text)
-            .join("\n")
-        : "";
+      const outText = contentText(toolMsg.content, "\n");
+      const effectiveText = effectiveByEntry.get(Number(entry.id))?.text ?? outText;
       contextMessages.push({
         role: "tool",
         tool_call_id: toolMsg.toolCallId,
         name: toolMsg.toolName,
-        content: outText,
+        content: effectiveText,
       });
       const span = toolSpanMap.get(toolMsg.toolCallId);
       if (span) {
-        span.data.output = outText;
+        span.data.output = effectiveText;
+        if (effectiveText !== outText) span.data.original_output = outText;
         span.ended_at =
           typeof toolMsg.timestamp === "number"
             ? new Date(toolMsg.timestamp).toISOString()
@@ -292,9 +310,19 @@ export function createMemoriaExtensions(
   db: AppDatabase,
   pipeline: HybridRagPipeline,
   hostManager: HostManager,
+  toolResults: ToolResultService,
 ): MemoriaExtensionsBundle {
   /** 由 `createMemoriaExtensions` 末尾回填：发现/激活工具需要按最新作用域重新解析扩展集。 */
   let bundle!: MemoriaExtensionsBundle;
+
+  /** 所属主会话的持久化会话 ID：只用于管理清理范围，不授予跨会话读取权限。 */
+  const ownerConversationOf = async (api: any, context: any): Promise<string> => {
+    const scope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
+    const own = db.getConversation(String(api.conversationId));
+    const rootId = scope?.rootConversationId ?? own?.id ?? String(api.conversationId);
+    const root = db.getConversation(rootId);
+    return String(root?.durableId ?? api.conversationId);
+  };
 
   /**
    * 解析根会话作用域：子会话通过 `rootConversationId` 把审批与主机配置冒泡到根父会话，
@@ -388,19 +416,14 @@ export function createMemoriaExtensions(
     }, context);
   };
 
-  const base = defineExtension({
-    name: "memoria-base",
-    sections: [
-      section(
-        "system_instructions",
-        () => {
-          const eff = db.getEffectiveSettings();
-          return eff.system_prompt;
-        },
-        { tag: false },
-      ),
-    ],
-  });
+  const baseSection = section(
+    "system_instructions",
+    () => {
+      const eff = db.getEffectiveSettings();
+      return eff.system_prompt;
+    },
+    { tag: false },
+  );
 
   /**
    * 主会话常驻的轻量发现与激活扩展：不预注任何实例，只在用户明确点名时增量激活。
@@ -702,7 +725,11 @@ export function createMemoriaExtensions(
     args: { host_id: string; command?: string; path?: string; lines?: number },
     api: any,
     context: any,
-  ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> => {
+  ): Promise<{
+    content: Array<{ type: "text"; text: string }>;
+    isError?: boolean;
+    details?: any;
+  }> => {
     const started = Date.now();
     const scope = await api.snapshot(MemoriaScopeDoc, api.conversationId, context);
     const {
@@ -873,20 +900,20 @@ export function createMemoriaExtensions(
         // `runOnHost` 的返回值已完成输出凭据脱敏与主机连接标识脱敏，此处只做长度截断。
         outputPreview: truncatePreview(res.output),
       });
-      await api.details(
-        {
-          host_id: targetHost.id,
-          host_name: targetHost.name,
-          command: commandLabel,
-          exit_code: res.exitCode,
-          status: "completed",
-        },
-        context,
-      );
-      const truncated = new CommandGuard().truncateOutput(res.output);
+      const completedDetails = {
+        host_id: targetHost.id,
+        host_name: targetHost.name,
+        command: commandLabel,
+        exit_code: res.exitCode,
+        status: "completed",
+        ...(res.truncated ? { collection_capped: true } : {}),
+      };
+      await api.details(completedDetails, context);
+      // 8,000 字符从截断点改为卸载门槛：已脱敏全文交给卸载层，由预算决定预览或原文。
       return {
-        content: [{ type: "text" as const, text: truncated || "(命令执行成功，无标准输出)" }],
+        content: [{ type: "text" as const, text: res.output || "(命令执行成功，无标准输出)" }],
         isError: res.exitCode !== 0,
+        details: completedDetails,
       };
     } catch (err: any) {
       // 外层异常同样必须经过完整脱敏出口（输出凭据脱敏 + 主机连接标识脱敏）后才可进入模型上下文与审计预览。
@@ -1116,7 +1143,11 @@ export function createMemoriaExtensions(
             async (tx) => (await tx.scanEntries({ conversationId: childId, order: "ascending" }, 200)).items,
             context,
           );
-          const childTrace = collectSubagentTrace(childEntries, api.callId);
+          const childTrace = collectSubagentTrace(
+            childEntries,
+            api.callId,
+            toolResults.listPendingReplacements(String(childId)),
+          );
           const detailsPayload = {
             conversationId: Number(childId),
             task: args.task,
@@ -1142,6 +1173,126 @@ export function createMemoriaExtensions(
         },
       }),
     ],
+  });
+
+  // 基础扩展：主、子会话共有。包含受限回读工具、单条卸载包装与整轮预算钩子。
+  const wrappedTools: ToolRegistration[] = [discovery, knowledge, host, web, subagent]
+    .flatMap((extension) => [...(extension.tools ?? [])]);
+  const base: Extension = defineExtension({
+    name: "memoria-base",
+    sections: [baseSection],
+    tools: [createReadResultTool(toolResults) as ToolRegistration],
+    hooks: [
+      hook(GenerationTask, {
+        // 发出请求前按最终有效上下文复核本轮工具结果，补齐缺失的替换。
+        beforeRequest: async (request, api, context) => {
+          try {
+            const ownerConversationId = await ownerConversationOf(api, context);
+            const messages = await verifyBeforeRequest(toolResults, {
+              messages: request.messages,
+              api,
+              context,
+              ownerConversationId,
+            });
+            return messages ? { messages } : undefined;
+          } catch {
+            // 复核失败时只做纯文本安全替换，绝不把超限原文交给模型。
+            let budget;
+            try {
+              const runtimeApi = api as any;
+              const agent = await runtimeApi.agent(context);
+              budget = await resolveBudget(toolResults, {
+                conversationId: api.conversationId,
+                context,
+                model: agent?.model,
+                models: api.models,
+              });
+            } catch {
+              budget = undefined;
+            }
+            return {
+              messages: safeBeforeRequestFallback(toolResults, { messages: request.messages, budget }),
+            };
+          }
+        },
+        // 整轮预算：对齐本轮全部结果，超限时优先卸载最大的结果。
+        afterTools: async (assistant, results, api, context) => {
+          try {
+            const ownerConversationId = await ownerConversationOf(api, context);
+            await handleAfterTools(toolResults, {
+              assistantEntryId: Number(assistant),
+              resultEntryIds: results.map((id) => Number(id)),
+              api,
+              context,
+              ownerConversationId,
+            });
+          } catch {
+            // 钩子异常时由发出请求前的复核补齐替换。
+          }
+        },
+      }),
+      hook(CompactionTask, {
+        // 待补交的替换仍未落盘时，摘要模型会读到被替换前的原文：宁可不做摘要，也不把原文交给模型。
+        beforeCompact: async (compaction, api) => {
+          const pending = toolResults.listPendingReplacements(String(api.conversationId));
+          if (pending.length === 0) return undefined;
+          const summarized = new Set(compaction.entries.map((entry: any) => Number(entry.id)));
+          return pending.some((record) => summarized.has(record.entryId)) ? { decline: true } : undefined;
+        },
+      }),
+    ],
+    wraps: wrappedTools.map((tool) =>
+      wrapTool(tool, (target) => ({
+        ...target,
+        outputLimits: RESULT_OUTPUT_LIMITS,
+        async execute(args: any, api: any, context: any) {
+          const result = await target.execute(args, api, context);
+          try {
+            const ownerConversationId = await ownerConversationOf(api, context);
+            return await offloadSingleResult({
+              service: toolResults,
+              toolName: target.name,
+              result,
+              api,
+              context,
+              ownerConversationId,
+            });
+          } catch {
+            // 保护失败时只给受预算约束的安全预览，保留原调用标识与执行状态。
+            const text = contentText(result.content);
+            if (!text) return result;
+            let budget: ResultBudget | undefined;
+            try {
+              const agent = await api.agent(context);
+              budget = await resolveBudget(toolResults, {
+                conversationId: api.conversationId,
+                context,
+                model: agent?.model,
+                models: api.models,
+                callId: api.callId,
+              });
+            } catch {
+              budget = undefined;
+            }
+            return {
+              ...result,
+              content: [
+                {
+                  type: "text" as const,
+                  text: safeFailurePreview({
+                    text,
+                    budget,
+                    toolName: target.name,
+                    isError: result.isError === true,
+                    callId: api.callId,
+                  }),
+                },
+              ],
+            };
+          }
+        },
+      })) as any,
+    ),
   });
 
   bundle = {

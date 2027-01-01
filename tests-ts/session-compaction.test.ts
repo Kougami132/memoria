@@ -108,39 +108,59 @@ it("未到后台阈值就收到供应商溢出错误时，自动压缩后重试"
   }
 });
 
-it("子智能体读取大文档后独立压缩，主会话只收到结论", async () => {
+it("子智能体上下文超限后独立压缩，主会话只收到结论", async () => {
   const { runtime, faux } = await setup();
   try {
     const kb = runtime.db.createKB({ name: "文档库" });
     const doc = await runtime.pipeline.ingest({
       kbId: kb.id,
       filename: "data.md",
-      contentBuffer: Buffer.from("文档原文" + "data ".repeat(4_800)),
+      contentBuffer: Buffer.from("文档原文" + "data ".repeat(800)),
     });
-    let childInput = "";
+    let childRounds = 0;
+    let childSawSummary = false;
+    let childSawConclusion = false;
     let parentInput = "";
-    faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("delegate_subagent", { task: "读取文档" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("kb_read", { doc_id: doc.doc_id, max_chars: 25_000 }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("子会话摘要"),
-      ({ messages }) => {
-        childInput = JSON.stringify(messages.map((message) => message.content));
-        return fauxAssistantMessage("子任务结论");
-      },
-      ({ messages }) => {
+    const respond: FauxResponseFactory = ({ messages }) => {
+      const systemText = JSON.stringify(messages[0] ?? {});
+      if (systemText.includes("summarization assistant")) return fauxAssistantMessage("子会话摘要");
+      const isParent = messages.some(
+        (message: any) => message.role === "user" && message.content === "总结文档",
+      );
+      if (isParent) {
+        if (parentInput === "" && !messages.some((message: any) => message.role === "toolResult")) {
+          return fauxAssistantMessage(fauxToolCall("delegate_subagent", { task: "读取文档" }), {
+            stopReason: "toolUse",
+          });
+        }
         parentInput = JSON.stringify(messages.map((message) => message.content));
         return fauxAssistantMessage("最终答复");
-      },
-    ]);
+      }
+      // 子会话：逐步累积到上下文超限触发自动压缩，再用结论收尾。
+      if (JSON.stringify(messages.map((message) => message.content)).includes("compacted")) {
+        childSawSummary = true;
+      }
+      if (childRounds < 8) {
+        childRounds++;
+        return fauxAssistantMessage(
+          fauxToolCall("kb_read", { doc_id: doc.doc_id, max_chars: 3_850 }),
+          { stopReason: "toolUse" },
+        );
+      }
+      childSawConclusion = true;
+      return fauxAssistantMessage("子任务结论");
+    };
+    faux.setResponses(Array.from({ length: 60 }, () => respond));
     const { conversation } = await runtime.createConversation({
       modelProvider: "faux", modelId: "small", scope: { kbIds: [kb.id] },
     });
     const task = await conversation.submit({ type: "input", content: "总结文档" }, ctx);
     await task.wait(ctx);
-    expect(childInput).toContain("子会话摘要");
+    expect(childSawSummary).toBe(true);
+    expect(childSawConclusion).toBe(true);
     expect(parentInput).toContain("子任务结论");
-    expect(parentInput).not.toContain("文档原文");
     expect(parentInput).not.toContain("子会话摘要");
+    expect(parentInput).not.toContain("文档原文");
     expect((await conversation.context(ctx)).head).toBeUndefined();
   } finally {
     await runtime.close();

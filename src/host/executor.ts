@@ -29,10 +29,28 @@ export interface HostExecutionOutput {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** 输出采集触达 256 KiB 上限。 */
+  truncated?: boolean;
 }
 
 /** SSH 接收层字节硬上限：超出即截断并关闭流，杜绝大文件 cat 撑爆内存。 */
 export const MAX_STREAM_BYTES = 256 * 1024;
+
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const gbkDecoder = new TextDecoder("gbk");
+
+/**
+ * 远端输出解码：中文 Windows 的 cmd.exe 按 CP936（GBK）写控制台，字节流不是合法 UTF-8，
+ * 统一按 UTF-8 解码会得到一片 U+FFFD。这里先严格按 UTF-8 解码，失败再按 GBK 回退。
+ */
+function decodeHostOutput(bytes: Buffer): string {
+  if (bytes.length === 0) return "";
+  try {
+    return utf8FatalDecoder.decode(bytes);
+  } catch {
+    return gbkDecoder.decode(bytes);
+  }
+}
 
 const MIN_HOST_TIMEOUT_MS = 5_000;
 const MAX_HOST_TIMEOUT_MS = 600_000;
@@ -89,14 +107,57 @@ export function redactHostOutput(text: string | null | undefined): string {
     "$1=[REDACTED]",
   );
 
-  // URI 内嵌密码：`scheme://user:password@host`
+  // URI 内嵌密码：`scheme://user:password@host`。任意长度的 scheme 都要脱敏；
+  // 只从 scheme 起点开始匹配，避免长串字母数字/Base64 输出上的回溯。
   out = out.replace(
-    /([A-Za-z][A-Za-z0-9+.-]*:\/\/[^:/@\s]+:)([^@\s/]+)(@)/g,
+    /(?<![A-Za-z0-9+.-])([A-Za-z0-9+.-]+:\/\/[^:/@\s]+:)([^@\s/]+)(@)/g,
     "$1[REDACTED]$3",
   );
 
   // Authorization: Bearer <token>
   out = out.replace(/(Authorization\s*:\s*Bearer\s+)(\S+)/gi, "$1[REDACTED]");
+
+  return out;
+}
+
+/**
+ * 输出在敏感字段中途结束（采集触顶、错误信息截断等）时，结束标记缺失使整块规则失效。
+ * 此处遮蔽或省略未完整采集的敏感片段，绝不依赖结束标记。
+ * 截断提示只是工具输出文字，不能当作可信边界：按提示分段处理每一段。
+ */
+export function redactIncompleteSecrets(text: string | null | undefined): string {
+  if (!text) return "";
+  const NOTE_RE = /(\n*\.\.\. \[Output truncated at \d+ bytes\] \.\.\.)/g;
+  const parts = text.split(NOTE_RE);
+  return parts
+    .map((part, index) => (index % 2 === 1 ? part : redactIncompleteSegment(part)))
+    .join("");
+}
+
+function redactIncompleteSegment(text: string): string {
+  if (!text) return "";
+  let out = text;
+
+  // 1) 未闭合的私钥块：从最后一个 BEGIN 起整段省略。
+  const begin = out.lastIndexOf("-----BEGIN ");
+  if (begin >= 0) {
+    const rest = out.slice(begin);
+    if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(rest) && !/-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(rest)) {
+      out = `${out.slice(0, begin)}[已省略未完整采集的私钥内容]`;
+    }
+  }
+
+  // 2) 末尾未闭合的 JSON 密钥字段：`"password": "...`
+  out = out.replace(
+    /("[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|AUTH_TOKEN|BEARER_TOKEN)[A-Za-z0-9_]*"\s*:\s*")[^"\\]*$/i,
+    '$1[REDACTED]',
+  );
+
+  // 3) 末尾未闭合的赋值密钥字段：`DB_PASSWORD=...` / `API_KEY='...`
+  out = out.replace(
+    /(\b[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|AUTH_TOKEN|BEARER_TOKEN)[A-Za-z0-9_]*\s*=\s*)("?)([^"\s;&|]*)$/i,
+    "$1$2[REDACTED]",
+  );
 
   return out;
 }
@@ -332,16 +393,13 @@ export async function executeSshCommand(
     conn.on("ready", () => {
       conn.exec(command, (err, stream) => {
         if (err) return done(err);
-        let stdout = "";
-        let stderr = "";
+        // 原始字节先落桶，流结束再整体解码：既不会被网络分包切断多字节字符，也留得下 GBK 回退的余地。
+        const stdoutChunks: Buffer[] = [];
+        const stderrChunks: Buffer[] = [];
         let totalBytes = 0;
         let truncated = false;
 
         const finishTruncated = () => {
-          const note = `\n\n... [Output truncated at ${MAX_STREAM_BYTES} bytes] ...`;
-          if (!stdout.includes("[Output truncated at") && !stderr.includes("[Output truncated at")) {
-            stdout += note;
-          }
           try {
             stream.close();
           } catch {
@@ -362,9 +420,7 @@ export async function executeSshCommand(
             chunk = data.subarray(0, remaining);
             truncated = true;
           }
-          const text = chunk.toString("utf8");
-          if (target === "stdout") stdout += text;
-          else stderr += text;
+          (target === "stdout" ? stdoutChunks : stderrChunks).push(Buffer.from(chunk));
           totalBytes += chunk.length;
           if (truncated) finishTruncated();
         };
@@ -372,10 +428,16 @@ export async function executeSshCommand(
         stream.on("data", (data: Buffer) => appendChunk("stdout", data));
         stream.stderr.on("data", (data: Buffer) => appendChunk("stderr", data));
         stream.on("close", (code: number | null, signal: string | null) => {
+          let stdout = decodeHostOutput(Buffer.concat(stdoutChunks));
+          const stderr = decodeHostOutput(Buffer.concat(stderrChunks));
+          if (truncated && !stdout.includes("[Output truncated at")) {
+            stdout += `\n\n... [Output truncated at ${MAX_STREAM_BYTES} bytes] ...`;
+          }
           done(null, {
             exitCode: typeof code === "number" ? code : signal ? 128 : 0,
             stdout,
             stderr,
+            ...(truncated ? { truncated: true } : {}),
           });
         });
         stream.on("error", (streamErr: Error) => {
@@ -686,40 +748,37 @@ export class HostManager {
       throw new Error(`Host not found: ${hostId}`);
     }
     const start = Date.now();
+    // Linux/macOS 走 `uname -sr`；Windows 没有 uname，回退 `cmd /c ver`（对 cmd / PowerShell 默认 shell 都可用）。
+    const osProbes = ["uname -sr", "cmd /c ver"];
+    const run = (command: string): Promise<HostExecutionOutput> =>
+      this.customRunner ? this.customRunner(host, command) : executeSshCommand(host, command, 8000);
 
     try {
-      if (this.customRunner) {
-        const res = await this.customRunner(host, "uname -sr");
-        const latency = Math.max(1, Date.now() - start);
+      let failure = "";
+      for (const probe of osProbes) {
+        const res = await run(probe);
         if (res.exitCode === 0) {
           const osInfo = res.stdout.trim() || "Linux";
+          const latency = Math.max(1, Date.now() - start);
           this.updateHost(hostId, { status: "active", os_info: osInfo });
-          return { ok: true, status: "active", latency_ms: latency, os_info: osInfo, message: "连接正常" };
+          return {
+            ok: true,
+            status: "active",
+            latency_ms: latency,
+            os_info: osInfo,
+            message: "连接成功",
+          };
         }
-        this.updateHost(hostId, { status: "error" });
-        return { ok: false, status: "error", latency_ms: latency, message: res.stderr || "SSH 命令执行失败" };
+        failure = failure || res.stderr.trim() || res.stdout.trim();
       }
 
-      const res = await executeSshCommand(host, "uname -sr", 8000);
       const latency = Math.max(1, Date.now() - start);
-      if (res.exitCode === 0) {
-        const osInfo = res.stdout.trim() || "Linux";
-        this.updateHost(hostId, { status: "active", os_info: osInfo });
-        return {
-          ok: true,
-          status: "active",
-          latency_ms: latency,
-          os_info: osInfo,
-          message: "连接成功",
-        };
-      }
-
       this.updateHost(hostId, { status: "error" });
       return {
         ok: false,
         status: "error",
         latency_ms: latency,
-        message: res.stderr.trim() || res.stdout.trim() || "SSH 命令执行失败",
+        message: failure || "SSH 命令执行失败",
       };
     } catch (err: any) {
       const latency = Math.max(1, Date.now() - start);
@@ -781,10 +840,20 @@ export class HostManager {
 
   /**
    * 主机输出统一脱敏出口：先跑既有输出凭据脱敏规则（URI 内嵌密码等），
-   * 再按 `hosts` 表登记记录做主机连接标识脱敏。
+   * 再按 `hosts` 表登记记录做主机连接标识脱敏，最后遮蔽没有结束标记的敏感片段。
+   * 未闭合的私钥块与密钥字段不依赖采集触顶：错误信息或正常输出都可能在中途结束。
    */
   redactOutput(text: string | null | undefined): string {
-    return redactHostEndpoints(redactHostOutput(text), this.collectEndpointTargets());
+    const redacted = redactHostEndpoints(redactHostOutput(text), this.collectEndpointTargets());
+    return redactIncompleteSecrets(redacted);
+  }
+
+  /** 标准输出与错误输出各自脱敏后再合并：一个流的截断提示不能充当另一个流的可信边界。 */
+  private combineStreams(res: HostExecutionOutput): string {
+    const parts = [res.stdout, res.stderr]
+      .filter((part): part is string => Boolean(part))
+      .map((part) => this.redactOutput(part));
+    return parts.join("\n").trim();
   }
 
   private hostTimeoutMs(host: { timeout_seconds?: number }): number {
@@ -795,7 +864,7 @@ export class HostManager {
   async runOnHost(
     hostId: string,
     command: string,
-  ): Promise<{ exitCode: number; output: string }> {
+  ): Promise<{ exitCode: number; output: string; truncated?: boolean }> {
     const host = this.getDecryptedHost(hostId);
     if (!host) {
       throw new Error(`Host ${hostId} not found`);
@@ -807,14 +876,14 @@ export class HostManager {
 
     if (this.customRunner) {
       const res = await this.customRunner(host, finalCmd);
-      const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-      return { exitCode: res.exitCode, output: this.redactOutput(combined) };
+      const truncated = res.truncated === true;
+      return { exitCode: res.exitCode, output: this.combineStreams(res), ...(truncated ? { truncated: true } : {}) };
     }
 
     try {
       const res = await executeSshCommand(host, finalCmd, this.hostTimeoutMs(host));
-      const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
-      return { exitCode: res.exitCode, output: this.redactOutput(combined) };
+      const truncated = res.truncated === true;
+      return { exitCode: res.exitCode, output: this.combineStreams(res), ...(truncated ? { truncated: true } : {}) };
     } catch (err: any) {
       return { exitCode: 255, output: this.redactOutput(err?.message || String(err)) };
     }

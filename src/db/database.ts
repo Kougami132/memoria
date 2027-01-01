@@ -394,6 +394,52 @@ export class AppDatabase {
       );
     `);
 
+    // 工具结果卸载引用：关联所属主会话、实际产生结果的会话、原调用与结果条目。
+    // 结果文件本身保存在独立目录，完整备份与恢复需同时覆盖 SQLite 与该目录。
+    this.raw.exec(`
+      CREATE TABLE IF NOT EXISTS tool_result_refs (
+        id TEXT PRIMARY KEY,
+        path TEXT NOT NULL,
+        owner_conversation_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        entry_id INTEGER,
+        call_id TEXT,
+        tool_name TEXT,
+        mode TEXT NOT NULL DEFAULT 'single',
+        chars INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_tool_result_refs_conversation ON tool_result_refs(conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_tool_result_refs_owner ON tool_result_refs(owner_conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_tool_result_refs_call ON tool_result_refs(conversation_id, call_id);
+    `);
+
+    // 待补交的工具结果替换：上下文替换记录提交失败（含进程重启）时，保留实际发给模型的预览、说明与执行状态。
+    this.raw.exec(`
+      CREATE TABLE IF NOT EXISTS tool_result_replacements (
+        conversation_id TEXT NOT NULL,
+        entry_id INTEGER NOT NULL,
+        call_id TEXT,
+        tool_name TEXT,
+        text TEXT NOT NULL,
+        details_json TEXT,
+        is_error INTEGER NOT NULL DEFAULT 0,
+        action TEXT NOT NULL DEFAULT 'shorten',
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, entry_id)
+      );
+    `);
+    // 已存在旧表时补上执行状态与卸载动作，避免替换后的失败结果变成成功。
+    if (this.hasTable("tool_result_replacements")) {
+      if (!this.hasColumn("tool_result_replacements", "is_error")) {
+        this.raw.exec("ALTER TABLE tool_result_replacements ADD COLUMN is_error INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!this.hasColumn("tool_result_replacements", "action")) {
+        this.raw.exec("ALTER TABLE tool_result_replacements ADD COLUMN action TEXT NOT NULL DEFAULT 'shorten'");
+      }
+    }
+
     if (this.hasTable("runtime_settings")) {
       this.raw.exec(`
         INSERT OR IGNORE INTO app_settings (key, value, updated_at)
@@ -966,15 +1012,19 @@ export class AppDatabase {
     return Number(res.changes) > 0;
   }
 
-  truncateConversationEntries(durableId: number, targetEntryId: number, inclusive = true): number {
+  truncateConversationEntries(
+    durableId: number,
+    targetEntryId: number,
+    inclusive = true,
+  ): { count: number; callIds: string[]; childConversationIds: string[] } {
     const rows = this.raw
       .prepare("SELECT id, record FROM entries WHERE conversation_id = ? ORDER BY id ASC")
       .all(durableId) as Array<{ id: number; record: string }>;
-    if (rows.length === 0) return 0;
+    if (rows.length === 0) return { count: 0, callIds: [], childConversationIds: [] };
 
     const ids = rows.map((r) => r.id);
     const idx = ids.indexOf(targetEntryId);
-    if (idx === -1) return 0;
+    if (idx === -1) return { count: 0, callIds: [], childConversationIds: [] };
 
     let startIndex = idx;
     if (inclusive) {
@@ -1002,7 +1052,22 @@ export class AppDatabase {
     }
 
     const targetIds = ids.slice(startIndex);
-    if (targetIds.length === 0) return 0;
+    if (targetIds.length === 0) return { count: 0, callIds: [], childConversationIds: [] };
+
+    // 被删除的工具结果条目对应的调用标识与子任务会话，用于同步撤销结果引用。
+    const callIds: string[] = [];
+    const childConversationIds: string[] = [];
+    for (const row of rows.slice(startIndex)) {
+      try {
+        const rec = JSON.parse(row.record);
+        const message = rec.model?.[0];
+        if (rec.kind === "pi.tool-result" && message?.toolCallId) {
+          callIds.push(String(message.toolCallId));
+          const child = message.details?.conversationId;
+          if (child !== undefined && child !== null) childConversationIds.push(String(child));
+        }
+      } catch {}
+    }
 
     const ph = targetIds.map(() => "?").join(",");
     this.raw
@@ -1074,7 +1139,7 @@ export class AppDatabase {
         .run(now, durableId);
     }
 
-    return targetIds.length;
+    return { count: targetIds.length, callIds, childConversationIds };
   }
 
   // ------------------------------------------------------------------

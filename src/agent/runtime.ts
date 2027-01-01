@@ -46,7 +46,17 @@ import {
 import { ModelsRegistryManager } from "./models-registry.ts";
 import { inferChatModelSpec } from "./model-specs.ts";
 import { ContextUsageReader } from "./context-usage.ts";
+import {
+  ToolResultService,
+  effectiveReplacements,
+  evaluateRoundPause,
+  retryPendingReplacements,
+  type PendingReplacement,
+} from "./tool-results.ts";
 import type { ContextUsage } from "../../shared/context-usage.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 export interface FormattedMessage {
   id: string;
@@ -179,7 +189,9 @@ export class MemoriaAgentRuntime {
   readonly registry: Registry;
   readonly extensionsBundle: MemoriaExtensionsBundle;
   readonly harness: Harness;
+  readonly toolResults: ToolResultService;
   private readonly contextUsage: ContextUsageReader;
+  private readonly gcTimer: NodeJS.Timeout;
 
   private constructor(
     db: AppDatabase,
@@ -191,6 +203,8 @@ export class MemoriaAgentRuntime {
     extensionsBundle: MemoriaExtensionsBundle,
     harness: Harness,
     contextUsage: ContextUsageReader,
+    toolResults: ToolResultService,
+    gcTimer: NodeJS.Timeout,
   ) {
     this.db = db;
     this.pipeline = pipeline;
@@ -201,6 +215,8 @@ export class MemoriaAgentRuntime {
     this.extensionsBundle = extensionsBundle;
     this.harness = harness;
     this.contextUsage = contextUsage;
+    this.toolResults = toolResults;
+    this.gcTimer = gcTimer;
     this.qqBot = new QQBotService(db, this);
   }
 
@@ -210,6 +226,8 @@ export class MemoriaAgentRuntime {
     customProviders?: Provider[];
     hostRunner?: HostTransportRunner;
     context?: Context;
+    /** 结果文件目录；缺省时与 SQLite 同级的 tool-results 子目录，内存库用临时目录。 */
+    toolResultDir?: string;
   }): Promise<MemoriaAgentRuntime> {
     const context = options?.context ?? BACKGROUND_CONTEXT;
     const db = options?.db ?? new AppDatabase(options?.dbPath);
@@ -218,7 +236,15 @@ export class MemoriaAgentRuntime {
     const hostManager = new HostManager(db, { customRunner: options?.hostRunner });
     const modelsManager = new ModelsRegistryManager(db, options?.customProviders);
     const registry = createRegistry();
-    const extensionsBundle = createMemoriaExtensions(db, pipeline, hostManager);
+    const dbPath = db.dbPath;
+    const resultDir =
+      options?.toolResultDir ??
+      process.env.MEMORIA_TOOL_RESULTS_DIR ??
+      (dbPath === ":memory:" || !dbPath
+        ? mkdtempSync(join(tmpdir(), "memoria-tool-results-"))
+        : join(dirname(dbPath), "tool-results"));
+    const toolResults = new ToolResultService(db, resultDir);
+    const extensionsBundle = createMemoriaExtensions(db, pipeline, hostManager, toolResults);
     for (const ext of extensionsBundle.all) {
       registry.install(ext);
     }
@@ -228,7 +254,11 @@ export class MemoriaAgentRuntime {
       storage,
       {
         models: modelsManager.models,
-        registry: withAutomaticCompaction(registry),
+        registry: withAutomaticCompaction(registry, evaluateRoundPause, (runtime, context) =>
+          retryPendingReplacements(toolResults, runtime as any, context),
+        ),
+        // 受限只读环境：模型只能读取当前会话获授权的结果文件。
+        env: (target) => toolResults.restrictedEnv(String(target.conversationId)),
         settings: {
           extensions: [
             extensionsBundle.base,
@@ -252,13 +282,23 @@ export class MemoriaAgentRuntime {
     );
 
     harness.resume();
+    toolResults.attach(harness, modelsManager.models);
+    // 定期回收失去引用与异常中断遗留的结果文件。
+    const gcTimer = setInterval(() => {
+      try {
+        toolResults.collectGarbage();
+      } catch {
+        // 回收失败不影响主流程，下次轮询重试。
+      }
+    }, 10 * 60 * 1000);
+    gcTimer.unref?.();
     const eff = db.getEffectiveSettings();
     vaultManager.startPolling(Number(eff.vault_sync_interval_minutes) || 15);
     createLogger("memoria.agent.runtime").info(
       `运行时已启动 (llm=${eff.llm_model || "-"}, 同步间隔=${eff.vault_sync_interval_minutes || 15}min)`,
     );
 
-    return new MemoriaAgentRuntime(
+    const runtime = new MemoriaAgentRuntime(
       db,
       pipeline,
       vaultManager,
@@ -268,7 +308,10 @@ export class MemoriaAgentRuntime {
       extensionsBundle,
       harness,
       new ContextUsageReader(storage),
+      toolResults,
+      gcTimer,
     );
+    return runtime;
   }
 
   /**
@@ -668,8 +711,49 @@ export class MemoriaAgentRuntime {
       return { session_id: existing.id, deleted_count: 0 };
     }
 
-    const deletedCount = this.db.truncateConversationEntries(existing.durableId, entryId, inclusive);
-    return { session_id: existing.id, deleted_count: deletedCount };
+    const result = this.db.truncateConversationEntries(existing.durableId, entryId, inclusive);
+    // 回退时同步撤销受影响轮次及其子任务的结果引用，并回收无引用文件。
+    if (result.count > 0) {
+      this.toolResults.revokeForEntries(String(existing.durableId), [], result.callIds);
+      for (const childId of result.childConversationIds) {
+        this.toolResults.revokeConversation(childId);
+      }
+      // 被删除轮次的待补交替换一并清理，保留未受影响轮次的待恢复内容。
+      this.toolResults.prunePendingReplacements(String(existing.durableId));
+      this.toolResults.scheduleGarbageCollection();
+    }
+    return { session_id: existing.id, deleted_count: result.count };
+  }
+
+  /** 删除会话时撤销其与子任务的全部结果引用。 */
+  async deleteConversation(
+    id: string,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<boolean> {
+    const existing = this.db.getConversation(id);
+    if (!existing) return false;
+    await this.abortConversation(id, context).catch(() => {});
+    const removed = this.db.deleteConversation(id);
+    this.toolResults.revokeConversation(String(existing.durableId));
+    this.toolResults.scheduleGarbageCollection();
+    return removed;
+  }
+
+  /** 重置会话时撤销受影响轮次及其子任务的结果引用。 */
+  async resetConversation(
+    id: string,
+    handoff: string | undefined,
+    context: Context = BACKGROUND_CONTEXT,
+  ): Promise<boolean> {
+    const existing = this.db.getConversation(id);
+    if (!existing) return false;
+    const conv = await this.harness.conversation(existing.durableId as ConversationId, context);
+    if (!conv) return false;
+    await conv.reset(handoff, context);
+    await this.clearConversationDynamicGrants(id, context);
+    this.toolResults.revokeConversation(String(existing.durableId));
+    this.toolResults.scheduleGarbageCollection();
+    return true;
   }
 
   /** 把 `msg_<entryId>` / `user_<submissionId>` / 裸数字统一解析成条目 id。 */
@@ -728,7 +812,15 @@ export class MemoriaAgentRuntime {
     // 审批冒泡：根会话（含其派生的子会话）在途 pending 审批全部并入消息元数据。
     const pendingApprovals = this.hostManager.approvalManager.listPendingApprovals(existing.id);
 
-    return this.formatTranscriptToMessages(existing.id, entries.reverse(), live, usage, pendingApprovals);
+    const pendingReplacements = this.toolResults.listPendingReplacements(String(existing.durableId));
+    return this.formatTranscriptToMessages(
+      existing.id,
+      entries.reverse(),
+      live,
+      usage,
+      pendingApprovals,
+      pendingReplacements,
+    );
   }
 
   formatTranscriptToMessages(
@@ -737,6 +829,7 @@ export class MemoriaAgentRuntime {
     live: any,
     _usage: any,
     pendingApprovals: HostApprovalRecord[] = [],
+    pendingReplacements: readonly PendingReplacement[] = [],
   ): FormattedMessage[] {
     const messages: FormattedMessage[] = [];
     let currentTurnReasoning: string[] = [];
@@ -747,6 +840,10 @@ export class MemoriaAgentRuntime {
     // 绝不用于落定消息的顶层 content（落定严格取最后一次无工具调用请求的 text）。
     let latestTurnText = "";
     const contextMessages = new Map<EntryId, Record<string, unknown>>();
+    // 上下文替换（如整轮卸载的 ContextEdit 与尚未补交的待恢复替换）：
+    // 替换从被替换条目生效（模型在下一次请求里就收到它），因此按目标条目回放，而不是等到记录条目才生效。
+    const effectiveByEntry = effectiveReplacements(entries, pendingReplacements);
+    const cloneContext = () => [...contextMessages.values()].map((message) => ({ ...message }));
 
     const toolCallSpanMap = new Map<string, NonNullable<FormattedMessage["trace"]>["spans"][number]>();
 
@@ -927,7 +1024,7 @@ export class MemoriaAgentRuntime {
           reasoning: genThinking || null,
           usage: genUsage,
           data: {
-            input: [...contextMessages.values()],
+            input: cloneContext(),
             output: buildGenerationSpanOutput(genThinking, genText, toolCalls, genUsage),
           },
         });
@@ -972,15 +1069,20 @@ export class MemoriaAgentRuntime {
               .map((b: any) => b.text)
               .join("\n")
           : "";
+        const effective = effectiveByEntry.get(Number(entry.id));
+        const effectiveText = effective ? effective.text : outText;
+        const effectiveDetails = effective?.details ?? toolMsg.details;
         contextMessages.set(entry.id, {
           role: "tool",
           tool_call_id: toolMsg.toolCallId,
           name: toolMsg.toolName,
-          content: outText,
+          content: effectiveText,
         });
         const span = toolCallSpanMap.get(toolMsg.toolCallId);
         if (span && span.data) {
-          span.data.output = outText;
+          span.data.output = effectiveText;
+          if (effectiveText !== outText) span.data.original_output = outText;
+          span.data.details = effectiveDetails;
           // 落盘了 pi.tool-result 说明该工具已执行完毕；之前没填 ended_at，
           // 前端按 `!span.ended_at && !span.error` 判定，导致所有历史成功工具永远显示「执行中」。
           span.ended_at =
@@ -991,12 +1093,11 @@ export class MemoriaAgentRuntime {
             span.duration_ms = toolMsg.durationMs;
           }
           if (toolMsg.details) {
-            span.data.details = toolMsg.details;
-            const maybeSources = (toolMsg.details as any)?.sources;
+            const maybeSources = (effectiveDetails as any)?.sources;
             if (Array.isArray(maybeSources)) {
               currentTurnSources.push(...maybeSources);
             }
-            const maybeUsage = (toolMsg.details as any)?.usage;
+            const maybeUsage = (effectiveDetails as any)?.usage;
             if (maybeUsage && typeof maybeUsage === "object") {
               const usage = normalizeUsage(
                 maybeUsage.prompt_tokens,
@@ -1056,7 +1157,7 @@ export class MemoriaAgentRuntime {
           reasoning: liveThought || null,
           usage: liveUsage,
           data: {
-            input: [...contextMessages.values()],
+            input: cloneContext(),
             output: buildGenerationSpanOutput(liveThought, liveText, liveToolCalls, liveUsage),
           },
         });
@@ -1177,6 +1278,7 @@ export class MemoriaAgentRuntime {
   }
 
   async close(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    clearInterval(this.gcTimer);
     await this.qqBot.stop();
     this.qqBot.dispose();
     await this.harness.close(context);
